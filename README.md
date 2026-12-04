@@ -5,8 +5,9 @@ A fault-tolerant distributed key-value store written in Go, built on the
 scratch (no Raft libraries).
 
 > Status: early development. A single-server key-value store with a
-> crash-safe write-ahead log works, and Raft leader election runs in a
-> deterministic simulator (`make sim`). Log replication is next.
+> crash-safe write-ahead log works, and Raft leader election, log
+> replication and commit run in a deterministic simulator (`make sim`).
+> Next: running Raft across real servers.
 
 ## Goals
 

@@ -631,3 +631,256 @@ go run ./cmd/quorum-sim -seed 5
 go run ./cmd/quorum-sim -seed 7 -drop 0.3 -crash-rate 0.02 -ticks 500
 go test -v -run 'TestElectionSafety|TestLiveness' ./sim
 ```
+
+---
+
+## 4. Raft log replication and commit
+
+### What we built
+
+Section 3 gave us a leader. Now the leader does its real job: it takes
+client writes, copies them to the followers, and decides when a write is
+**committed**, meaning safe forever, so every node can apply it.
+
+- `raft/`: AppendEntries with the consistency check, `nextIndex` and
+  `matchIndex`, fast backup, the commit rule, and the start-of-term no-op.
+- `sim/`: nodes save entries to their fake disk, apply committed entries,
+  and clients send writes. The simulator now referees all four of Raft's
+  safety properties.
+- `quorum-sim -writes 20`: the story now shows writes, replication and
+  commits.
+
+### The log
+
+Every node keeps a **log**: a numbered list of entries. Each entry
+remembers the **term** of the leader that created it:
+
+```
+index:   1      2        3        4
+       [no-op][k3=7   ][k1=2   ][k3=9   ]
+term:    1      1        1        2
+```
+
+The leader adds client writes to the end of its log and sends them to the
+followers in AppendEntries messages. Once a write is committed, every node
+applies it to its state machine (here, a map of keys to values), in index
+order. Same entries in the same order on every node means the same data on
+every node.
+
+### The consistency check
+
+Each AppendEntries says "here are new entries, and the entry just before
+them is index `prevLogIndex` from term `prevLogTerm`". A follower accepts
+only if its own log has exactly that entry (Figure 2, receiver rule 2):
+
+```
+Leader sends: prev = 3@term1, entries = [4@term2]
+
+Follower A: [1@1][2@1][3@1]          has 3@1      → accept, now [1@1][2@1][3@1][4@2]
+Follower B: [1@1][2@1]               no entry 3   → reject
+Follower C: [1@1][2@1][3@5]          3 is term 5  → reject
+```
+
+This one check is what keeps logs identical. By induction: if the
+follower agrees with the leader at entry 3, and entry 3 was only accepted
+because they agreed at entry 2, and so on, then **the whole log up to 3
+matches**. That's the **Log Matching** property: two logs with the same
+entry (same index and term) are identical up to it.
+
+When an accepted message brings an entry that differs from what the
+follower already has at that index (rule 3), the follower **deletes its
+entry and everything after it**, then appends the leader's (rule 4).
+Followers never delete an entry that matches, so a late, duplicated message
+can't erase newer entries.
+
+A follower **saves the entries to disk before it replies "success"**. Its
+reply counts toward a majority, so it must never claim to have an entry it
+could lose in a crash.
+
+### nextIndex and matchIndex
+
+For each follower, the leader keeps two numbers:
+
+| | Meaning | Starts at | Moves |
+|---|---|---|---|
+| `nextIndex` | the next entry to send this follower | leader's last index + 1 (optimistic) | back on rejection, forward on success |
+| `matchIndex` | the highest entry known to be on this follower | 0 (pessimistic) | only forward, on success |
+
+A new leader starts by assuming every follower is up to date. If one
+isn't, the consistency check fails, and the leader moves that follower's
+`nextIndex` back and tries again, until they meet at a point where the logs
+agree. From there, the follower's extra entries are deleted and the leader's
+are copied over.
+
+### Fast backup
+
+Moving back one entry per round trip is slow when a follower has many
+wrong entries. So a rejecting follower adds a **hint**:
+
+- "My log is too short: start at my last index + 1", or
+- "My entry at `prevLogIndex` is from term **T**, and my term-T entries
+  start at index **I**."
+
+The leader then jumps: if it also has entries from term T, it continues
+right after its last term-T entry. Otherwise it jumps straight to I. Either
+way it skips a whole term per round trip:
+
+```
+Follower: [1@1][2@2][3@2] … [51@2]     (50 entries from term 2)
+Leader:   [1@1][2@3][3@3] … [51@3]     (50 entries from term 3)
+
+One entry per round trip:   50 rejections
+With the hint:              "my entry 51 is term 2; term 2 starts at 2"
+                            → the leader has no term 2 → jump to 2
+                            → done after 1 rejection
+```
+
+`TestFastBackupSkipsWholeTerms` checks exactly this case: at most 2
+rejections instead of 50.
+
+### When is an entry committed?
+
+The leader updates `commitIndex` when a **majority** stores an entry,
+including the leader itself. Once committed, an entry is safe forever:
+any future leader needs votes from a majority, and at least one voter in
+that majority has the entry. The voting rule from section 3 ("only vote for
+a log at least as up to date as yours") then stops anyone missing it from
+winning.
+
+Followers learn the commit index from the `leaderCommit` field in each
+AppendEntries. Then every node applies the newly committed entries, in
+order. In the code this happens through `Ready`: save, send, then apply
+`CommittedEntries`, then `Advance()`.
+
+### Figure 8: the subtle rule
+
+There is one catch. **A leader may only count replicas for entries from
+its own current term.** Older entries become committed *indirectly*, when
+a later entry from the current term is committed.
+
+Why? Here's Figure 8 of the paper, which `raft/figure8_test.go` replays
+step by step with five real nodes:
+
+```
+(a) S1 leads, writes entry 2 ("A"), copies it to S2 only.
+(b) S1 crashes. S5 becomes leader (votes from S3, S4) and writes its own
+    entry 2 (newer term), then crashes before sending it.
+(c) S1 comes back, becomes leader again and copies "A" to S3.
+    "A" is now on S1, S2, S3: a MAJORITY. Is it committed?
+(d) If S1 crashes now, S5 can still win: its entry 2 has a newer term than
+    the last entries of S3 and S4, so they vote for it. S5 then overwrites
+    "A" on everyone.
+```
+
+So in (c), "A" sat on a majority and **still got erased**. If S1 had
+called it committed and applied it, S1 would have applied "A" at index 2
+while everyone else applied S5's entry there. The state machines would
+disagree forever. The test checks that in (c) S1's commit index stays at
+1. It also checks the other branch: once S1's *own-term* entry reaches a
+majority, "A" is committed along with it, and S5 can never win again.
+
+### The no-op entry
+
+If entries from older terms can only be committed together with a
+current-term entry, a new leader with no client writes could leave them
+uncommitted for a long time. So every new leader immediately appends an
+empty **no-op** entry from its own term (section 8 of the paper). The
+no-op gets committed in the first round trip, and everything before it
+gets committed with it.
+
+Here is all of it in a real run
+(`go run ./cmd/quorum-sim -seed 16 -writes 20 -drop 0 -crash-leader-every 30 -min-downtime 3 -max-downtime 15 -max-entries-per-msg 1 -ticks 200`):
+
+```
+tick 60  n3 crashes (down for 12 ticks)          ← leader of term 2; its entry 8
+                                                   (a client write) never left it
+tick 72  n3 restarts from its saved state (term 2, voted for n3, 8 log entries, 6 committed)
+tick 76  n3 refuses to vote for n5 in term 3: its log (last entry 8, term 2)
+         is more up to date than n5's (last entry 7, term 2)
+tick 78  n5 wins term 3 with votes from n2, n4 and n5 and becomes LEADER
+tick 78  n5 adds a no-op as entry 8 (term 3), so it has an entry from its own term to commit
+tick 80  n3 deletes its entry 8 (from term 2): it conflicts with leader n5's log
+tick 81  n5 COMMITS entries 7-8: k8=5 and a no-op. n1, n2, n3, n4 and n5 have them, ...
+```
+
+Look at the last three lines:
+
+- n3's entry 8 was **never committed**, so deleting it is fine. That
+  client never got a "done", and would retry.
+- Entry 7 (`k8=5`) is from the **old** term 2. n5 doesn't commit it by
+  counting copies. It commits it **together with its own no-op** from term
+  3. That's the Figure 8 rule at work.
+
+### The four safety properties
+
+The simulator now referees everything Raft promises (Figure 3 of the
+paper), on every step of every run:
+
+| Property | Promise | How the simulator checks |
+|---|---|---|
+| Election Safety | at most one leader per term | records every winner per term |
+| Log Matching | same index + term ⇒ identical logs up to there | keeps a running hash of each saved log; the same (index, term) must always have the same hash |
+| Leader Completeness | a committed entry is in every later leader's log | on every election, compares the winner's log with everything committed in earlier terms |
+| State Machine Safety | no two nodes apply different commands at one index | on every apply, compares with what other nodes applied there |
+
+### How it's tested
+
+- **Unit tests** for every AppendEntries receiver rule, the hints, fast
+  backup, commit-by-majority, catch-up after a crash, and re-applying
+  committed entries after a restart.
+- **Figure 8** step by step, both branches.
+- **Safety under chaos**, as two profiles × 1,000 seeds, each property its
+  own subtest:
+  - *chaos* (20% message loss, random crashes, writes): 41,165 client
+    writes, 32,490 entries committed, 7,069 conflicting entries deleted.
+  - *leader-churn* (the leader crashes every 15 ticks, one entry per
+    message, no loss): 51,716 writes and 38,964 conflicting entries deleted.
+    This profile exists to hunt for Figure 8 situations (see below).
+  - Zero violations in both.
+- **Progress:** after 300 ticks of chaos, stop it, and all five nodes must
+  end with identical logs, fully committed and applied. Over 5,000 seeds:
+  half within 36 ticks, the slowest 129. The test allows 300.
+- **Catch-up:** a follower is down while 200 entries are written; after
+  restart it gets and applies all of them (13 ticks at worst, with up to 64
+  entries per message).
+
+### Planted bugs
+
+**(a) Commit older-term entries by counting copies** (deleting the
+`log[N].term == currentTerm` check):
+
+- The Figure 8 test failed immediately: `(c) S1 committed up to 2`.
+- The general *chaos* profile did **not** catch it in 1,000 seeds. The
+  dangerous situation needs a very particular sequence of leaders.
+- That's why the *leader-churn* profile exists. It caught the bug in 59
+  of 1,000 seeds, as Leader Completeness violations ("n2 became leader of
+  term 16 without entry 8, which n3 committed in term 15"). In 17 seeds it
+  also broke State Machine Safety: a node applied `k9=3` at index 4, and
+  after a restart, a no-op at that same index.
+
+Lesson: random testing finds a lot, but some bugs need a scenario built to
+provoke them. That's why we have both.
+
+**(b) Skip the prevLog consistency check:**
+
+- The subtle form (check only that an entry *exists* at `prevLogIndex`,
+  ignore its term) failed the receiver-rule unit test, both Figure 8
+  tests, and the fast-backup test. In the simulator, Log Matching broke
+  in 318 (chaos) and 921 (leader-churn) of 1,000 seeds.
+- The blunt form (no check at all) put entries at the wrong positions. At
+  first that made the program crash with "slice bounds out of range".
+  That's still a test failure, but it explains nothing. So we taught the
+  simulator to report a gap in a saved log as a violation. Now it says
+  "n2 was asked to save entry 8, but its log ends at 6", in 999 and
+  1,000 of 1,000 seeds.
+
+Both bugs were removed after the experiment.
+
+### Try it
+
+```bash
+go run ./cmd/quorum-sim -seed 42 -writes 20
+make sim SEED=16 WRITES=20
+go test -v -run 'Figure8' ./raft
+go test -v -run 'SafetyUnderChaos|Converges|CatchesUp' ./sim
+```
