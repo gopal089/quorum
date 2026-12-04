@@ -4,7 +4,7 @@ GO      ?= go
 BIN_DIR := bin
 PKGS    := ./...
 
-.PHONY: all build test race bench sim vet fmt clean help
+.PHONY: all build test race bench sim proto vet fmt clean help
 
 all: vet test
 
@@ -30,6 +30,16 @@ SEED ?= 42
 WRITES ?= 10
 sim:
 	$(GO) run ./cmd/quorum-sim -seed $(SEED) -writes $(WRITES)
+
+## proto: regenerate the gRPC code in proto/raftpb from proto/raft.proto (needs protoc)
+proto:
+	$(GO) build -o $(BIN_DIR)/protoc-gen-go google.golang.org/protobuf/cmd/protoc-gen-go
+	$(GO) build -o $(BIN_DIR)/protoc-gen-go-grpc google.golang.org/grpc/cmd/protoc-gen-go-grpc
+	protoc --plugin=protoc-gen-go=$(BIN_DIR)/protoc-gen-go \
+		--plugin=protoc-gen-go-grpc=$(BIN_DIR)/protoc-gen-go-grpc \
+		--go_out=. --go_opt=module=github.com/gopal089/quorum \
+		--go-grpc_out=. --go-grpc_opt=module=github.com/gopal089/quorum \
+		proto/raft.proto
 
 ## vet: run go vet
 vet:

@@ -1,0 +1,67 @@
+// Messages that Quorum nodes send each other over gRPC. They mirror the Go
+// types in raft/types.go field for field; transport/convert.go converts
+// between the two, and a test checks that no field is forgotten.
+//
+// Regenerate the Go code with: make proto
+
+syntax = "proto3";
+
+package quorum.raft.v1;
+
+option go_package = "github.com/gopal089/quorum/proto/raftpb;raftpb";
+
+// Raft is the node-to-node service. Raft messages are one-way: a response
+// (such as a granted vote) is a separate message sent back later, so a
+// single Send call carries a batch of messages and returns nothing.
+service Raft {
+  rpc Send(Batch) returns (Ack);
+}
+
+// Batch is a group of messages for one receiver.
+message Batch {
+  repeated Message messages = 1;
+}
+
+// Ack confirms that a batch was handed to the receiving node.
+message Ack {}
+
+// MessageType matches raft.MessageType.
+enum MessageType {
+  MESSAGE_TYPE_UNSPECIFIED = 0;
+  MESSAGE_TYPE_VOTE = 1;             // RequestVote
+  MESSAGE_TYPE_VOTE_RESPONSE = 2;    // RequestVote response
+  MESSAGE_TYPE_APPEND = 3;           // AppendEntries (also the heartbeat)
+  MESSAGE_TYPE_APPEND_RESPONSE = 4;  // AppendEntries response
+}
+
+// Entry matches raft.Entry.
+message Entry {
+  uint64 index = 1;
+  uint64 term = 2;
+  bytes data = 3;
+}
+
+// Message matches raft.Message.
+message Message {
+  MessageType type = 1;
+  uint64 from = 2;
+  uint64 to = 3;
+  uint64 term = 4;
+
+  // RequestVote
+  uint64 last_log_index = 5;
+  uint64 last_log_term = 6;
+
+  // AppendEntries
+  uint64 prev_log_index = 7;
+  uint64 prev_log_term = 8;
+  repeated Entry entries = 9;
+  uint64 leader_commit = 10;
+
+  // Responses
+  bool vote_granted = 11;
+  bool success = 12;
+  uint64 index = 13;
+  uint64 conflict_term = 14;
+  uint64 conflict_index = 15;
+}
