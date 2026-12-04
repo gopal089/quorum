@@ -367,3 +367,19 @@ func TestReachesARestartedPeerQuickly(t *testing.T) {
 		t.Logf("restarted peer reached after %v", took.Round(time.Millisecond))
 	}
 }
+
+// TestPeersCanBeHostNames checks that a peer given by host name (as in
+// Docker, "node3:9000") is reached; the name is looked up on every dial.
+func TestPeersCanBeHostNames(t *testing.T) {
+	l1, l2 := listen(t), listen(t)
+	_, port, err := net.SplitHostPort(l2.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	in2 := newInbox()
+	peers := map[uint64]string{1: l1.Addr().String(), 2: net.JoinHostPort("localhost", port)}
+	t1 := start(t, Config{ID: 1, Peers: peers, Listener: l1, Deliver: newInbox().deliver})
+	start(t, Config{ID: 2, Peers: peers, Listener: l2, Deliver: in2.deliver})
+	t1.Send([]raft.Message{heartbeat(1, 2, 1)})
+	in2.waitFor(t, 1, 5*time.Second)
+}

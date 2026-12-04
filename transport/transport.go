@@ -139,7 +139,14 @@ func New(cfg Config) (*Transport, error) {
 		if id == cfg.ID {
 			continue
 		}
-		conn, err := grpc.NewClient(addr,
+		// "passthrough" hands the address to the dialer as is, so every
+		// connection attempt looks the host name up again. gRPC's default
+		// DNS resolver instead waits about a second after a failed lookup
+		// and re-resolves at most every 30 seconds. In Docker that meant a
+		// node whose name did not exist yet at the first try (or that came
+		// back with a new IP) stayed unreachable long enough to start
+		// needless elections.
+		conn, err := grpc.NewClient("passthrough:///"+addr,
 			grpc.WithTransportCredentials(insecure.NewCredentials()),
 			grpc.WithDefaultCallOptions(grpc.MaxCallSendMsgSize(maxMessageBytes)),
 			grpc.WithConnectParams(grpc.ConnectParams{
