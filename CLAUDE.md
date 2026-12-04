@@ -50,9 +50,15 @@ No Raft libraries (no etcd/raft, hashicorp/raft, dragonboat, etc.).
 
 ## Git
 
-- Never commit or push. The user commits and pushes themselves.
-- Never add AI co-author lines or any AI attribution anywhere: not in code,
-  comments, docs, commit messages or PR text.
+- Commit and push your own work. Make small, meaningful commits as you go,
+  one per logical step (e.g. "Add WAL record format", "Add crash recovery
+  tests"), with clear messages.
+- Before each commit, run `go test -race ./...` and commit only if it passes.
+- Never add AI co-author lines, "Generated with" lines or any AI attribution
+  to commits, PR descriptions or files.
+- Work on one branch per prompt. At the end of each prompt: merge the branch
+  into main, push main to GitHub, and delete the merged branch.
+- Never force-push, and never rewrite history that is already pushed.
 
 ## Finishing a task
 
@@ -72,7 +78,7 @@ No Raft libraries (no etcd/raft, hashicorp/raft, dragonboat, etc.).
 | `checker/` | Linearizability checks with Porcupine |
 | `web/` | Browser demo |
 | `proto/` | Protobuf definitions and generated code |
-| `cmd/quorum-server/`, `cmd/quorum-cli/`, `cmd/quorum-bench/` | Binaries |
+| `cmd/quorum-server/`, `cmd/quorum-cli/`, `cmd/quorum-bench/`, `cmd/quorum-sim/` | Binaries |
 | `deploy/` | Docker and cluster configs |
 | `docs/` | Documentation, including `LEARN.md` |
 
