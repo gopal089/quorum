@@ -46,3 +46,31 @@ func TestFlags(t *testing.T) {
 		})
 	}
 }
+
+func TestParseIDMap(t *testing.T) {
+	got, err := parseIDMap(" 1=127.0.0.1:9081, 2=127.0.0.1:9082 ")
+	if err != nil || len(got) != 2 || got[1] != "127.0.0.1:9081" || got[2] != "127.0.0.1:9082" {
+		t.Fatalf("parseIDMap = %v, %v", got, err)
+	}
+	if got, err := parseIDMap(""); err != nil || len(got) != 0 {
+		t.Fatalf("parseIDMap(\"\") = %v, %v; want an empty map", got, err)
+	}
+	for _, bad := range []string{"1", "1=", "0=a", "x=a", "1=a,1=b", "1=a,,2=b"} {
+		if _, err := parseIDMap(bad); err == nil {
+			t.Errorf("parseIDMap(%q) succeeded, want an error", bad)
+		}
+	}
+}
+
+func TestBadPeerFlags(t *testing.T) {
+	var out bytes.Buffer
+	for _, args := range [][]string{
+		{"-peers", "1=a,x=b"},
+		{"-client-urls", "nope"},
+		{"-id", "3", "-peers", "1=127.0.0.1:1,2=127.0.0.1:2", "-data-dir", t.TempDir()},
+	} {
+		if err := run(context.Background(), args, &out); err == nil {
+			t.Errorf("run(%q) succeeded, want an error", args)
+		}
+	}
+}

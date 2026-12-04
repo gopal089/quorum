@@ -5,6 +5,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -18,6 +19,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/gopal089/quorum/server"
 )
 
 // listenLine matches the server's startup log line and captures its address.
@@ -32,11 +35,20 @@ type serverProc struct {
 	exited chan struct{} // closed when its stderr hits EOF, i.e. it exited
 }
 
-// startServer starts a server on a random port using dataDir and waits until
-// it is accepting requests.
+// startServer starts a one-node cluster on a random port using dataDir and
+// waits until the node has elected itself and accepts writes.
 func startServer(t *testing.T, dataDir string) *serverProc {
 	t.Helper()
-	cmd := exec.Command(os.Args[0], "--data-dir", dataDir, "--addr", "127.0.0.1:0")
+	p := startProcess(t, "--data-dir", dataDir, "--addr", "127.0.0.1:0")
+	p.waitForRole(t, "leader")
+	return p
+}
+
+// startProcess starts quorum-server with args and waits until it is
+// accepting HTTP requests.
+func startProcess(t *testing.T, args ...string) *serverProc {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], args...)
 	cmd.Env = append(os.Environ(), childEnv+"=1")
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
@@ -85,6 +97,33 @@ func startServer(t *testing.T, dataDir string) *serverProc {
 		t.Fatalf("server did not start within 30s:\n%s", p.output)
 	}
 	return p
+}
+
+// status fetches the node's GET /status.
+func (p *serverProc) status() (server.NodeStatus, error) {
+	var st server.NodeStatus
+	resp, err := p.client.Get(p.base + "/status")
+	if err != nil {
+		return st, err
+	}
+	defer resp.Body.Close()
+	err = json.NewDecoder(resp.Body).Decode(&st)
+	return st, err
+}
+
+// waitForRole waits until the node reports the given Raft role.
+func (p *serverProc) waitForRole(t *testing.T, role string) {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		if st, err := p.status(); err == nil && st.Role == role {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("node did not become %s within 15s:\n%s", role, p.output)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 // sigkill kills the server with SIGKILL: no signal handler, no deferred
