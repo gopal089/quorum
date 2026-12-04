@@ -4,8 +4,8 @@ A fault-tolerant distributed key-value store written in Go, built on the
 [Raft consensus algorithm](https://raft.github.io/raft.pdf) implemented from
 scratch (no Raft libraries).
 
-> Status: early development. The project skeleton is in place; Raft and the
-> rest of the system are being built step by step.
+> Status: early development. A single-server key-value store with a
+> crash-safe write-ahead log works today; Raft replication is next.
 
 ## Goals
 
@@ -45,6 +45,23 @@ make test    # run tests
 make race    # run tests with the race detector
 make bench   # run benchmarks
 ```
+
+## Running a single server
+
+```bash
+make build
+./bin/quorum-server --data-dir data --addr :8080
+```
+
+```bash
+curl -i -X PUT -d blue localhost:8080/kv/color   # 204: saved to disk
+curl localhost:8080/kv/color                      # blue
+curl -i -X DELETE localhost:8080/kv/color         # 204
+```
+
+Every write is appended to a write-ahead log and fsynced before the server
+replies, so acknowledged writes survive `kill -9` and power loss. On start,
+the log is replayed to rebuild the data.
 
 ## Running a cluster
 
