@@ -16,6 +16,10 @@ func TestCommandRoundTrip(t *testing.T) {
 		{Op: OpPut, Key: strings.Repeat("k", MaxKeySize), Value: bytes.Repeat([]byte("v"), MaxValueSize)},
 		{Op: OpGet, Key: "color"},
 		{Op: OpDelete, Key: "color"},
+		{Op: OpAppend, Key: "log", Value: []byte("line\n")},
+		{Op: OpPut, Key: "color", Value: []byte("blue"), ClientID: 1<<64 - 1, Seq: 1},
+		{Op: OpAppend, Key: "log", Value: []byte("x"), ClientID: 42, Seq: 300},
+		{Op: OpGet, Key: "color", ClientID: 7, Seq: 9},
 	}
 	for _, want := range tests {
 		t.Run(want.Op.String()+"/"+want.Key[:min(len(want.Key), 16)], func(t *testing.T) {
@@ -27,9 +31,9 @@ func TestCommandRoundTrip(t *testing.T) {
 			if err := got.UnmarshalBinary(data); err != nil {
 				t.Fatalf("UnmarshalBinary: %v", err)
 			}
-			if got.Op != want.Op || got.Key != want.Key || !bytes.Equal(got.Value, want.Value) {
-				t.Fatalf("round trip = %v %q %q, want %v %q %q",
-					got.Op, got.Key, got.Value, want.Op, want.Key, want.Value)
+			if got.Op != want.Op || got.Key != want.Key || !bytes.Equal(got.Value, want.Value) ||
+				got.ClientID != want.ClientID || got.Seq != want.Seq {
+				t.Fatalf("round trip = %+v, want %+v", got, want)
 			}
 		})
 	}
@@ -54,6 +58,11 @@ func TestCommandEncodingIsStable(t *testing.T) {
 		{
 			cmd:  Command{Op: OpDelete, Key: "color"},
 			want: []byte{1, 3, 5, 'c', 'o', 'l', 'o', 'r', 0},
+		},
+		{
+			// Version 2: client ID 300 (uvarint ac 02) and sequence number 7.
+			cmd:  Command{Op: OpAppend, Key: "log", Value: []byte("x"), ClientID: 300, Seq: 7},
+			want: []byte{2, 4, 0xac, 0x02, 7, 3, 'l', 'o', 'g', 1, 'x'},
 		},
 	}
 	for _, tc := range tests {
@@ -83,6 +92,10 @@ func TestValidate(t *testing.T) {
 		{"value too long", Command{Op: OpPut, Key: "k", Value: make([]byte, MaxValueSize+1)}, false},
 		{"get with value", Command{Op: OpGet, Key: "k", Value: []byte("v")}, false},
 		{"delete with value", Command{Op: OpDelete, Key: "k", Value: []byte("v")}, false},
+		{"append", Command{Op: OpAppend, Key: "k", Value: []byte("v")}, true},
+		{"with client", Command{Op: OpPut, Key: "k", ClientID: 9, Seq: 1}, true},
+		{"client without sequence", Command{Op: OpPut, Key: "k", ClientID: 9}, false},
+		{"sequence without client", Command{Op: OpPut, Key: "k", Seq: 1}, false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -107,7 +120,10 @@ func TestUnmarshalRejectsMalformedInput(t *testing.T) {
 	}{
 		{"empty", nil},
 		{"one byte", []byte{1}},
-		{"unknown version", []byte{2, 1, 1, 'k', 1, 'v'}},
+		{"unknown version", []byte{3, 1, 1, 'k', 1, 'v'}},
+		{"version 2 with client ID 0", []byte{2, 1, 0, 1, 1, 'k', 0}},
+		{"version 2 with sequence 0", []byte{2, 1, 5, 0, 1, 'k', 0}},
+		{"version 2 missing sequence", []byte{2, 1, 5}},
 		{"unknown op", []byte{1, 7, 1, 'k', 0}},
 		{"missing key length", []byte{1, 1}},
 		{"key length runs off the end", []byte{1, 1, 5, 'k'}},
@@ -152,7 +168,7 @@ func TestUnmarshalCopiesValue(t *testing.T) {
 }
 
 func TestOpString(t *testing.T) {
-	for op, want := range map[Op]string{OpPut: "PUT", OpGet: "GET", OpDelete: "DELETE", 42: "Op(42)"} {
+	for op, want := range map[Op]string{OpPut: "PUT", OpGet: "GET", OpDelete: "DELETE", OpAppend: "APPEND", 42: "Op(42)"} {
 		if got := op.String(); got != want {
 			t.Errorf("Op(%d).String() = %q, want %q", uint8(op), got, want)
 		}
@@ -166,6 +182,7 @@ func FuzzUnmarshalBinary(f *testing.F) {
 		{Op: OpPut, Key: "color", Value: []byte("blue")},
 		{Op: OpGet, Key: "color"},
 		{Op: OpDelete, Key: "color"},
+		{Op: OpAppend, Key: "log", Value: []byte("x"), ClientID: 300, Seq: 7},
 	} {
 		data, err := c.MarshalBinary()
 		if err != nil {
@@ -191,7 +208,8 @@ func FuzzUnmarshalBinary(f *testing.F) {
 		if err := back.UnmarshalBinary(again); err != nil {
 			t.Fatalf("re-encoded command does not decode: %v", err)
 		}
-		if back.Op != cmd.Op || back.Key != cmd.Key || !bytes.Equal(back.Value, cmd.Value) {
+		if back.Op != cmd.Op || back.Key != cmd.Key || !bytes.Equal(back.Value, cmd.Value) ||
+			back.ClientID != cmd.ClientID || back.Seq != cmd.Seq {
 			t.Fatalf("round trip changed the command: %+v -> %+v", cmd, back)
 		}
 	})

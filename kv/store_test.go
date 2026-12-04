@@ -178,3 +178,144 @@ func BenchmarkStoreApply(b *testing.B) {
 		}
 	})
 }
+
+func TestAppend(t *testing.T) {
+	s := NewStore()
+	app := func(k, v string) Result {
+		t.Helper()
+		res, err := s.Apply(Command{Op: OpAppend, Key: k, Value: []byte(v)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	if res := app("log", "a"); res.Found {
+		t.Fatal("first APPEND reported the key as existing")
+	}
+	if res := app("log", "b"); !res.Found {
+		t.Fatal("second APPEND reported the key as missing")
+	}
+	app("log", "c")
+	if res, _ := s.Apply(get("log")); string(res.Value) != "abc" {
+		t.Fatalf("value = %q, want %q", res.Value, "abc")
+	}
+
+	// An APPEND that would exceed MaxValueSize fails and changes nothing.
+	big := Command{Op: OpAppend, Key: "log", Value: make([]byte, MaxValueSize-2)}
+	if _, err := s.Apply(big); !errors.Is(err, ErrInvalidCommand) {
+		t.Fatalf("oversized APPEND = %v, want ErrInvalidCommand", err)
+	}
+	if res, _ := s.Apply(get("log")); string(res.Value) != "abc" {
+		t.Fatalf("value = %q after a failed APPEND, want it unchanged", res.Value)
+	}
+}
+
+func TestDuplicateRequestsApplyOnce(t *testing.T) {
+	s := NewStore()
+	appendReq := func(seq uint64, v string) Command {
+		return Command{Op: OpAppend, Key: "log", Value: []byte(v), ClientID: 7, Seq: seq}
+	}
+	steps := []struct {
+		cmd           Command
+		wantDuplicate bool
+		wantValue     string // value of "log" afterwards
+	}{
+		{appendReq(1, "a"), false, "a"},
+		{appendReq(1, "a"), true, "a"}, // a retry: not applied again
+		{appendReq(2, "b"), false, "ab"},
+		{appendReq(2, "b"), true, "ab"},
+		{appendReq(2, "b"), true, "ab"},
+		{appendReq(5, "c"), false, "abc"}, // gaps in numbering are fine
+	}
+	for i, st := range steps {
+		res, err := s.Apply(st.cmd)
+		if err != nil {
+			t.Fatalf("step %d: %v", i, err)
+		}
+		if res.Duplicate != st.wantDuplicate {
+			t.Fatalf("step %d (seq %d): Duplicate = %v, want %v", i, st.cmd.Seq, res.Duplicate, st.wantDuplicate)
+		}
+		if got, _ := s.Apply(get("log")); string(got.Value) != st.wantValue {
+			t.Fatalf("step %d: value = %q, want %q", i, got.Value, st.wantValue)
+		}
+	}
+
+	// A retried GET returns the value it saw the first time, even if the
+	// key changed since.
+	r1, _ := s.Apply(Command{Op: OpGet, Key: "log", ClientID: 8, Seq: 1})
+	s.Apply(Command{Op: OpPut, Key: "log", Value: []byte("new")})
+	r2, _ := s.Apply(Command{Op: OpGet, Key: "log", ClientID: 8, Seq: 1})
+	if string(r1.Value) != "abc" || string(r2.Value) != "abc" || !r2.Duplicate {
+		t.Fatalf("GET then retried GET = %q, %q (duplicate=%v), want the saved %q twice", r1.Value, r2.Value, r2.Duplicate, "abc")
+	}
+
+	// A request older than the client's latest is refused.
+	if _, err := s.Apply(appendReq(3, "late")); !errors.Is(err, ErrStaleRequest) {
+		t.Fatalf("stale request = %v, want ErrStaleRequest", err)
+	}
+	// Other clients and requests without a client ID are independent.
+	if res, _ := s.Apply(Command{Op: OpAppend, Key: "x", Value: []byte("1"), ClientID: 9, Seq: 1}); res.Duplicate {
+		t.Fatal("another client's request 1 was treated as a duplicate")
+	}
+	for range 2 {
+		if res, _ := s.Apply(Command{Op: OpAppend, Key: "y", Value: []byte("z")}); res.Duplicate {
+			t.Fatal("a request without a client ID was treated as a duplicate")
+		}
+	}
+	if got, _ := s.Apply(get("y")); string(got.Value) != "zz" {
+		t.Fatalf("y = %q, want %q (no deduplication without a client ID)", got.Value, "zz")
+	}
+}
+
+func TestFailedRequestIsRememberedToo(t *testing.T) {
+	s := NewStore()
+	s.Apply(Command{Op: OpPut, Key: "k", Value: make([]byte, MaxValueSize)})
+	tooBig := Command{Op: OpAppend, Key: "k", Value: []byte("x"), ClientID: 3, Seq: 1}
+	_, err1 := s.Apply(tooBig)
+	s.Apply(Command{Op: OpPut, Key: "k", Value: []byte("small")}) // now it would fit
+	res, err2 := s.Apply(tooBig)
+	if err1 == nil || err2 == nil || err1.Error() != err2.Error() || !res.Duplicate {
+		t.Fatalf("errors %v then %v (duplicate=%v), want the same error replayed", err1, err2, res.Duplicate)
+	}
+	if got, _ := s.Apply(get("k")); string(got.Value) != "small" {
+		t.Fatalf("k = %q: the retried request ran again", got.Value)
+	}
+}
+
+// TestSessionsAreRebuiltByReplay replays one log into a fresh store, as a
+// restarted node does, and expects the same data, the same session table
+// (so retries are still recognized), and the same Hash.
+func TestSessionsAreRebuiltByReplay(t *testing.T) {
+	var log []Command
+	for seq := uint64(1); seq <= 50; seq++ {
+		client := seq%3 + 1
+		log = append(log, Command{Op: OpAppend, Key: fmt.Sprintf("k%d", seq%5), Value: []byte{byte('a' + seq%26)},
+			ClientID: client, Seq: seq})
+		if seq%7 == 0 {
+			log = append(log, log[len(log)-1]) // a retry that reached the log twice
+		}
+	}
+	a, b := NewStore(), NewStore()
+	for _, c := range log {
+		ra, errA := a.Apply(c)
+		rb, errB := b.Apply(c)
+		if ra.Duplicate != rb.Duplicate || (errA == nil) != (errB == nil) {
+			t.Fatalf("stores disagree on %+v", c)
+		}
+	}
+	if a.Hash() != b.Hash() || a.Sessions() != 3 {
+		t.Fatalf("hashes %x and %x, sessions %d; want equal hashes and 3 sessions", a.Hash(), b.Hash(), a.Sessions())
+	}
+	last := log[len(log)-1]
+	if res, _ := b.Apply(last); !res.Duplicate {
+		t.Fatal("after replay, a retry of the last request was not recognized")
+	}
+
+	c := NewStore()
+	for _, cmd := range log[:len(log)-1] {
+		c.Apply(cmd)
+	}
+	if c.Hash() == a.Hash() {
+		t.Fatal("a store missing the last command has the same hash")
+	}
+}
