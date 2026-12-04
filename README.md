@@ -48,6 +48,7 @@ curl localhost:8083/status
 docker compose -f deploy/docker-compose.yml up --build -d
 go run ./cmd/quorum-cli status                              # same ports, 8081-8085
 docker compose -f deploy/docker-compose.yml kill node1      # SIGKILL a node
+docker compose -f deploy/docker-compose.yml logs -f        # watch elections and leader changes
 docker compose -f deploy/docker-compose.yml down -v         # stop and delete the data
 ```
 

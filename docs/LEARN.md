@@ -1147,3 +1147,84 @@ Or with Docker: `docker compose -f deploy/docker-compose.yml up --build -d`.
 The log grows forever, and a restarted node replays all of it. Snapshots
 (prompt 6) fix that. Reads cost a full log write, which ReadIndex (prompt
 7) fixes.
+
+---
+
+## 5.1 Running in Docker, and a bug only Docker could show
+
+### What we did
+
+We built the image (39 MB: `quorum-server` and `quorum-cli` on Alpine), ran
+the five-node cluster with `docker compose`, and repeated the demo there:
+
+- writes through `quorum-cli`, and through a follower with `curl -L`: the
+  follower answered `307` with `Location: http://localhost:8081/...`, the
+  leader's address as seen from your Mac,
+- `docker compose kill` on the leader's container (exit code 137, a real
+  SIGKILL): the next write went through 91 ms later under a new leader,
+  with every old value intact,
+- `docker compose start` on it: it came back from its volume and caught up,
+- `docker compose down` then `up`: new containers, same volumes, all data
+  still there.
+
+### The bug
+
+After one `down`/`up`, the cluster went through **three** elections instead
+of one. The logs showed why:
+
+```
+05.741  node3 starts (the last container to come up)
+05.805  n5 (the new leader) → node3: "name resolver error: produced zero addresses"
+06.364  n4 becomes leader of term 5
+```
+
+n5 tried to reach `node3` a moment before Docker's DNS knew that name.
+gRPC's own DNS resolver then waits about a second before looking the name
+up again. That's far longer than the 150–300 ms election timeout. So node3
+heard no heartbeat, started elections it couldn't win, and its higher
+terms forced the real leader to step down. (The same resolver re-resolves
+a name at most every 30 seconds, so a container that came back with a new
+IP could have stayed unreachable even longer.) On a laptop the peers are
+IP addresses and are never looked up, which is why the local tests never
+saw this.
+
+**The fix** is one word: `passthrough:///node3:9000` tells gRPC to hand the
+address straight to the network dialer, which looks the name up again on
+every connection attempt, on our own fast retry schedule.
+
+**Measuring it.** A race like this doesn't happen on every run (four plain
+restarts with the old image were all fine). So we created the situation on
+purpose: start four nodes, let them elect a leader, start the fifth one
+second later, and repeat four times:
+
+| | DNS errors | 5th node following the leader after | extra elections |
+|---|---|---|---|
+| before | in all 4 runs | 480–776 ms | 2, in 1 run of 4 |
+| after | none | 286–401 ms | none |
+
+### Better logs
+
+The logs had also been too quiet to explain the problem. Now each node says
+when it **starts an election**, once per run of failed elections, so a cut-off
+node doesn't flood its log. It also says **whom it follows** whenever that
+changes. `docker compose -f deploy/docker-compose.yml logs -f` now tells the
+whole story of a leader crash:
+
+```
+node3  heard from no leader in time; starting an election  term=24
+node4  heard from no leader in time; starting an election  term=24
+node4  became leader  term=24
+node1  following  leader=n4 term=24
+node2  raft node started  term=23 log_entries=74      ← the killed node is back
+node4  peer reachable again  peer=n2
+node2  following  leader=n4 term=24
+```
+
+Here two nodes timed out in the same millisecond. n4's votes arrived first,
+and 3 ms later the cluster had its new leader.
+
+### Lesson
+
+Run the real thing in the real environment. The unit tests, the simulator
+and the local process tests all passed. This bug lived in the gap between
+"addresses are IPs" and "addresses are container names".
