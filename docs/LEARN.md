@@ -397,3 +397,237 @@ curl -i -X PUT -d blue localhost:8080/kv/color
 curl localhost:8080/kv/color
 xxd data/quorum.wal
 ```
+
+---
+
+## 3. Raft leader election and a deterministic simulator
+
+### What we built
+
+- `raft/`: the **election** half of Raft: roles, terms, voting and heartbeats.
+  It's a pure state machine, with no network, disk, clock or goroutines inside.
+- `sim/`: a **simulator** that runs a whole 5-node cluster inside one Go
+  program, with a fake clock and a fake network that loses, delays and
+  reorders messages and crashes nodes. One number, the **seed**, decides
+  everything that happens.
+- `cmd/quorum-sim`: prints the story of one simulated run in plain English.
+
+### The problem elections solve
+
+A cluster needs exactly **one** server in charge, the **leader**, to decide
+the order of writes. If the leader dies, the others must pick a new one
+quickly. They must **never** end up with two leaders at the same time,
+because two leaders could accept conflicting writes.
+
+### Roles
+
+Every node is always in one of three roles:
+
+```
+              timer runs out:               votes from a
+              start an election             majority
+  FOLLOWER ─────────────────────► CANDIDATE ─────────────► LEADER
+     ▲                             │      │                  │
+     │   hears from the leader,    │      │ timer runs out    │
+     │   or sees a higher term     │      └──► try again,     │
+     └─────────────────────────────┘           next term      │
+     ▲                                                        │
+     └───────────────── sees a higher term ───────────────────┘
+```
+
+- A **follower** is passive. It answers leaders and candidates.
+- A **candidate** is asking for votes to become leader.
+- A **leader** sends regular **heartbeats** (empty AppendEntries messages)
+  that say "I'm still here". Followers that hear them don't start elections.
+
+### Terms
+
+Time is divided into numbered **terms**, like numbered governments: term 1,
+term 2, term 3… Each election starts a new term, and **each term has at most
+one leader**. Every message carries the sender's term. Two rules use it:
+
+- **Higher term in any message?** You're behind. Adopt that term and become a
+  follower. Example from a real run: n5 crashed while it was leader of term
+  2. When it restarted, the others were already in term 3. The first heartbeat
+  it received carried term 3, so it quietly became a follower.
+- **Lower term?** That message is old news from an outdated node. Refuse it,
+  and reply with your own term so the sender learns it's behind.
+
+### Voting rules
+
+A node grants its vote only if **all** of these hold (Figure 2 of the paper,
+RequestVote receiver rules):
+
+1. The candidate's term is not older than the voter's.
+2. The voter hasn't voted for someone **else** in this term. One vote per
+   term, and that vote is saved to disk (the `HardState`) **before** the
+   reply is sent. A node that crashes and restarts still remembers who it
+   voted for.
+3. The candidate's log is **at least as up to date** as the voter's. Compare
+   the *term* of the last entry first. If those are equal, compare the log
+   *length*:
+
+| Voter's log ends at | Candidate's log ends at | Vote? | Why |
+|---|---|---|---|
+| index 2, term 3 | index 10, term 2 | no | older last term, however long |
+| index 3, term 2 | index 2, term 2 | no | same term, shorter log |
+| index 3, term 2 | index 3, term 2 | yes | identical |
+| index 3, term 2 | index 1, term 3 | yes | newer last term wins |
+
+Rule 3 doesn't matter much yet, because the logs aren't replicated until
+prompt 4. Then it becomes vital: it guarantees a new leader already has
+every committed entry.
+
+**Why a majority means at most one leader per term:** in a 5-node cluster,
+a winner needs 3 votes. Any two groups of 3 out of 5 share at least one
+node. That node votes only once per term, so two candidates can never both
+collect 3 votes in the same term.
+
+### Why random timeouts
+
+If every follower waited exactly 10 ticks, they would all become candidates
+at once. Each would vote for itself, nobody would get a majority, and that
+could repeat forever. That's a **split vote**. So each node waits a
+**random** 10–19 ticks, and a fresh random time after every reset. Usually
+one node wakes up first and collects its votes before anyone else wakes up.
+
+Sometimes two nodes still wake up together. Here it is happening in a real
+run (`go run ./cmd/quorum-sim -seed 5`), while n4 is crashed:
+
+```
+tick  212  n1 ... becomes a candidate for term 3, votes for itself ...
+tick  212  n2 ... becomes a candidate for term 3, votes for itself ...
+tick  213  n5 votes for n1 in term 3
+tick  214  n3 votes for n2 in term 3
+tick  214  n5 refuses to vote for n2 in term 3: it already voted for n1
+tick  215  n3 refuses to vote for n1 in term 3: it already voted for n2
+```
+
+The votes split 2 against 2. Neither candidate reaches 3, so term 3 has **no
+leader**. That's allowed: "at most one", not "exactly one". The random
+timers break the tie in the next round:
+
+```
+tick  226  n3 ... becomes a candidate for term 4 ...
+tick  228  n1 steps down to follower: was candidate, n3 is already in term 4
+tick  228  n1 votes for n3 in term 4
+tick  229  n2 steps down to follower: was candidate, n3 is already in term 4
+tick  232  n3 wins term 4 with votes from n2, n3 and n5 and becomes LEADER
+```
+
+### Why `raft/` is pure
+
+`raft.Node` never reads the clock, opens a socket, touches a file or starts a
+goroutine. The code around it drives it:
+
+```go
+node.Tick()        // "one tick of time passed"
+node.Step(msg)     // "this message arrived"
+if node.HasReady() {
+    rd := node.Ready()
+    save(rd.HardState, rd.Entries) // 1. to disk, fsync
+    send(rd.Messages)              // 2. only after saving!
+    apply(rd.CommittedEntries)     // 3.
+    node.Advance()                 // 4. "done"
+}
+```
+
+That design buys us three things:
+
+- **Exact unit tests.** A test can say "tick exactly 10 times, then deliver
+  this vote" and check precisely what happens. No sleeps, no timing luck.
+- **Speed.** Simulated time costs nothing. The safety test below runs 1,000
+  clusters for 500 ticks each in about one second.
+- **Determinism.** Given the same inputs in the same order, `raft` does the
+  same thing every time. Even its randomness (the election timers) comes
+  from a random generator passed in from outside.
+
+A test (`TestPackageIsPure`) reads `raft/`'s source files and fails if they
+import `time`, `os`, `net`, `sync` or a random package, or contain a `go`
+statement.
+
+### How the simulator works
+
+Each tick, the simulator does three things:
+
+1. **Faults:** crashed nodes whose downtime is over restart; then crashes
+   may happen (a random node, or "the leader every 100 ticks").
+2. **Network:** every message whose delay has passed is delivered. Each
+   message is lost with some probability (5% by default) or delayed by a
+   random 1–3 ticks. Different delays mean messages can **overtake** each
+   other.
+3. **Clock:** every running node gets `Tick()`.
+
+When a node has a `Ready`, the simulator handles it like a real server:
+copy `HardState` and entries to the node's fake **disk**, then put the
+messages on the network. A **crash** throws the node object away and keeps
+only its disk. A **restart** builds a new node from that disk, which is why
+a restarted node remembers its term and vote.
+
+**Seeds.** Every random choice (message loss, delays, crash times, each
+node's election timer) comes from one random generator started from a
+seed. Same seed, same choices, same story, every time. When a test fails,
+it prints the seed and a command that replays the exact failing run:
+
+```
+seed 1: tick 20  SAFETY VIOLATION: n2 voted for both n1 and n3 in term 1
+replay: go run ./cmd/quorum-sim -seed 1 -drop 0.2 -max-delay 6 -crash-rate 0.03 ...
+```
+
+A timing bug in a real cluster might happen once a month and never again
+while you watch. In the simulator it happens every time you replay that seed.
+
+The simulator also acts as a **referee**. It watches every vote and every
+election and records a `SAFETY VIOLATION` if any node votes twice in one
+term or any term gets two leaders.
+
+### How it's tested
+
+- **Vote rules (unit tests):** stale term, already voted, same candidate
+  retrying, every log comparison case from the table above, and a vote that
+  must be in the same `Ready` as its reply, so it's saved before it's sent.
+- **Election safety:** 1,000 seeds of chaos: 20% of messages lost, delays of
+  1–6 ticks, random crashes of *any* node (sometimes most of the cluster),
+  and the leader crashed every 40 ticks. Totals: 45,425 elections, 22,081
+  crashes and 16,347 terms where two or more candidates competed. **Zero
+  violations.**
+- **Liveness:** crash the leader, measure how long until a new one is
+  elected, and repeat 1,500 times. Average 19.9 ticks, worst 89, allowed
+  200. Random timers mean there's no mathematical upper limit, so we
+  measured: across 100,000 leader crashes, half took 17 ticks or less,
+  99.99% took 97 or less, and the slowest took 121.
+- **Determinism:** each seed is run twice, and the two event logs must be
+  identical, letter for letter.
+- **No majority, no leader:** with 3 of 5 nodes crashed, the 2 survivors
+  keep trying but never elect anyone.
+
+**We planted a bug to prove the safety test works.** One changed line let a
+follower vote again in a term where it had already voted. The safety test
+failed on **all 1,000 seeds**. The "two leaders" check alone caught it on
+684 of them, like this:
+
+```
+tick  134  SAFETY VIOLATION: n1 voted for both n2 and n3 in term 4
+tick  135  SAFETY VIOLATION: n4 voted for both n2 and n3 in term 4
+tick  139  n2 wins term 4 with votes from n2, n4 and n5 and becomes LEADER
+tick  140  n3 wins term 4 with votes from n1, n3 and n4 and becomes LEADER
+tick  140  SAFETY VIOLATION: two leaders in term 4: n2 and n3
+```
+
+n1 and n4 each voted twice, so both candidates reached 3 votes. Then we
+removed the bug, and the tests pass again.
+
+### What's next
+
+Heartbeats are empty for now. In prompt 4 the same AppendEntries messages
+will carry log entries. Then the "log at least as up to date" voting rule
+starts protecting real data.
+
+### Try it
+
+```bash
+go run ./cmd/quorum-sim -seed 42
+go run ./cmd/quorum-sim -seed 5
+go run ./cmd/quorum-sim -seed 7 -drop 0.3 -crash-rate 0.02 -ticks 500
+go test -v -run 'TestElectionSafety|TestLiveness' ./sim
+```

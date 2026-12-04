@@ -5,7 +5,8 @@ A fault-tolerant distributed key-value store written in Go, built on the
 scratch (no Raft libraries).
 
 > Status: early development. A single-server key-value store with a
-> crash-safe write-ahead log works today; Raft replication is next.
+> crash-safe write-ahead log works, and Raft leader election runs in a
+> deterministic simulator (`make sim`). Log replication is next.
 
 ## Goals
 
@@ -32,6 +33,7 @@ scratch (no Raft libraries).
 | `cmd/quorum-server/` | Server binary |
 | `cmd/quorum-cli/` | Command-line client |
 | `cmd/quorum-bench/` | Benchmark tool |
+| `cmd/quorum-sim/` | Prints the election story of a simulated cluster |
 | `deploy/` | Docker and cluster configs |
 | `docs/` | Documentation, including `LEARN.md` |
 
