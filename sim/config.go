@@ -35,6 +35,21 @@ type Config struct {
 	// minority, (Nodes-1)/2, so a majority can always elect a leader. Set it
 	// to Nodes to allow crashing everyone.
 	MaxDown int
+
+	// CalmAt, if positive, is the tick at which the chaos stops: from then on
+	// no message is lost, no node crashes, clients stop writing, and every
+	// crashed node restarts. Used to check that the cluster then converges.
+	CalmAt int
+
+	// WriteRate is the chance, each tick, that a client sends a new write to
+	// the current leader. A write that finds no leader waits and retries.
+	WriteRate float64
+	// MaxWrites stops clients after that many writes. Zero means no limit.
+	MaxWrites int
+	// MaxEntriesPerMsg caps the entries in one AppendEntries; 0 means the
+	// raft default. Small values make replication happen in more, smaller
+	// steps, which creates more interleavings to test.
+	MaxEntriesPerMsg int
 }
 
 // withDefaults fills in zero fields with their defaults.
@@ -82,6 +97,10 @@ func (c Config) validate() error {
 		return errors.New("sim: LeaderCrashEvery must not be negative")
 	case c.MaxDown < 0 || c.MaxDown > c.Nodes:
 		return fmt.Errorf("sim: MaxDown must be 0 to %d, got %d", c.Nodes, c.MaxDown)
+	case c.WriteRate < 0 || c.WriteRate > 1:
+		return fmt.Errorf("sim: WriteRate must be between 0 and 1, got %v", c.WriteRate)
+	case c.CalmAt < 0 || c.MaxWrites < 0 || c.MaxEntriesPerMsg < 0:
+		return errors.New("sim: CalmAt, MaxWrites and MaxEntriesPerMsg must not be negative")
 	}
 	return nil
 }
@@ -101,6 +120,10 @@ func (c *Config) RegisterFlags(fs *flag.FlagSet) {
 	fs.IntVar(&c.MinDowntime, "min-downtime", c.MinDowntime, "fewest ticks a crashed node stays down")
 	fs.IntVar(&c.MaxDowntime, "max-downtime", c.MaxDowntime, "most ticks a crashed node stays down")
 	fs.IntVar(&c.MaxDown, "max-down", c.MaxDown, "most nodes down at once (0 = a minority)")
+	fs.IntVar(&c.CalmAt, "calm-at", c.CalmAt, "tick at which drops, crashes and writes stop and crashed nodes restart (0 = never)")
+	fs.Float64Var(&c.WriteRate, "write-rate", c.WriteRate, "chance per tick that a client sends a write to the leader")
+	fs.IntVar(&c.MaxWrites, "max-writes", c.MaxWrites, "stop clients after this many writes (0 = no limit)")
+	fs.IntVar(&c.MaxEntriesPerMsg, "max-entries-per-msg", c.MaxEntriesPerMsg, "most entries in one AppendEntries (0 = raft default)")
 }
 
 // Args returns command-line flags that reproduce c, for printing a
@@ -120,5 +143,9 @@ func (c Config) Args() []string {
 		"-min-downtime", strconv.Itoa(c.MinDowntime),
 		"-max-downtime", strconv.Itoa(c.MaxDowntime),
 		"-max-down", strconv.Itoa(c.MaxDown),
+		"-calm-at", strconv.Itoa(c.CalmAt),
+		"-write-rate", f(c.WriteRate),
+		"-max-writes", strconv.Itoa(c.MaxWrites),
+		"-max-entries-per-msg", strconv.Itoa(c.MaxEntriesPerMsg),
 	}
 }

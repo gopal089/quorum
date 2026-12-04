@@ -11,7 +11,7 @@ type EventKind uint8
 const (
 	// EvCrash: a node crashed.
 	EvCrash EventKind = iota + 1
-	// EvRestart: a node restarted from its saved HardState.
+	// EvRestart: a node restarted from its saved HardState and log.
 	EvRestart
 	// EvCampaign: a node's election timer ran out and it became a candidate.
 	EvCampaign
@@ -25,6 +25,30 @@ const (
 	EvStepDown
 	// EvViolation: a safety property was broken. This is always a bug.
 	EvViolation
+	// EvPropose: a client's write was added to the leader's log at First.
+	EvPropose
+	// EvNoop: a new leader added its start-of-term no-op entry at First.
+	EvNoop
+	// EvStore: a follower saved entries First..Last sent by leader Peer.
+	EvStore
+	// EvReject: a follower rejected AppendEntries from leader Peer because
+	// its log does not match at First.
+	EvReject
+	// EvTruncate: a follower deleted entries First..Last that conflicted
+	// with leader Peer's log.
+	EvTruncate
+	// EvCommit: leader Node advanced its commit index over First..Last.
+	EvCommit
+)
+
+// The safety properties the simulator checks (Raft paper, Figure 3), plus
+// Simulator for internal errors that should never happen.
+const (
+	ElectionSafety     = "Election Safety"
+	LogMatching        = "Log Matching"
+	LeaderCompleteness = "Leader Completeness"
+	StateMachineSafety = "State Machine Safety"
+	Simulator          = "Simulator"
 )
 
 // Event is one notable thing that happened during a run.
@@ -35,7 +59,12 @@ type Event struct {
 	Term   uint64   // the term it happened in
 	Peer   uint64   // the other node involved, if any
 	Voters []uint64 // EvLeader: who voted for the winner
+	First  uint64   // log events: first entry index involved
+	Last   uint64   // log events: last entry index involved
 	Detail string   // extra explanation, such as why a vote was refused
+	// Property is the safety property an EvViolation breaks, such as
+	// LogMatching.
+	Property string
 }
 
 // String describes the event in plain English, prefixed with its tick.
@@ -58,11 +87,34 @@ func (e Event) String() string {
 	case EvStepDown:
 		s = fmt.Sprintf("n%d steps down to follower: %s", e.Node, e.Detail)
 	case EvViolation:
-		s = "SAFETY VIOLATION: " + e.Detail
+		s = fmt.Sprintf("SAFETY VIOLATION (%s): %s", e.Property, e.Detail)
+	case EvPropose:
+		s = fmt.Sprintf("a client asks leader n%d to write %s. n%d adds it to its log as entry %d (term %d)",
+			e.Node, e.Detail, e.Node, e.First, e.Term)
+	case EvNoop:
+		s = fmt.Sprintf("n%d adds a no-op as entry %d (term %d), so it has an entry from its own term to commit",
+			e.Node, e.First, e.Term)
+	case EvStore:
+		s = fmt.Sprintf("n%d saves %s from leader n%d", e.Node, entryRange(e.First, e.Last), e.Peer)
+	case EvReject:
+		s = fmt.Sprintf("n%d rejects leader n%d's entries: %s", e.Node, e.Peer, e.Detail)
+	case EvTruncate:
+		s = fmt.Sprintf("n%d deletes its %s (%s): they conflict with leader n%d's log",
+			e.Node, entryRange(e.First, e.Last), e.Detail, e.Peer)
+	case EvCommit:
+		s = fmt.Sprintf("n%d COMMITS %s: %s", e.Node, entryRange(e.First, e.Last), e.Detail)
 	default:
 		s = fmt.Sprintf("event %d on n%d", e.Kind, e.Node)
 	}
 	return fmt.Sprintf("tick %4d  %s", e.Tick, s)
+}
+
+// entryRange formats "entry 5" or "entries 5-7".
+func entryRange(first, last uint64) string {
+	if first == last {
+		return fmt.Sprintf("entry %d", first)
+	}
+	return fmt.Sprintf("entries %d-%d", first, last)
 }
 
 // nodeList formats IDs as "n1, n3 and n4".
@@ -71,12 +123,17 @@ func nodeList(ids []uint64) string {
 	for i, id := range ids {
 		names[i] = fmt.Sprintf("n%d", id)
 	}
-	switch len(names) {
+	return joinAnd(names)
+}
+
+// joinAnd joins items as "a, b and c".
+func joinAnd(items []string) string {
+	switch len(items) {
 	case 0:
 		return "nobody"
 	case 1:
-		return names[0]
+		return items[0]
 	default:
-		return strings.Join(names[:len(names)-1], ", ") + " and " + names[len(names)-1]
+		return strings.Join(items[:len(items)-1], ", ") + " and " + items[len(items)-1]
 	}
 }
