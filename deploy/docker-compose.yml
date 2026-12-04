@@ -1,0 +1,61 @@
+# A five-node Quorum cluster. Run from the repository root:
+#
+#   docker compose -f deploy/docker-compose.yml up --build -d
+#   go run ./cmd/quorum-cli status            # nodes answer on localhost:8081-8085
+#   go run ./cmd/quorum-cli put color blue
+#   docker compose -f deploy/docker-compose.yml kill node3    # SIGKILL one node
+#   docker compose -f deploy/docker-compose.yml start node3   # bring it back
+#   docker compose -f deploy/docker-compose.yml logs -f node1
+#   docker compose -f deploy/docker-compose.yml down          # add -v to delete the data
+#
+# Each node keeps its Raft log in its own volume, so data survives
+# restarts and `down` (but not `down -v`). Nodes reach each other on the
+# compose network as nodeN:9000; clients on your machine use
+# localhost:808N, which is also what followers put in their redirects.
+
+name: quorum
+
+x-node: &node
+  build:
+    context: ..
+    dockerfile: deploy/Dockerfile
+  image: quorum:dev
+  restart: "no"
+  stop_grace_period: 10s
+
+x-peers: &peers "1=node1:9000,2=node2:9000,3=node3:9000,4=node4:9000,5=node5:9000"
+x-client-urls: &client-urls "1=http://localhost:8081,2=http://localhost:8082,3=http://localhost:8083,4=http://localhost:8084,5=http://localhost:8085"
+
+services:
+  node1:
+    <<: *node
+    command: [-id, "1", -data-dir, /data, -addr, ":8080", -raft-addr, ":9000", -peers, *peers, -client-urls, *client-urls]
+    ports: ["8081:8080"]
+    volumes: ["node1-data:/data"]
+  node2:
+    <<: *node
+    command: [-id, "2", -data-dir, /data, -addr, ":8080", -raft-addr, ":9000", -peers, *peers, -client-urls, *client-urls]
+    ports: ["8082:8080"]
+    volumes: ["node2-data:/data"]
+  node3:
+    <<: *node
+    command: [-id, "3", -data-dir, /data, -addr, ":8080", -raft-addr, ":9000", -peers, *peers, -client-urls, *client-urls]
+    ports: ["8083:8080"]
+    volumes: ["node3-data:/data"]
+  node4:
+    <<: *node
+    command: [-id, "4", -data-dir, /data, -addr, ":8080", -raft-addr, ":9000", -peers, *peers, -client-urls, *client-urls]
+    ports: ["8084:8080"]
+    volumes: ["node4-data:/data"]
+  node5:
+    <<: *node
+    command: [-id, "5", -data-dir, /data, -addr, ":8080", -raft-addr, ":9000", -peers, *peers, -client-urls, *client-urls]
+    ports: ["8085:8080"]
+    volumes: ["node5-data:/data"]
+
+volumes:
+  node1-data:
+  node2-data:
+  node3-data:
+  node4-data:
+  node5-data:

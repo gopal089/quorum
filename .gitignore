@@ -25,3 +25,6 @@ coverage.*
 # Local env files
 .env
 .env.*
+
+# Local cluster from scripts/cluster.sh
+/.cluster/
