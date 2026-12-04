@@ -153,15 +153,20 @@ func (s *Server) apply(e raft.Entry) error {
 func (s *Server) afterReady() {
 	st := s.node.Status()
 	s.status.Store(&st)
-	now := leadership{st.Role, st.Term}
+	now := leadership{st.Role, st.Term, st.Lead}
 	if now == s.lastLeadership {
 		return
 	}
+	prev := s.lastLeadership
 	s.lastLeadership = now
 	switch {
 	case st.Role == raft.Leader:
 		s.log.Info("became leader", "term", st.Term)
-	case st.Role == raft.Follower && st.Lead != raft.None:
+	case st.Role == raft.Candidate && prev.role != raft.Candidate:
+		// Logged once per run of failed elections, not on every retry, so
+		// a node cut off from the majority does not flood the log.
+		s.log.Info("heard from no leader in time; starting an election", "term", st.Term)
+	case st.Lead != raft.None && st.Lead != prev.lead:
 		s.log.Info("following", "leader", fmt.Sprintf("n%d", st.Lead), "term", st.Term)
 	}
 	for idx, p := range s.waiters {

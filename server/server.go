@@ -154,6 +154,7 @@ func (noSender) Send([]raft.Message) {}
 type leadership struct {
 	role raft.Role
 	term uint64
+	lead uint64
 }
 
 // proposal is a request waiting for its log entry to be applied.
@@ -246,7 +247,7 @@ func Open(cfg Config) (*Server, error) {
 	}
 	st := node.Status()
 	s.status.Store(&st)
-	s.lastLeadership = leadership{st.Role, st.Term}
+	s.lastLeadership = leadership{st.Role, st.Term, st.Lead}
 	log.Info("raft node started", "term", hs.Term, "vote", hs.Vote, "log_entries", len(entries),
 		"commit", hs.Commit, "cluster_size", len(cfg.Peers))
 
