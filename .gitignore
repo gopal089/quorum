@@ -1,0 +1,27 @@
+# Binaries
+/bin/
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Test and profiling output
+*.test
+*.out
+*.prof
+coverage.*
+
+# Local node data (WAL, snapshots) from manual runs
+/data/
+*.wal
+*.snap
+
+# Editors and OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+
+# Local env files
+.env
+.env.*
