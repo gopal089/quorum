@@ -15,6 +15,9 @@ type Rand interface {
 	IntN(n int) int
 }
 
+// DefaultMaxEntriesPerMsg is the default for Config.MaxEntriesPerMsg.
+const DefaultMaxEntriesPerMsg = 64
+
 // Config describes one node. To restart a node after a crash, pass the
 // HardState and Entries it saved before the crash.
 type Config struct {
@@ -27,8 +30,13 @@ type Config struct {
 	// starting an election (Raft section 5.2). Must be greater than
 	// HeartbeatTick.
 	ElectionTick int
-	// HeartbeatTick is how many ticks a leader waits between heartbeats.
+	// HeartbeatTick is how many ticks a leader waits between AppendEntries
+	// rounds (heartbeats, which also carry any entries a follower is missing).
 	HeartbeatTick int
+	// MaxEntriesPerMsg caps how many entries one AppendEntries carries, so a
+	// follower that is far behind catches up in several bounded messages.
+	// Zero means DefaultMaxEntriesPerMsg.
+	MaxEntriesPerMsg int
 	// Rand supplies randomness for election timeouts.
 	Rand Rand
 
@@ -38,12 +46,18 @@ type Config struct {
 	// Entries is the log saved before a restart, starting at index 1.
 	Entries []Entry
 	// Applied is the highest log index the state machine has already
-	// applied. Zero means "apply every committed entry again".
+	// applied. Zero means "apply every committed entry again", which is
+	// right for a state machine that lives only in memory.
 	Applied uint64
 }
 
-// ErrNotLeader is returned by Propose on a node that is not the leader.
-var ErrNotLeader = errors.New("raft: not the leader")
+var (
+	// ErrNotLeader is returned by Propose on a node that is not the leader.
+	ErrNotLeader = errors.New("raft: not the leader")
+	// ErrEmptyProposal is returned by Propose for empty data. Empty entries
+	// are reserved for the no-op a new leader appends.
+	ErrEmptyProposal = errors.New("raft: proposal data must not be empty")
+)
 
 // Node is one Raft participant. It is a pure state machine: it never touches
 // the network, the disk or the clock, and it starts no goroutines. The caller
@@ -61,6 +75,7 @@ type Node struct {
 	peers         []uint64 // sorted, includes id
 	electionTick  int
 	heartbeatTick int
+	maxMsgEntries int
 	rand          Rand
 
 	role    Role
@@ -78,10 +93,23 @@ type Node struct {
 	// votes holds the RequestVote responses a candidate has received in the
 	// current term: true for granted, false for refused.
 	votes map[uint64]bool
+	// prs holds the leader's view of each follower (Figure 2, "Volatile
+	// state on leaders"). Nil unless this node is the leader.
+	prs map[uint64]*progress
 
 	msgs          []Message // outbox, emptied by Advance
 	prevHardState HardState // the HardState the caller last saved
 	pending       *readyMark
+}
+
+// progress is what the leader knows about one follower's log.
+type progress struct {
+	// match is matchIndex: the highest index known to be replicated on the
+	// follower. Only goes up.
+	match uint64
+	// next is nextIndex: the index of the next entry to send. It starts just
+	// past the leader's log and moves back when the follower rejects.
+	next uint64
 }
 
 // readyMark remembers what the last Ready handed out, so Advance can mark
@@ -89,6 +117,7 @@ type Node struct {
 type readyMark struct {
 	hardState HardState
 	lastEntry uint64 // index of the last entry in Ready.Entries
+	lastTerm  uint64 // and its term
 	msgs      int    // number of messages in Ready.Messages
 	applied   uint64 // index of the last entry in Ready.CommittedEntries
 }
@@ -114,6 +143,10 @@ func NewNode(cfg Config) (*Node, error) {
 		return nil, fmt.Errorf("raft: Applied %d is past HardState.Commit %d", cfg.Applied, hs.Commit)
 	}
 
+	maxEntries := cfg.MaxEntriesPerMsg
+	if maxEntries == 0 {
+		maxEntries = DefaultMaxEntriesPerMsg
+	}
 	peers := slices.Clone(cfg.Peers)
 	slices.Sort(peers)
 	n := &Node{
@@ -121,6 +154,7 @@ func NewNode(cfg Config) (*Node, error) {
 		peers:         peers,
 		electionTick:  cfg.ElectionTick,
 		heartbeatTick: cfg.HeartbeatTick,
+		maxMsgEntries: maxEntries,
 		rand:          cfg.Rand,
 		role:          Follower,
 		term:          hs.Term,
@@ -158,6 +192,9 @@ func (c Config) validate() error {
 		return fmt.Errorf("raft: Config.ElectionTick (%d) must be greater than HeartbeatTick (%d)",
 			c.ElectionTick, c.HeartbeatTick)
 	}
+	if c.MaxEntriesPerMsg < 0 {
+		return errors.New("raft: Config.MaxEntriesPerMsg must not be negative")
+	}
 	if c.Rand == nil {
 		return errors.New("raft: Config.Rand is required")
 	}
@@ -173,7 +210,10 @@ func (n *Node) Tick() {
 		n.heartbeatElapsed++
 		if n.heartbeatElapsed >= n.heartbeatTick {
 			n.heartbeatElapsed = 0
-			n.broadcastHeartbeat()
+			// Figure 2, Leaders: "repeat during idle periods to prevent
+			// election timeouts". Our heartbeats also carry any entries a
+			// follower is missing, which retries lost messages.
+			n.broadcastAppend()
 		}
 		return
 	}
@@ -223,7 +263,7 @@ func (n *Node) Step(m Message) error {
 		case MsgVote:
 			n.send(Message{Type: MsgVoteResp, To: m.From, VoteGranted: false})
 		case MsgApp:
-			n.send(Message{Type: MsgAppResp, To: m.From, Success: false})
+			n.send(Message{Type: MsgAppResp, To: m.From, Success: false, Index: m.PrevLogIndex})
 		}
 		return nil
 	}
@@ -242,17 +282,23 @@ func (n *Node) Step(m Message) error {
 	return nil
 }
 
-// Propose appends data to the leader's log as a new entry. It returns
-// ErrNotLeader on any other node; the caller should retry with the leader.
+// Propose appends data to the leader's log as a new entry in the current
+// term and starts replicating it. It returns ErrNotLeader on any other node
+// (the caller should retry with the leader) and ErrEmptyProposal for empty
+// data.
 //
-// The new entry appears in the next Ready's Entries so the caller can save
-// it. Replicating entries to followers and committing them is the job of
-// AppendEntries log replication (Raft section 5.3), which builds on this.
+// A nil error does not mean the entry will be committed: if this leader
+// loses its leadership first, a later leader may overwrite the entry. The
+// entry is committed when it shows up in Ready.CommittedEntries.
 func (n *Node) Propose(data []byte) error {
 	if n.role != Leader {
 		return ErrNotLeader
 	}
-	n.log.append(Entry{Index: n.log.lastIndex() + 1, Term: n.term, Data: bytes.Clone(data)})
+	if len(data) == 0 {
+		return ErrEmptyProposal
+	}
+	n.appendEntry(bytes.Clone(data))
+	n.broadcastAppend()
 	return nil
 }
 
@@ -278,7 +324,8 @@ func (n *Node) Ready() Ready {
 	}
 	mark := &readyMark{hardState: rd.HardState, msgs: len(rd.Messages), applied: n.applied}
 	if len(rd.Entries) > 0 {
-		mark.lastEntry = rd.Entries[len(rd.Entries)-1].Index
+		last := rd.Entries[len(rd.Entries)-1]
+		mark.lastEntry, mark.lastTerm = last.Index, last.Term
 	}
 	if len(rd.CommittedEntries) > 0 {
 		mark.applied = rd.CommittedEntries[len(rd.CommittedEntries)-1].Index
@@ -299,8 +346,10 @@ func (n *Node) Advance() {
 	if !p.hardState.IsEmpty() {
 		n.prevHardState = p.hardState
 	}
-	n.log.stableTo(p.lastEntry)
+	n.log.stableTo(p.lastEntry, p.lastTerm)
 	n.msgs = slices.Clone(n.msgs[p.msgs:])
+	// Figure 2, All Servers: "If commitIndex > lastApplied: increment
+	// lastApplied, apply log[lastApplied] to state machine."
 	n.applied = max(n.applied, p.applied)
 }
 
@@ -313,6 +362,7 @@ func (n *Node) Status() Status {
 		Vote:      n.vote,
 		Lead:      n.lead,
 		Commit:    n.commit,
+		Applied:   n.applied,
 		LastIndex: n.log.lastIndex(),
 		LastTerm:  n.log.lastTerm(),
 	}
@@ -385,19 +435,41 @@ func (n *Node) wonElection() bool {
 // quorum is the number of nodes that make a majority.
 func (n *Node) quorum() int { return len(n.peers)/2 + 1 }
 
-// ---- AppendEntries ----
+// ---- log replication (Raft sections 5.3 and 5.4) ----
 
-// broadcastHeartbeat sends an empty AppendEntries to every follower.
-func (n *Node) broadcastHeartbeat() {
+// appendEntry adds an entry from the current term to the leader's own log.
+func (n *Node) appendEntry(data []byte) {
+	n.log.append(Entry{Index: n.log.lastIndex() + 1, Term: n.term, Data: data})
+	// The leader's own log counts toward the majority. Counting it before
+	// the entry is on disk is safe: Ready hands the entry out for saving
+	// before any message that could lead to its commit is sent, and
+	// committed entries are applied only after that save.
+	n.maybeCommit() // a one-node cluster commits right away
+}
+
+// broadcastAppend sends AppendEntries to every follower.
+func (n *Node) broadcastAppend() {
 	for _, p := range n.peers {
-		if p == n.id {
-			continue
+		if p != n.id {
+			n.sendAppend(p)
 		}
-		// A heartbeat with no entries. Log replication (section 5.3) fills in
-		// PrevLogIndex, PrevLogTerm, Entries and LeaderCommit from each
-		// follower's nextIndex.
-		n.send(Message{Type: MsgApp, To: p})
 	}
+}
+
+// sendAppend sends one AppendEntries to follower to: the entries from its
+// nextIndex on (at most maxMsgEntries of them), with the entry just before
+// them as the consistency check. With nothing to send it is a heartbeat.
+func (n *Node) sendAppend(to uint64) {
+	pr := n.prs[to]
+	prev := pr.next - 1
+	n.send(Message{
+		Type:         MsgApp,
+		To:           to,
+		PrevLogIndex: prev,
+		PrevLogTerm:  n.log.term(prev),
+		Entries:      n.log.slice(prev, prev+uint64(n.maxMsgEntries)),
+		LeaderCommit: n.commit,
+	})
 }
 
 // handleAppendEntries handles an AppendEntries from the leader of the
@@ -407,7 +479,7 @@ func (n *Node) handleAppendEntries(m Message) {
 	case Leader:
 		// Another leader in our own term would break Election Safety. It
 		// cannot happen while every node follows the voting rules; refuse.
-		n.send(Message{Type: MsgAppResp, To: m.From, Success: false})
+		n.send(Message{Type: MsgAppResp, To: m.From, Success: false, Index: m.PrevLogIndex})
 		return
 	case Candidate:
 		// Figure 2, Candidates: "If AppendEntries RPC received from new
@@ -419,16 +491,112 @@ func (n *Node) handleAppendEntries(m Message) {
 	// election timer.
 	n.resetElectionTimer()
 
-	// Log replication adds the consistency check and appending here
-	// (Figure 2, AppendEntries receiver rules 2-5). A heartbeat carries no
-	// entries and PrevLogIndex 0, which every log matches.
-	n.send(Message{Type: MsgAppResp, To: m.From, Success: true})
+	// Figure 2, AppendEntries receiver rule 2: "Reply false if log doesn't
+	// contain an entry at prevLogIndex whose term matches prevLogTerm."
+	if !n.log.matchTerm(m.PrevLogIndex, m.PrevLogTerm) {
+		conflictIndex, conflictTerm := n.conflictHint(m.PrevLogIndex)
+		n.send(Message{
+			Type: MsgAppResp, To: m.From, Success: false, Index: m.PrevLogIndex,
+			ConflictIndex: conflictIndex, ConflictTerm: conflictTerm,
+		})
+		return
+	}
+
+	// Receiver rules 3 and 4: drop conflicting entries, append new ones.
+	lastNew := n.log.maybeAppend(m.PrevLogIndex, m.Entries)
+
+	// Receiver rule 5: "If leaderCommit > commitIndex, set commitIndex =
+	// min(leaderCommit, index of last new entry)." Only entries this message
+	// proved to match the leader's log can be marked committed; anything
+	// after lastNew may still be a stale leftover.
+	if c := min(m.LeaderCommit, lastNew); c > n.commit {
+		n.commit = c
+	}
+	n.send(Message{Type: MsgAppResp, To: m.From, Success: true, Index: lastNew})
 }
 
-// handleAppendResponse handles a follower's answer to AppendEntries. A
-// response with a higher term was already handled in Step (the leader steps
-// down). Log replication uses the rest to update nextIndex and matchIndex.
-func (n *Node) handleAppendResponse(Message) {}
+// conflictHint tells the leader where to back up to after rejecting
+// prevIndex, so it can skip a whole term of mismatched entries in one round
+// trip instead of one entry per round trip (section 5.3, the optimization
+// described at the end).
+func (n *Node) conflictHint(prevIndex uint64) (index, term uint64) {
+	if prevIndex > n.log.lastIndex() {
+		// Our log is too short: the leader should start right after it.
+		return n.log.lastIndex() + 1, 0
+	}
+	term = n.log.term(prevIndex)
+	return n.log.firstIndexOfTerm(prevIndex, term), term
+}
+
+// handleAppendResponse updates the leader's view of one follower.
+func (n *Node) handleAppendResponse(m Message) {
+	if n.role != Leader {
+		return
+	}
+	pr := n.prs[m.From]
+
+	if m.Success {
+		// Figure 2, Leaders: "If successful: update nextIndex and matchIndex
+		// for follower." Responses can arrive out of order, so only move
+		// forward.
+		if m.Index > pr.match {
+			pr.match = m.Index
+			n.maybeCommit()
+		}
+		pr.next = max(pr.next, m.Index+1)
+		if pr.next <= n.log.lastIndex() {
+			n.sendAppend(m.From) // keep going while the follower is behind
+		}
+		return
+	}
+
+	// Figure 2, Leaders: "If AppendEntries fails because of log
+	// inconsistency: decrement nextIndex and retry." A rejection of
+	// anything but our latest probe is stale: we already moved on.
+	if m.Index != pr.next-1 {
+		return
+	}
+	next := m.ConflictIndex
+	if m.ConflictTerm != 0 {
+		// If we also have entries from the follower's conflicting term,
+		// our logs agree up to our last entry of that term.
+		if last := n.log.lastIndexOfTerm(m.ConflictTerm); last != 0 {
+			next = last + 1
+		}
+	}
+	// Move back by at least one entry, never below what is known to match.
+	pr.next = max(min(next, m.Index), pr.match+1, 1)
+	n.sendAppend(m.From)
+}
+
+// maybeCommit advances commitIndex as far as the commit rule allows and
+// reports whether it moved.
+func (n *Node) maybeCommit() bool {
+	matches := make([]uint64, 0, len(n.peers))
+	for _, p := range n.peers {
+		if p == n.id {
+			matches = append(matches, n.log.lastIndex())
+		} else {
+			matches = append(matches, n.prs[p].match)
+		}
+	}
+	slices.Sort(matches)
+	// The highest index that a majority has reached.
+	majority := matches[len(matches)-n.quorum()]
+
+	// Figure 2, Leaders: "If there exists an N such that N > commitIndex, a
+	// majority of matchIndex[i] >= N, and log[N].term == currentTerm: set
+	// commitIndex = N." The term check is what Figure 8 is about: an entry
+	// from an earlier term can sit on a majority and still be overwritten,
+	// so it is committed only indirectly, by committing a later entry from
+	// the current term (section 5.4.2). Terms never go down along the log,
+	// so if log[majority] is from an older term, every smaller N is too.
+	if majority > n.commit && n.log.term(majority) == n.term {
+		n.commit = majority
+		return true
+	}
+	return false
+}
 
 // ---- role changes ----
 
@@ -443,6 +611,7 @@ func (n *Node) becomeFollower(term, lead uint64) {
 	n.role = Follower
 	n.lead = lead
 	n.votes = nil
+	n.prs = nil
 }
 
 func (n *Node) becomeCandidate() {
@@ -462,9 +631,26 @@ func (n *Node) becomeLeader() {
 	n.lead = n.id
 	n.votes = nil
 	n.heartbeatElapsed = 0
+
+	// Figure 2, "Volatile state on leaders (reinitialized after election)":
+	// nextIndex starts just past the leader's last entry, matchIndex at 0.
+	n.prs = make(map[uint64]*progress, len(n.peers)-1)
+	for _, p := range n.peers {
+		if p != n.id {
+			n.prs[p] = &progress{next: n.log.lastIndex() + 1}
+		}
+	}
+
+	// Section 8: "each leader commit[s] a blank no-op entry into the log at
+	// the start of its term." Entries from earlier terms can only be
+	// committed together with an entry from the current term (Figure 8);
+	// the no-op gives the new leader one right away, so earlier entries do
+	// not wait for the next client write.
+	n.appendEntry(nil)
+
 	// Figure 2, Leaders: "Upon election: send initial empty AppendEntries
-	// RPCs (heartbeat) to each server."
-	n.broadcastHeartbeat()
+	// RPCs (heartbeat) to each server." Ours carries the no-op.
+	n.broadcastAppend()
 }
 
 // resetElectionTimer restarts the election timer with a fresh random

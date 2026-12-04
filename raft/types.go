@@ -89,6 +89,22 @@ type Message struct {
 	VoteGranted bool
 	// Success is the AppendEntries result.
 	Success bool
+
+	// AppendEntriesResponse details, beyond Figure 2's term and success.
+	// Responses can arrive late, twice or out of order, so each one says
+	// which request it answers.
+	//
+	// Index: on success, the last index the follower's log now matches the
+	// leader's (PrevLogIndex + len(Entries)); on failure, the PrevLogIndex
+	// that was rejected.
+	Index uint64
+	// ConflictTerm and ConflictIndex are fast-backup hints sent on failure
+	// (Raft section 5.3, last paragraphs). If the follower's log is too
+	// short, ConflictTerm is 0 and ConflictIndex is its last index + 1.
+	// Otherwise ConflictTerm is the term of its entry at PrevLogIndex and
+	// ConflictIndex is the first index it holds from that term.
+	ConflictTerm  uint64
+	ConflictIndex uint64
 }
 
 // String returns a short human-readable description, for logs and tests.
@@ -103,7 +119,10 @@ func (m Message) String() string {
 		s += fmt.Sprintf(" prev=%d@%d entries=%d commit=%d",
 			m.PrevLogIndex, m.PrevLogTerm, len(m.Entries), m.LeaderCommit)
 	case MsgAppResp:
-		s += fmt.Sprintf(" success=%v", m.Success)
+		s += fmt.Sprintf(" success=%v index=%d", m.Success, m.Index)
+		if !m.Success {
+			s += fmt.Sprintf(" conflict=%d@%d", m.ConflictIndex, m.ConflictTerm)
+		}
 	}
 	return s
 }
@@ -112,8 +131,15 @@ func (m Message) String() string {
 type Entry struct {
 	Index uint64 // position in the log, starting at 1
 	Term  uint64 // term of the leader that created the entry
-	Data  []byte // the client command, opaque to raft
+	// Data is the client command, opaque to raft. It is empty only for the
+	// no-op entry a new leader appends at the start of its term; Propose
+	// refuses empty commands, so callers can skip empty entries when
+	// applying.
+	Data []byte
 }
+
+// IsNoop reports whether e is a leader's start-of-term no-op entry.
+func (e Entry) IsNoop() bool { return len(e.Data) == 0 }
 
 // HardState is the state a node must save to stable storage before it sends
 // any message (Figure 2, "Persistent state on all servers"). Commit is not in
@@ -159,7 +185,8 @@ type Status struct {
 	Term      uint64
 	Vote      uint64
 	Lead      uint64 // leader this node currently follows, or None
-	Commit    uint64
+	Commit    uint64 // commitIndex: highest entry known to be committed
+	Applied   uint64 // lastApplied: highest entry handed out for applying
 	LastIndex uint64
 	LastTerm  uint64
 }

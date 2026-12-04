@@ -276,15 +276,20 @@ func TestCandidateNeedsMajority(t *testing.T) {
 		}
 	}
 
-	// Figure 2: a new leader sends heartbeats to everyone right away.
+	// Figure 2: a new leader sends AppendEntries to everyone right away.
+	// Section 8: it starts its term with a no-op entry, which that first
+	// AppendEntries carries.
 	rd := handle(n)
 	if len(rd.Messages) != 4 {
-		t.Fatalf("new leader sent %v, want 4 heartbeats", rd.Messages)
+		t.Fatalf("new leader sent %v, want 4 AppendEntries", rd.Messages)
 	}
 	for _, m := range rd.Messages {
-		if m.Type != MsgApp || m.Term != 1 || len(m.Entries) != 0 {
-			t.Fatalf("new leader sent %v, want empty AppendEntries in term 1", m)
+		if m.Type != MsgApp || m.Term != 1 || len(m.Entries) != 1 || !m.Entries[0].IsNoop() {
+			t.Fatalf("new leader sent %v, want AppendEntries in term 1 carrying the no-op", m)
 		}
+	}
+	if len(rd.Entries) != 1 || rd.Entries[0].Index != 1 || rd.Entries[0].Term != 1 || !rd.Entries[0].IsNoop() {
+		t.Fatalf("new leader's Ready.Entries = %v, want the no-op 1@1 to save", rd.Entries)
 	}
 	if st := n.Status(); st.Lead != 1 {
 		t.Fatalf("leader's Lead = n%d, want itself", st.Lead)
@@ -518,14 +523,23 @@ func TestPropose(t *testing.T) {
 		t.Fatalf("Ready.Entries = %v, want the new entry", rd.Entries)
 	}
 	e := rd.Entries[0]
-	if e.Index != 1 || e.Term != 1 || string(e.Data) != "set color=blue" {
-		t.Fatalf("entry = %+v, want index 1, term 1, the original data", e)
+	// Index 1 is the leader's no-op, so the first client entry is index 2.
+	if e.Index != 2 || e.Term != 1 || string(e.Data) != "set color=blue" {
+		t.Fatalf("entry = %+v, want index 2, term 1, the original data", e)
+	}
+	for _, m := range rd.Messages {
+		if m.Type != MsgApp || len(m.Entries) == 0 || m.Entries[len(m.Entries)-1].Index != 2 {
+			t.Fatalf("Propose sent %v, want AppendEntries carrying entry 2", m)
+		}
 	}
 	if rd := handle(n); len(rd.Entries) != 0 {
 		t.Fatalf("saved entry handed out again: %v", rd.Entries)
 	}
-	if st := n.Status(); st.LastIndex != 1 || st.LastTerm != 1 {
-		t.Fatalf("leader log end = %d@%d, want 1@1", st.LastIndex, st.LastTerm)
+	if st := n.Status(); st.LastIndex != 2 || st.LastTerm != 1 || st.Commit != 0 {
+		t.Fatalf("leader = %+v, want log ending at 2@1 and nothing committed yet", st)
+	}
+	if err := n.Propose(nil); !errors.Is(err, ErrEmptyProposal) {
+		t.Fatalf("Propose(nil) = %v, want ErrEmptyProposal", err)
 	}
 }
 
