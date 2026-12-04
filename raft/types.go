@@ -1,0 +1,165 @@
+package raft
+
+import "fmt"
+
+// None is the zero node ID. It means "no node": no vote cast, no known leader.
+// Real node IDs start at 1.
+const None uint64 = 0
+
+// Role is the part a node currently plays in the cluster (Raft section 5.1).
+type Role uint8
+
+const (
+	// Follower is the default role: it answers requests from leaders and
+	// candidates and starts an election if it hears from neither.
+	Follower Role = iota
+	// Candidate is a node trying to become leader for a new term.
+	Candidate
+	// Leader handles client requests and sends heartbeats to keep its
+	// followers from starting elections.
+	Leader
+)
+
+// String returns "follower", "candidate" or "leader".
+func (r Role) String() string {
+	switch r {
+	case Follower:
+		return "follower"
+	case Candidate:
+		return "candidate"
+	case Leader:
+		return "leader"
+	default:
+		return fmt.Sprintf("Role(%d)", uint8(r))
+	}
+}
+
+// MessageType identifies one of the Raft RPCs or its response.
+type MessageType uint8
+
+const (
+	// MsgVote is a RequestVote RPC: a candidate asking for a vote.
+	MsgVote MessageType = iota + 1
+	// MsgVoteResp answers a MsgVote.
+	MsgVoteResp
+	// MsgApp is an AppendEntries RPC from a leader. With no entries it is a
+	// heartbeat.
+	MsgApp
+	// MsgAppResp answers a MsgApp.
+	MsgAppResp
+)
+
+// String returns the RPC name, such as "RequestVote".
+func (t MessageType) String() string {
+	switch t {
+	case MsgVote:
+		return "RequestVote"
+	case MsgVoteResp:
+		return "RequestVoteResponse"
+	case MsgApp:
+		return "AppendEntries"
+	case MsgAppResp:
+		return "AppendEntriesResponse"
+	default:
+		return fmt.Sprintf("MessageType(%d)", uint8(t))
+	}
+}
+
+// Message is one Raft RPC or response, travelling from one node to another.
+// The fields follow Figure 2 of the Raft paper. Each message type uses only
+// some of them; the others stay zero.
+type Message struct {
+	Type MessageType
+	From uint64 // sender: candidateId for RequestVote, leaderId for AppendEntries
+	To   uint64 // receiver
+	Term uint64 // sender's current term (every RPC and response carries it)
+
+	// RequestVote arguments: the candidate's last log entry, used by the
+	// voter to check that the candidate's log is at least as up to date.
+	LastLogIndex uint64
+	LastLogTerm  uint64
+
+	// AppendEntries arguments.
+	PrevLogIndex uint64  // index of the entry just before Entries
+	PrevLogTerm  uint64  // term of that entry
+	Entries      []Entry // empty for a heartbeat
+	LeaderCommit uint64  // leader's commit index
+
+	// VoteGranted is the RequestVote result.
+	VoteGranted bool
+	// Success is the AppendEntries result.
+	Success bool
+}
+
+// String returns a short human-readable description, for logs and tests.
+func (m Message) String() string {
+	s := fmt.Sprintf("%s n%d->n%d term=%d", m.Type, m.From, m.To, m.Term)
+	switch m.Type {
+	case MsgVote:
+		s += fmt.Sprintf(" lastLog=%d@%d", m.LastLogIndex, m.LastLogTerm)
+	case MsgVoteResp:
+		s += fmt.Sprintf(" granted=%v", m.VoteGranted)
+	case MsgApp:
+		s += fmt.Sprintf(" prev=%d@%d entries=%d commit=%d",
+			m.PrevLogIndex, m.PrevLogTerm, len(m.Entries), m.LeaderCommit)
+	case MsgAppResp:
+		s += fmt.Sprintf(" success=%v", m.Success)
+	}
+	return s
+}
+
+// Entry is one record in the replicated log.
+type Entry struct {
+	Index uint64 // position in the log, starting at 1
+	Term  uint64 // term of the leader that created the entry
+	Data  []byte // the client command, opaque to raft
+}
+
+// HardState is the state a node must save to stable storage before it sends
+// any message (Figure 2, "Persistent state on all servers"). Commit is not in
+// Figure 2's list; saving it lets a restarted node re-apply committed entries
+// without waiting to hear from a leader.
+type HardState struct {
+	Term   uint64 // latest term this node has seen
+	Vote   uint64 // candidate voted for in Term, or None
+	Commit uint64 // highest log index known to be committed
+}
+
+// IsEmpty reports whether hs is the zero HardState. In a Ready, an empty
+// HardState means "unchanged, nothing to save".
+func (hs HardState) IsEmpty() bool { return hs == HardState{} }
+
+// Ready is a batch of work the caller must do, in this order:
+//
+//  1. Save HardState (if not empty) and Entries to stable storage, and fsync.
+//  2. Send Messages.
+//  3. Apply CommittedEntries to the state machine.
+//  4. Call Node.Advance.
+//
+// Step 1 must finish before step 2: a node must never tell another node
+// about a vote or an entry that it could forget in a crash.
+type Ready struct {
+	HardState        HardState // empty if unchanged since the last Ready
+	Entries          []Entry   // new log entries to save
+	Messages         []Message // messages to send
+	CommittedEntries []Entry   // entries that are committed and not yet applied
+}
+
+// containsUpdates reports whether rd holds any work.
+func (rd Ready) containsUpdates() bool {
+	return !rd.HardState.IsEmpty() || len(rd.Entries) > 0 ||
+		len(rd.Messages) > 0 || len(rd.CommittedEntries) > 0
+}
+
+// Status is a snapshot of a node's volatile and persistent state, for tests,
+// the simulator and debugging.
+type Status struct {
+	ID        uint64
+	Role      Role
+	Term      uint64
+	Vote      uint64
+	Lead      uint64 // leader this node currently follows, or None
+	Commit    uint64
+	LastIndex uint64
+	LastTerm  uint64
+}
