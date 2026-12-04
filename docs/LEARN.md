@@ -884,3 +884,266 @@ make sim SEED=16 WRITES=20
 go test -v -run 'Figure8' ./raft
 go test -v -run 'SafetyUnderChaos|Converges|CatchesUp' ./sim
 ```
+
+---
+
+## 5. A real five-node cluster
+
+### What we built
+
+Until now, Raft only ran inside the simulator. Now each node is a real
+program, `quorum-server`, and five of them make a cluster:
+
+```
+        client (quorum-cli, curl, the Go client library)
+              │  HTTP: PUT/GET/DELETE/POST /kv/{key}
+              ▼
+ ┌──────────── one quorum-server process ─────────────┐
+ │  HTTP API ──► loop goroutine ──► raft.Node (pure)   │
+ │                  │    ▲                             │
+ │     save+fsync ◄─┤    ├── messages from other nodes │
+ │   storage (WAL)  │    │                             │
+ │                  ├────┴─► transport (gRPC) ─────────┼──► other nodes
+ │                  └─► apply to kv store              │
+ └─────────────────────────────────────────────────────┘
+```
+
+- `storage/raftstore.go` saves Raft's log entries and HardState in the WAL
+  from section 2.
+- `transport/` carries Raft messages between nodes over **gRPC**.
+- `server/` runs each node's **loop** and the HTTP API.
+- `kv/` gained **client sessions**, so retried requests are applied
+  exactly once.
+- `client/` and `quorum-cli` find the leader and retry for you.
+- `scripts/cluster.sh` and `deploy/docker-compose.yml` start five nodes.
+
+### The server loop
+
+`raft.Node` is pure: it never runs on its own. A single goroutine per node
+drives it:
+
+```go
+for {
+    select {
+    case <-ticker.C:        node.Tick()      // every 10 ms
+    case m := <-fromPeers:  node.Step(m)     // gRPC delivered a message
+    case p := <-proposals:  node.Propose(p)  // a client request
+    }
+    // also handle any other events already waiting (one fsync covers them all)
+    rd := node.Ready()
+    save(rd.HardState, rd.Entries)   // 1. write to disk + fsync
+    send(rd.Messages)                // 2. only now talk to other nodes
+    apply(rd.CommittedEntries)       // 3. update the key-value store, answer clients
+    node.Advance()                   // 4. done
+}
+```
+
+Only this goroutine touches the Raft node, so Raft needs no locks.
+Everything else (HTTP handlers, gRPC) talks to the loop through channels.
+
+With 10 ms ticks, a leader sends heartbeats every 30 ms (3 ticks), and a
+follower waits 150–300 ms (15–30 ticks) before starting an election.
+
+### Why save BEFORE sending
+
+The rule from `CLAUDE.md`: *always save HardState and log entries to disk
+before sending messages.* Here's what goes wrong otherwise. Say node n2
+sends "I vote for n1 in term 5", then crashes before the vote reaches disk:
+
+```
+n2: votes for n1 (sent!) ── crash ── restart: "term 5? I never voted."
+n2: votes for n3 in term 5  ← two votes in one term: n1 AND n3 can both win
+```
+
+The same goes for acknowledging entries: if a follower says "I have entry 7"
+and then forgets it, the leader may count entry 7 as committed while it
+really is on fewer than a majority of disks.
+
+**How we test it.** `server/order_test.go` wraps every node's "save" and
+"send" steps. Each time a message leaves a node, the test checks that
+whatever the message promises is already on disk: the term it carries, a
+vote it grants, entries it acknowledges or ships. In one run it checked
+124 acknowledgments, 124 shipments of entries and every vote. Nothing was
+sent before it was saved.
+
+**The planted bug.** We swapped two lines so the node sends *before*
+saving. The ordering test failed instantly, and it named the exact
+problem:
+
+```
+n2 sent RequestVoteResponse n2->n1 term=1 granted=true before saving: ...
+n2 sent AppendEntriesResponse n2->n1 success=true index=1 before saving:
+   it acknowledges entry 1, but only 0 entries are saved
+```
+
+But **all the SIGKILL tests still passed**, 3 runs out of 3. Why? `kill -9`
+kills the program, not the computer. Data handed to the operating system
+with `write()` still reaches the disk. The bug only bites if the crash
+lands in the few microseconds between "send" and "write", which almost
+never happens. A **power cut** is different: it also loses whatever was
+written but not yet fsynced, a window of milliseconds on every single
+request. So the bug can only be caught by:
+
+1. checking the *order* directly (our ordering test), or
+2. real power-cut testing (pulling the plug, or tools that simulate it).
+
+This is a big lesson in testing: some bugs are invisible to the obvious
+test. You need a test that checks the rule itself.
+
+### Deleting entries from an append-only log
+
+Sometimes a follower must delete entries that conflict with the new
+leader's log (section 4). But the WAL can only append! The trick: when
+entry 7 is saved again with different contents, replay treats it as "the log
+is now entries 1–6 plus this new entry 7; forget the old 7 and anything
+after it."
+
+```
+WAL records:  E1 E2 E3 E4 H   E3' H   E4' H
+replay:       [1 2 3 4]    → [1 2 3'] → [1 2 3' 4']
+```
+
+`E` is an entry record and `H` a HardState record. Within one save, entries
+are written before the HardState, with a single fsync. If a crash cuts a
+save in half, recovery keeps the first part, so a commit index never points
+at entries that aren't on disk.
+
+### gRPC between nodes
+
+`proto/raft.proto` describes the messages, field by field the same as
+`raft/types.go`. `make proto` generates Go code from it. A test fills every
+field of a `raft.Message`, sends it through protobuf and back, and fails if
+anything got lost. So adding a field to one file but not the other is
+caught.
+
+Raft messages are one-way: a vote is answered by a *separate* message
+later. So there's one RPC, `Send(Batch)`, carrying a batch of messages for
+one node. The transport is built so that **one slow node can't slow down the
+others**:
+
+- each peer has its own queue and its own sending goroutine,
+- `Send` never waits: if a peer's queue is full, the message is dropped
+  (Raft resends what matters with the next heartbeat),
+- every call has a 1-second timeout,
+- after a failure, the queued messages are thrown away (they're stale),
+  and the next try waits a little, backing off up to a cap.
+
+A test points one "peer" at a server that accepts connections but never
+answers. Messages to the healthy peer still arrive promptly.
+
+**A bug we found by running it.** At first the back-off cap was 1 second.
+When we killed the leader and later restarted it, the cluster's term jumped
+from 2 to 4 or 5. Here's what happened. The new leader was retrying the dead
+node only once a second. When the node came back, it didn't hear a heartbeat
+within its 150–300 ms election timeout. So it started an election it couldn't
+win (its log was behind), but its higher term made the real leader step
+down. The fix: cap the retry delay at half the shortest election timeout
+(75 ms). Now a returning node always hears from the leader first, and the
+term stays put. A Raft extension called **PreVote** fixes this for good. We
+may add it later.
+
+### Client requests go through the log
+
+Every request, including reads, becomes a log entry:
+
+1. The leader appends the command and remembers "client X is waiting for
+   entry 42".
+2. When entry 42 is committed and applied, the result goes back to client X.
+3. If the leader loses its leadership first, it can't know what happens to
+   entry 42 (a new leader may keep it or overwrite it). So it tells the
+   client "leadership changed, retry".
+
+Reading through the log is slow (a read costs a write and an fsync), but
+it's simple and **linearizable**: a read sees every write that finished
+before it started. Prompt 7 adds a faster way (ReadIndex).
+
+### Redirects
+
+Only the leader can add to the log. When a follower gets a request, it
+answers with a redirect:
+
+```
+HTTP/1.1 307 Temporary Redirect
+Location: http://127.0.0.1:8084/kv/color
+Quorum-Leader: 4
+```
+
+With `curl -L`, curl follows the redirect automatically. If no leader is
+known (an election is going on), the answer is `503` with `Retry-After: 1`.
+
+### Exactly-once: client IDs and sequence numbers
+
+Retries are dangerous. Picture this:
+
+```
+client:  APPEND log "+1" ──► leader applies it ──► reply lost in the network
+client:  (timeout) retry APPEND log "+1" ──► applied AGAIN → "+1+1"  ✗
+```
+
+The fix (from the Raft dissertation, §6.3): every client picks a random
+**client ID** and numbers its requests 1, 2, 3, … A retry reuses the same
+number. The key-value store keeps a **session table**:
+
+```
+client 7  →  last request: 12, result: OK
+```
+
+When request 12 from client 7 shows up again, the store skips it and
+returns the saved result (the response says `Quorum-Duplicate: true`).
+Because the table changes only through log entries, every node has the
+same table, and a restarted node rebuilds it by replaying its log.
+
+A client must send one request at a time, which is why `client.Client`
+serializes its calls. We added **APPEND** for testing, because applying an
+APPEND twice is visible, while applying a PUT twice isn't. One test puts a
+"lossy proxy" in front of the leader that throws away the first reply. The
+client retries, and the value contains the token once.
+
+### Running it
+
+```bash
+scripts/cluster.sh start        # 5 nodes on ports 8081-8085
+bin/quorum-cli put color blue
+bin/quorum-cli status
+scripts/cluster.sh kill-leader  # SIGKILL
+bin/quorum-cli status           # a new leader, a higher term
+```
+
+A real run:
+
+```
+NODE  ROLE      TERM  LEADER  COMMIT  APPLIED  LOG  KEYS  URL
+n1    follower  2     n3      12      12       12   7     http://127.0.0.1:8081
+n2    follower  2     n3      12      12       12   7     http://127.0.0.1:8082
+n3    LEADER    2     n3      12      12       12   7     http://127.0.0.1:8083
+?     DOWN      -     -       -       -        -    -     http://127.0.0.1:8084
+n5    follower  2     n3      12      12       12   7     http://127.0.0.1:8085
+```
+
+n4 was the leader of term 1 until it was killed. The next write went
+through 325 ms after it started, election included: n3 had won term 2. Every
+value written before the crash was still there.
+
+Or with Docker: `docker compose -f deploy/docker-compose.yml up --build -d`.
+
+### How it's tested
+
+- **In-process clusters** (`server/`, `client/`, `cmd/quorum-cli`): real
+  nodes with real gRPC and real fsyncs, inside one test. They cover
+  replication, redirects, no leader without a majority, exactly-once,
+  failover, restarting every node, a failing disk stopping the node, and
+  the ordering check.
+- **Real processes** (`cmd/quorum-server/cluster_test.go`): five
+  `quorum-server` programs on localhost.
+  - Writes reach every node.
+  - **The leader is SIGKILLed while 4 clients append.** In one run, 124
+    appends were acknowledged (40 before the kill). Every one was present
+    exactly once, and each client's appends were in order.
+  - A node killed while 100 writes happen catches up after restart.
+  - With 3 of 5 nodes down, writes fail. Bring one back and they work again.
+
+### What's next
+
+The log grows forever, and a restarted node replays all of it. Snapshots
+(prompt 6) fix that. Reads cost a full log write, which ReadIndex (prompt
+7) fixes.

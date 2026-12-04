@@ -79,6 +79,7 @@ No Raft libraries (no etcd/raft, hashicorp/raft, dragonboat, etc.).
 | `web/` | Browser demo |
 | `proto/` | Protobuf definitions and generated code |
 | `cmd/quorum-server/`, `cmd/quorum-cli/`, `cmd/quorum-bench/`, `cmd/quorum-sim/` | Binaries |
+| `scripts/` | Helper scripts, such as `cluster.sh` for a local five-node cluster |
 | `deploy/` | Docker and cluster configs |
 | `docs/` | Documentation, including `LEARN.md` |
 
