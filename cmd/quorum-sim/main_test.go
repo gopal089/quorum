@@ -1,0 +1,62 @@
+package main
+
+import (
+	"bytes"
+	"errors"
+	"strings"
+	"testing"
+)
+
+func TestDefaultRunTellsAStory(t *testing.T) {
+	var out, errOut bytes.Buffer
+	if err := run([]string{"-seed", "42"}, &out, &errOut); err != nil {
+		t.Fatalf("run: %v\n%s", err, errOut.String())
+	}
+	story := out.String()
+	for _, want := range []string{
+		"Simulating 5 Raft nodes for 300 ticks with seed 42",
+		"becomes a candidate for term 1",
+		"votes for",
+		"becomes LEADER",
+		"crashes",
+		"Safety:    OK",
+	} {
+		if !strings.Contains(story, want) {
+			t.Errorf("output has no %q:\n%s", want, story)
+		}
+	}
+
+	var again bytes.Buffer
+	if err := run([]string{"-seed", "42"}, &again, &errOut); err != nil {
+		t.Fatal(err)
+	}
+	if again.String() != story {
+		t.Fatal("the same seed printed a different story")
+	}
+}
+
+func TestFlags(t *testing.T) {
+	var out, errOut bytes.Buffer
+	if err := run([]string{"-help"}, &out, &errOut); err != nil {
+		t.Fatalf("-help: %v", err)
+	}
+	if !strings.Contains(errOut.String(), "-seed") {
+		t.Fatalf("-help output does not mention -seed:\n%s", errOut.String())
+	}
+	for _, args := range [][]string{{"-bogus"}, {"extra"}, {"-ticks", "0"}} {
+		if err := run(args, &out, &errOut); !errors.Is(err, errUsage) {
+			t.Errorf("run(%q) = %v, want a usage error", args, err)
+		}
+	}
+	if err := run([]string{"-drop", "2"}, &out, &errOut); err == nil {
+		t.Error("run(-drop 2) succeeded, want an invalid config error")
+	}
+}
+
+func TestPercent(t *testing.T) {
+	for in, want := range map[float64]string{0: "0%", 0.05: "5%", 0.2: "20%", 0.025: "2.5%", 1: "100%"} {
+		if got := percent(in); got != want {
+			t.Errorf("percent(%v) = %q, want %q", in, got, want)
+		}
+	}
+}

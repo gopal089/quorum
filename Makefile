@@ -4,7 +4,7 @@ GO      ?= go
 BIN_DIR := bin
 PKGS    := ./...
 
-.PHONY: all build test race bench vet fmt clean help
+.PHONY: all build test race bench sim vet fmt clean help
 
 all: vet test
 
@@ -24,6 +24,11 @@ race:
 ## bench: run benchmarks only (no unit tests), with allocation stats
 bench:
 	$(GO) test -run='^$$' -bench=. -benchmem $(PKGS)
+
+## sim: print the election story of one simulated run (SEED=42 by default)
+SEED ?= 42
+sim:
+	$(GO) run ./cmd/quorum-sim -seed $(SEED)
 
 ## vet: run go vet
 vet:
