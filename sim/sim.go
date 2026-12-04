@@ -544,6 +544,13 @@ func (s *Sim) persist(sn *simNode, entries []raft.Entry) logChange {
 	var ch logChange
 	d := &sn.disk
 	for _, e := range entries {
+		if e.Index == 0 || int(e.Index) > len(d.entries)+1 {
+			// A broken raft could hand out an entry that leaves a hole in
+			// the log. Report it instead of crashing the referee.
+			s.violation(LogMatching, fmt.Sprintf("n%d was asked to save entry %d, but its log ends at %d: that leaves a gap",
+				sn.id, e.Index, len(d.entries)))
+			return ch
+		}
 		if i := int(e.Index); i <= len(d.entries) && ch.cutFirst == 0 && d.entries[i-1].Term != e.Term {
 			ch.cutFirst, ch.cutLast = e.Index, uint64(len(d.entries))
 			for _, old := range d.entries[i-1:] {
@@ -731,6 +738,11 @@ func (s *Sim) recordReject(resp raft.Message, cause *raft.Message) {
 // Completeness check.
 func (s *Sim) recordCommit(sn *simNode, oldCommit uint64, after raft.Status) {
 	idx := after.Commit
+	if idx > uint64(len(sn.disk.hashes)) {
+		s.violation(StateMachineSafety, fmt.Sprintf("n%d committed entry %d, but has only saved %d entries",
+			sn.id, idx, len(sn.disk.hashes)))
+		return
+	}
 	hash := sn.disk.hashes[idx-1]
 	if c, ok := s.committed[after.Term]; !ok || idx > c.index {
 		s.committed[after.Term] = commitRecord{index: idx, hash: hash, leader: sn.id}
