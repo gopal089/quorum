@@ -327,3 +327,43 @@ func TestNewValidatesConfig(t *testing.T) {
 		t.Fatal("New without a Deliver function succeeded")
 	}
 }
+
+// TestReachesARestartedPeerQuickly checks that after a long outage the
+// transport still tries the peer every MaxRetryDelay, so a node that comes
+// back hears from the leader before its election timer runs out.
+func TestReachesARestartedPeerQuickly(t *testing.T) {
+	l1, l2 := listen(t), listen(t)
+	addr2 := l2.Addr().String()
+	l2.Close() // n2 starts out down
+	peers := map[uint64]string{1: l1.Addr().String(), 2: addr2}
+	t1 := start(t, Config{ID: 1, Peers: peers, Listener: l1, Deliver: newInbox().deliver,
+		MaxRetryDelay: 50 * time.Millisecond})
+
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() { // a leader heartbeats every 10 ms
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(10 * time.Millisecond):
+				t1.Send([]raft.Message{heartbeat(1, 2, 1)})
+			}
+		}
+	}()
+	time.Sleep(time.Second) // long enough for any back-off to reach its cap
+
+	l2b, err := net.Listen("tcp", addr2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in2 := newInbox()
+	back := time.Now()
+	start(t, Config{ID: 2, Peers: peers, Listener: l2b, Deliver: in2.deliver})
+	in2.waitFor(t, 1, 2*time.Second)
+	if took := time.Since(back); took > 500*time.Millisecond {
+		t.Fatalf("first message reached the restarted peer after %v; with MaxRetryDelay 50ms it should take well under 500ms", took)
+	} else {
+		t.Logf("restarted peer reached after %v", took.Round(time.Millisecond))
+	}
+}

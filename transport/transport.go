@@ -26,13 +26,13 @@ const (
 	DefaultSendTimeout   = time.Second
 	DefaultQueueSize     = 4096
 	DefaultMaxBatchBytes = 4 << 20 // 4 MiB
+	DefaultMaxRetryDelay = 100 * time.Millisecond
 
 	// maxMessageBytes bounds one gRPC message. A single Raft message can
 	// carry several entries of up to about 1 MiB each.
 	maxMessageBytes = 64 << 20
-	// retry delays after a failed send to a peer.
+	// minRetryDelay is the first wait after a failed send to a peer.
 	minRetryDelay = 10 * time.Millisecond
-	maxRetryDelay = time.Second
 )
 
 // Config configures a Transport.
@@ -58,6 +58,12 @@ type Config struct {
 	// MaxBatchBytes is roughly how many bytes of messages one gRPC call to a
 	// peer carries.
 	MaxBatchBytes int
+	// MaxRetryDelay caps how long the transport waits before trying an
+	// unreachable peer again, and how long gRPC waits between reconnects.
+	// Keep it below the Raft election timeout: a node that comes back must
+	// hear from the leader before its election timer fires, or it starts
+	// an election it cannot win and makes the real leader step down.
+	MaxRetryDelay time.Duration
 }
 
 // Transport carries Raft messages between nodes over gRPC.
@@ -71,7 +77,8 @@ type Config struct {
 //   - Every gRPC call has a timeout. After a failure the peer's queued
 //     messages are thrown away (they are stale; Raft resends what still
 //     matters with its next heartbeat) and the next attempt waits a little,
-//     backing off from 10 ms to 1 s while the peer stays unreachable.
+//     backing off from 10 ms up to MaxRetryDelay while the peer stays
+//     unreachable.
 //   - gRPC reconnects on its own once the peer is back.
 type Transport struct {
 	id      uint64
@@ -111,6 +118,9 @@ func New(cfg Config) (*Transport, error) {
 	if cfg.MaxBatchBytes <= 0 {
 		cfg.MaxBatchBytes = DefaultMaxBatchBytes
 	}
+	if cfg.MaxRetryDelay <= 0 {
+		cfg.MaxRetryDelay = DefaultMaxRetryDelay
+	}
 	log := cfg.Logger
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
@@ -133,7 +143,8 @@ func New(cfg Config) (*Transport, error) {
 			grpc.WithTransportCredentials(insecure.NewCredentials()),
 			grpc.WithDefaultCallOptions(grpc.MaxCallSendMsgSize(maxMessageBytes)),
 			grpc.WithConnectParams(grpc.ConnectParams{
-				Backoff:           backoff.Config{BaseDelay: 50 * time.Millisecond, Multiplier: 1.6, Jitter: 0.2, MaxDelay: time.Second},
+				Backoff: backoff.Config{BaseDelay: min(20*time.Millisecond, cfg.MaxRetryDelay), Multiplier: 1.6, Jitter: 0.2,
+					MaxDelay: cfg.MaxRetryDelay},
 				MinConnectTimeout: cfg.SendTimeout,
 			}))
 		if err != nil {
@@ -144,7 +155,7 @@ func New(cfg Config) (*Transport, error) {
 		p := &peer{
 			id: id, addr: addr, conn: conn, client: raftpb.NewRaftClient(conn),
 			queue:   make(chan raft.Message, cfg.QueueSize),
-			timeout: cfg.SendTimeout, maxBatch: cfg.MaxBatchBytes,
+			timeout: cfg.SendTimeout, maxBatch: cfg.MaxBatchBytes, maxDelay: cfg.MaxRetryDelay,
 			log: log.With("peer", fmt.Sprintf("n%d", id), "addr", addr),
 		}
 		p.reachable.Store(true)
@@ -242,6 +253,7 @@ type peer struct {
 	queue    chan raft.Message
 	timeout  time.Duration
 	maxBatch int
+	maxDelay time.Duration
 	log      *slog.Logger
 
 	sent, failed, dropped atomic.Uint64
@@ -289,7 +301,7 @@ func (p *peer) run(ctx context.Context) {
 		}
 		// Whatever queued up during the failed call is stale by now.
 		p.drop()
-		delay = min(max(2*delay, minRetryDelay), maxRetryDelay)
+		delay = min(max(2*delay, minRetryDelay), p.maxDelay)
 		select {
 		case <-time.After(delay):
 		case <-ctx.Done():

@@ -227,6 +227,10 @@ func Open(cfg Config) (*Server, error) {
 		t, err := transport.New(transport.Config{
 			ID: cfg.ID, Peers: cfg.Peers, Listener: cfg.RaftListener,
 			Deliver: s.deliver, Logger: log,
+			// Retry a restarted peer well within the shortest election
+			// timeout, so it hears from the leader before it starts a
+			// needless election.
+			MaxRetryDelay: cfg.TickInterval * time.Duration(cfg.ElectionTick) / 2,
 		})
 		if err != nil {
 			store.Close()
