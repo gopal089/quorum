@@ -25,10 +25,11 @@ race:
 bench:
 	$(GO) test -run='^$$' -bench=. -benchmem $(PKGS)
 
-## sim: print the election story of one simulated run (SEED=42 by default)
+## sim: print the story of one simulated run (SEED=42, WRITES=10 by default)
 SEED ?= 42
+WRITES ?= 10
 sim:
-	$(GO) run ./cmd/quorum-sim -seed $(SEED)
+	$(GO) run ./cmd/quorum-sim -seed $(SEED) -writes $(WRITES)
 
 ## vet: run go vet
 vet:

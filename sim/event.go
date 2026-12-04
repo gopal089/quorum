@@ -99,8 +99,8 @@ func (e Event) String() string {
 	case EvReject:
 		s = fmt.Sprintf("n%d rejects leader n%d's entries: %s", e.Node, e.Peer, e.Detail)
 	case EvTruncate:
-		s = fmt.Sprintf("n%d deletes its %s (%s): they conflict with leader n%d's log",
-			e.Node, entryRange(e.First, e.Last), e.Detail, e.Peer)
+		s = fmt.Sprintf("n%d deletes its %s (%s): %s with leader n%d's log",
+			e.Node, entryRange(e.First, e.Last), e.Detail, pick(e.First == e.Last, "it conflicts", "they conflict"), e.Peer)
 	case EvCommit:
 		s = fmt.Sprintf("n%d COMMITS %s: %s", e.Node, entryRange(e.First, e.Last), e.Detail)
 	default:

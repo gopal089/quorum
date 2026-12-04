@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/gopal089/quorum/sim"
@@ -35,15 +36,25 @@ func run(args []string, stdout, stderr io.Writer) error {
 	fs.SetOutput(stderr)
 	cfg.RegisterFlags(fs)
 	ticks := fs.Int("ticks", 300, "how many ticks to simulate")
+	writes := fs.Int("writes", 10, "how many client writes to spread over the run (ignored if -write-rate or -max-writes is set)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
 		return errUsage
 	}
-	if fs.NArg() > 0 || *ticks < 1 {
-		fmt.Fprintln(stderr, "usage: quorum-sim [-seed N] [-ticks N] [flags]; see -help")
+	if fs.NArg() > 0 || *ticks < 1 || *writes < 0 {
+		fmt.Fprintln(stderr, "usage: quorum-sim [-seed N] [-ticks N] [-writes N] [flags]; see -help")
 		return errUsage
+	}
+	explicit := false
+	fs.Visit(func(f *flag.Flag) { explicit = explicit || f.Name == "write-rate" || f.Name == "max-writes" })
+	if !explicit {
+		// Spread the writes over roughly the first two thirds of the run (a
+		// write waits while there is no leader), so the last ones have time
+		// to commit.
+		cfg.MaxWrites = *writes
+		cfg.WriteRate = min(1, 1.5*float64(*writes)/float64(*ticks))
 	}
 
 	s, err := sim.New(cfg)
@@ -84,7 +95,16 @@ func printHeader(w io.Writer, cfg sim.Config, ticks int) {
 		faults = append(faults, fmt.Sprintf("crashed nodes restart after %d-%d ticks, at most %d down at once",
 			cfg.MinDowntime, cfg.MaxDowntime, cfg.MaxDown))
 	}
-	fmt.Fprintf(w, "  Crashes:  %s.\n\n", strings.Join(faults, "; "))
+	fmt.Fprintf(w, "  Crashes:  %s.\n", strings.Join(faults, "; "))
+	switch {
+	case cfg.WriteRate == 0:
+		fmt.Fprintln(w, "  Clients:  none (add -writes 20 to see log replication).")
+	case cfg.MaxWrites > 0:
+		fmt.Fprintf(w, "  Clients:  %d writes like k3=7 (\"set key k3 to 7\"), each sent to whoever is leader.\n", cfg.MaxWrites)
+	default:
+		fmt.Fprintf(w, "  Clients:  each tick there is a %s chance of a new write, sent to whoever is leader.\n", percent(cfg.WriteRate))
+	}
+	fmt.Fprintln(w)
 }
 
 func printSummary(w io.Writer, s *sim.Sim, cfg sim.Config) {
@@ -104,12 +124,57 @@ func printSummary(w io.Writer, s *sim.Sim, cfg sim.Config) {
 	fmt.Fprintf(w, "  Elections: %d started, %d crashes\n", st.Elections, st.Crashes)
 	fmt.Fprintf(w, "  Messages:  %d sent, %d lost by the network, %d arrived at a crashed node\n",
 		st.Sent, st.Dropped, st.LostToCrash)
+	if st.Writes > 0 {
+		printLogSummary(w, s, cfg, st)
+	}
 	if v := s.Violations(); len(v) > 0 {
 		fmt.Fprintf(w, "  Safety:    BROKEN, %d violation(s). First: %s\n", len(v), v[0])
 	} else {
-		fmt.Fprintln(w, "  Safety:    OK. Never two leaders in one term, never two votes from one node in one term.")
+		fmt.Fprintln(w, "  Safety:    OK. One leader per term at most, all logs agree wherever they overlap,")
+		fmt.Fprintln(w, "             every leader had every committed entry, and every node applied the same")
+		fmt.Fprintln(w, "             commands in the same order.")
 	}
 	fmt.Fprintf(w, "\nThe same seed always tells the same story. Try another one: go run ./cmd/quorum-sim -seed %d\n", cfg.Seed+1)
+}
+
+// printLogSummary reports what was written, what got committed, and the
+// data the committed writes produce.
+func printLogSummary(w io.Writer, s *sim.Sim, cfg sim.Config, st sim.Stats) {
+	// The longest applied list is the most complete history; the safety
+	// checks guarantee every other node's list is a prefix of it.
+	var applied []sim.AppliedEntry
+	for id := uint64(1); id <= uint64(cfg.Nodes); id++ {
+		if a := s.Applied(id); len(a) > len(applied) {
+			applied = a
+		}
+	}
+	data := make(map[string]string)
+	committedWrites := 0
+	for _, e := range applied {
+		if key, value, ok := strings.Cut(e.Data, "="); ok {
+			data[key] = value
+			committedWrites++
+		}
+	}
+	fmt.Fprintf(w, "  Log:       %d client writes added to a leader's log, %d committed and applied",
+		st.Writes, committedWrites)
+	if st.Truncated > 0 {
+		fmt.Fprintf(w, "; %d conflicting entries deleted from followers", st.Truncated)
+	}
+	fmt.Fprintln(w)
+	if lost := st.Writes - committedWrites; lost > 0 {
+		fmt.Fprintf(w, "             (%d writes were not committed yet, or were dropped when their leader lost its term)\n", lost)
+	}
+	keys := make([]string, 0, len(data))
+	for k := range data {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	pairs := make([]string, len(keys))
+	for i, k := range keys {
+		pairs[i] = k + "=" + data[k]
+	}
+	fmt.Fprintf(w, "  Data:      after applying the committed writes in order: %s\n", strings.Join(pairs, " "))
 }
 
 func percent(f float64) string {

@@ -35,6 +35,47 @@ func TestDefaultRunTellsAStory(t *testing.T) {
 	}
 }
 
+func TestWritesFlag(t *testing.T) {
+	tests := []struct {
+		args     []string
+		want     []string
+		dontWant []string
+	}{
+		{
+			args: []string{"-seed", "42", "-writes", "20"},
+			want: []string{"Clients:  20 writes", "a client asks leader", "saves entr", "COMMITS",
+				"20 client writes added to a leader's log", "Data:      after applying"},
+		},
+		{
+			args:     []string{"-seed", "42", "-writes", "0"},
+			want:     []string{"Clients:  none"},
+			dontWant: []string{"a client asks leader", "Log:"},
+		},
+		{
+			// Replay commands from failing tests set the rate directly; -writes
+			// must not override it.
+			args: []string{"-seed", "42", "-write-rate", "1", "-max-writes", "3"},
+			want: []string{"Clients:  3 writes", "3 client writes added"},
+		},
+	}
+	for _, tc := range tests {
+		var out, errOut bytes.Buffer
+		if err := run(tc.args, &out, &errOut); err != nil {
+			t.Fatalf("run(%q): %v\n%s", tc.args, err, errOut.String())
+		}
+		for _, w := range tc.want {
+			if !strings.Contains(out.String(), w) {
+				t.Errorf("run(%q): output has no %q", tc.args, w)
+			}
+		}
+		for _, w := range tc.dontWant {
+			if strings.Contains(out.String(), w) {
+				t.Errorf("run(%q): output unexpectedly has %q", tc.args, w)
+			}
+		}
+	}
+}
+
 func TestFlags(t *testing.T) {
 	var out, errOut bytes.Buffer
 	if err := run([]string{"-help"}, &out, &errOut); err != nil {
@@ -43,7 +84,7 @@ func TestFlags(t *testing.T) {
 	if !strings.Contains(errOut.String(), "-seed") {
 		t.Fatalf("-help output does not mention -seed:\n%s", errOut.String())
 	}
-	for _, args := range [][]string{{"-bogus"}, {"extra"}, {"-ticks", "0"}} {
+	for _, args := range [][]string{{"-bogus"}, {"extra"}, {"-ticks", "0"}, {"-writes", "-1"}} {
 		if err := run(args, &out, &errOut); !errors.Is(err, errUsage) {
 			t.Errorf("run(%q) = %v, want a usage error", args, err)
 		}
