@@ -159,8 +159,23 @@ func TestSendAndReceive(t *testing.T) {
 	if back := in1.waitFor(t, 1, 5*time.Second); !back[0].Success || back[0].From != 2 {
 		t.Fatalf("reply = %v", back[0])
 	}
-	if st := t1.Stats()[2]; st.Sent != uint64(len(sent)) || !st.Reachable {
+	st := waitStats(t1, 2, func(st PeerStats) bool { return st.Sent == uint64(len(sent)) && st.Reachable })
+	if st.Sent != uint64(len(sent)) || !st.Reachable {
 		t.Fatalf("stats for n2 = %+v", st)
+	}
+}
+
+// waitStats waits up to 5 seconds for tr's stats about peer id to satisfy
+// ok, and returns the last stats seen. A peer's stats change when a call
+// returns, a moment after the receiver may already have the messages.
+func waitStats(tr *Transport, id uint64, ok func(PeerStats) bool) PeerStats {
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		st := tr.Stats()[id]
+		if ok(st) || time.Now().After(deadline) {
+			return st
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 
@@ -267,7 +282,7 @@ func TestReconnectsAfterPeerRestarts(t *testing.T) {
 	if in2b.count() == 0 {
 		t.Fatal("no message reached the restarted peer within 5s")
 	}
-	if !t1.Stats()[2].Reachable {
+	if !waitStats(t1, 2, func(st PeerStats) bool { return st.Reachable }).Reachable {
 		t.Fatal("restarted peer not reported reachable")
 	}
 }
