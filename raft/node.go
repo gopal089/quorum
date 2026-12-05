@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+
+	"github.com/gopal089/quorum/internal/bugs"
 )
 
 // Rand is the source of randomness for election timeouts. *rand.Rand from
@@ -37,6 +39,9 @@ type Config struct {
 	// follower that is far behind catches up in several bounded messages.
 	// Zero means DefaultMaxEntriesPerMsg.
 	MaxEntriesPerMsg int
+	// Bugs switches on deliberately wrong behaviors, for tests that check
+	// the test suite catches them. Always zero outside such tests.
+	Bugs bugs.Set
 	// Rand supplies randomness for election timeouts.
 	Rand Rand
 
@@ -76,6 +81,7 @@ type Node struct {
 	electionTick  int
 	heartbeatTick int
 	maxMsgEntries int
+	bugs          bugs.Set // planted bugs; zero in correct code
 	rand          Rand
 
 	role    Role
@@ -155,6 +161,7 @@ func NewNode(cfg Config) (*Node, error) {
 		electionTick:  cfg.ElectionTick,
 		heartbeatTick: cfg.HeartbeatTick,
 		maxMsgEntries: maxEntries,
+		bugs:          cfg.Bugs,
 		rand:          cfg.Rand,
 		role:          Follower,
 		term:          hs.Term,
@@ -396,7 +403,8 @@ func (n *Node) handleRequestVote(m Message) {
 	// candidateId, and candidate's log is at least as up-to-date as
 	// receiver's log, grant vote." A candidate or leader has voted for
 	// itself in this term, so it always refuses.
-	canVote := n.vote == None || n.vote == m.From
+	canVote := n.vote == None || n.vote == m.From ||
+		(n.bugs.Has(bugs.DoubleVote) && n.role == Follower) // planted bug (c)
 	grant := canVote && n.log.isUpToDate(m.LastLogIndex, m.LastLogTerm)
 	if grant {
 		n.vote = m.From
@@ -493,7 +501,11 @@ func (n *Node) handleAppendEntries(m Message) {
 
 	// Figure 2, AppendEntries receiver rule 2: "Reply false if log doesn't
 	// contain an entry at prevLogIndex whose term matches prevLogTerm."
-	if !n.log.matchTerm(m.PrevLogIndex, m.PrevLogTerm) {
+	matches := n.log.matchTerm(m.PrevLogIndex, m.PrevLogTerm)
+	if n.bugs.Has(bugs.SkipPrevLogCheck) { // planted bug (b): ignore prevLogTerm
+		matches = m.PrevLogIndex <= n.log.lastIndex()
+	}
+	if !matches {
 		conflictIndex, conflictTerm := n.conflictHint(m.PrevLogIndex)
 		n.send(Message{
 			Type: MsgAppResp, To: m.From, Success: false, Index: m.PrevLogIndex,
@@ -591,7 +603,8 @@ func (n *Node) maybeCommit() bool {
 	// so it is committed only indirectly, by committing a later entry from
 	// the current term (section 5.4.2). Terms never go down along the log,
 	// so if log[majority] is from an older term, every smaller N is too.
-	if majority > n.commit && n.log.term(majority) == n.term {
+	currentTerm := n.log.term(majority) == n.term || n.bugs.Has(bugs.CommitOldTerm) // planted bug (a)
+	if majority > n.commit && currentTerm {
 		n.commit = majority
 		return true
 	}
