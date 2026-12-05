@@ -50,7 +50,7 @@ type Sim struct {
 	cfg   Config
 	rng   *rand.Rand
 	now   int
-	clock int64 // history timestamps: one step up per call or return recorded
+	clock int64 // the latest history timestamp (see stamp)
 
 	nodes      []*simNode // nodes[i] has ID i+1
 	queue      []envelope // messages in flight

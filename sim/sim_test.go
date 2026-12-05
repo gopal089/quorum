@@ -315,3 +315,74 @@ func BenchmarkCheckRun(b *testing.B) {
 		s.Run(CheckTicks)
 	}
 }
+
+// TestHistoryRecordsTicks checks the history recorder: every operation has
+// its client, what it asked and the answer it got, and when it started and
+// ended in simulated ticks (a timestamp divided by stampsPerTick), with
+// calls and returns in the order they happened.
+func TestHistoryRecordsTicks(t *testing.T) {
+	s := mustNew(t, CheckConfig(3))
+	s.Run(CheckTicks)
+	h := s.History()
+	if len(h) < 50 {
+		t.Fatalf("only %d operations recorded in %d ticks", len(h), CheckTicks)
+	}
+	answered := 0
+	for i, op := range h {
+		var client, seq int
+		var sent int64
+		if _, err := fmt.Sscanf(op.Note, "c%d request #%d, sent at tick %d", &client, &seq, &sent); err != nil {
+			t.Fatalf("operation %d: note %q: %v", i, op.Note, err)
+		}
+		if op.Client != client-1 || op.Key == "" || op.Kind == 0 {
+			t.Errorf("operation %d is incomplete: %+v", i, op)
+		}
+		if op.Call/stampsPerTick != sent {
+			t.Errorf("%s: call stamp %d is not in tick %d", op.Note, op.Call, sent)
+		}
+		if i > 0 && op.Call <= h[i-1].Call {
+			t.Errorf("%s: started at %d, not after the operation before it (%d)", op.Note, op.Call, h[i-1].Call)
+		}
+		if op.Unknown {
+			continue
+		}
+		answered++
+		_, after, _ := strings.Cut(op.Note, "answered at tick ")
+		var got int64
+		if _, err := fmt.Sscanf(after, "%d", &got); err != nil {
+			t.Fatalf("%s: no answer tick: %v", op.Note, err)
+		}
+		if op.Return/stampsPerTick != got || op.Return <= op.Call {
+			t.Errorf("%s: call %d, return %d; want the return after the call, in tick %d", op.Note, op.Call, op.Return, got)
+		}
+	}
+	if answered < len(h)/2 {
+		t.Fatalf("only %d of %d operations were answered", answered, len(h))
+	}
+}
+
+// TestTimeoutIsUnknownOutcome cuts the cluster down to a minority while a
+// client waits: the client gives up, and the history records the operation
+// as having an unknown outcome, since it may or may not have taken effect.
+func TestTimeoutIsUnknownOutcome(t *testing.T) {
+	s := mustNew(t, Config{Seed: 5, Clients: 1, OpRate: 1, Keys: 1, RequestTimeout: 10, GiveUpAfter: 40})
+	if !s.RunUntil(func() bool { return s.Stats().OpsDone > 0 }, 200) {
+		t.Fatal("no operation was answered while the cluster was healthy")
+	}
+	for id := uint64(1); id <= 3; id++ {
+		s.Crash(id)
+	}
+	s.Run(100)
+	var gaveUp []string
+	for _, op := range s.History() {
+		if strings.Contains(op.Note, "given up at tick") {
+			if !op.Unknown || op.Return != 0 {
+				t.Errorf("%s: Unknown = %v, Return = %d; want an unknown outcome", op.Note, op.Unknown, op.Return)
+			}
+			gaveUp = append(gaveUp, op.Note)
+		}
+	}
+	if len(gaveUp) == 0 || s.Stats().OpsUnknown != len(gaveUp) {
+		t.Fatalf("gave up on %q, stats say %d", gaveUp, s.Stats().OpsUnknown)
+	}
+}

@@ -94,7 +94,7 @@ func (s *Sim) startOp(c *simClient) {
 	s.opsStarted++
 	s.stats.Ops++
 	s.history = append(s.history, checker.Operation{
-		Client: c.idx, Kind: kind, Key: key, Value: string(cmd.Value), Call: s.tick(),
+		Client: c.idx, Kind: kind, Key: key, Value: string(cmd.Value), Call: s.stamp(),
 		Note: fmt.Sprintf("c%d request #%d, sent at tick %d", c.idx+1, c.seq, s.now),
 	})
 	c.op = &clientOp{cmd: cmd, hist: len(s.history) - 1, started: s.now, giveUpAt: s.now + s.cfg.GiveUpAfter}
@@ -205,7 +205,7 @@ func (s *Sim) deliverResponse(resp *clientResponse) {
 func (s *Sim) finishOp(c *simClient, resp *clientResponse) {
 	op := c.op
 	h := &s.history[op.hist]
-	h.Return = s.tick()
+	h.Return = s.stamp()
 	h.Found = resp.res.Found
 	if op.cmd.Op == kv.OpGet {
 		h.Output = string(resp.res.Value)
@@ -239,10 +239,19 @@ func (s *Sim) giveUp(c *simClient) {
 		Detail: fmt.Sprintf("%s (request #%d) after %d ticks", describeCommand(op.cmd), op.cmd.Seq, s.now-op.started)})
 }
 
-// tick returns the next history timestamp. Every call and return gets its
-// own, so the history keeps the exact order in which things happened.
-func (s *Sim) tick() int64 {
-	s.clock++
+// stampsPerTick is the resolution of history timestamps: a call or return
+// recorded during tick t is stamped between t*stampsPerTick and
+// t*stampsPerTick + stampsPerTick - 1.
+const stampsPerTick = 1000
+
+// stamp returns the next history timestamp: the current tick, times
+// stampsPerTick, plus the number of calls and returns already recorded in
+// this tick. So stamp/stampsPerTick is the simulated tick, and calls and
+// returns in the same tick keep the exact order in which they happened.
+// (Stamps keep going up even if a tick ever recorded more than
+// stampsPerTick of them; they would then run into the next tick's range.)
+func (s *Sim) stamp() int64 {
+	s.clock = max(s.clock+1, int64(s.now)*stampsPerTick)
 	return s.clock
 }
 
