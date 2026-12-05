@@ -6,7 +6,10 @@ scratch (no Raft libraries).
 
 > Status: a working five-node cluster. Leader election, log replication,
 > crash-safe storage, gRPC between nodes, and exactly-once client requests
-> all run on real servers. Next: snapshots, then faster reads.
+> all run on real servers. A deterministic simulator runs the same code
+> through partitions, crashes and power cuts, and Porcupine checks every
+> simulated client history for linearizability. Next: snapshots, then
+> faster reads.
 
 ## Quick start
 
@@ -60,11 +63,26 @@ docker compose -f deploy/docker-compose.yml down -v         # stop and delete th
   even a power cut, never makes it break a promise.
 - Clients tag requests with a client ID and sequence number. A retried
   request is applied at most once.
-- The `raft/` package is pure logic, also run by a deterministic simulator
-  that checks Raft's safety properties across thousands of random failures
-  (`make sim`).
+- The Raft and key-value logic (`raft/`, `replica/`) is pure: no network,
+  disk or clock inside. So a deterministic simulator can run the very same
+  code with simulated clients, through partitions, crashes and power cuts.
+  It checks Raft's safety properties during every run, and every client
+  history for linearizability. CI runs 1,000 seeds per profile on every
+  push and 100,000 every week.
 
 `docs/LEARN.md` explains every part step by step.
+
+## Testing
+
+```bash
+make race                                                # every test, with the race detector
+go run ./cmd/quorum-sim -seed 7 -check                   # one simulated run, fully checked: PASS
+go run ./cmd/quorum-sim -seed 14 -check -bugs stale-read # a planted bug that Porcupine catches: FAIL
+go test -v -run PlantedBugs ./sim                        # each planted bug is caught
+make sim-seeds SEEDS=10000                               # 10,000 seeds per profile
+```
+
+A failing run prints its seed and the command that replays it exactly.
 
 ## Layout
 
@@ -74,16 +92,17 @@ docker compose -f deploy/docker-compose.yml down -v         # stop and delete th
 | `storage/` | Write-ahead log, Raft persistence, and (later) snapshots |
 | `transport/` | gRPC between nodes |
 | `kv/` | Key-value map and exactly-once client sessions |
+| `replica/` | Pure KV-on-Raft core shared by the server and the simulator |
 | `server/` | Runs one node: the Raft loop and the HTTP API |
 | `client/` | Go client library |
-| `sim/` | Deterministic simulator (fake network, fake clock, seed) |
+| `sim/` | Deterministic simulator (fake network, disks, clock and clients; one seed) |
 | `checker/` | Linearizability checks with Porcupine |
 | `web/` | Browser demo |
 | `proto/` | Protobuf definitions and generated gRPC code |
 | `cmd/quorum-server/` | Server binary |
 | `cmd/quorum-cli/` | Command-line client |
 | `cmd/quorum-bench/` | Benchmark tool |
-| `cmd/quorum-sim/` | Prints the story of a simulated cluster |
+| `cmd/quorum-sim/` | Runs a simulated cluster: prints its story, or checks it (`-check`) |
 | `scripts/` | `cluster.sh`: a local five-node cluster |
 | `deploy/` | Dockerfile and docker-compose |
 | `docs/` | Documentation, including `LEARN.md` |
@@ -96,6 +115,8 @@ make test    # run tests
 make race    # run tests with the race detector
 make bench   # run benchmarks
 make sim     # print the story of a simulated run
+make sim-check SEED=14 BUGS=stale-read  # check one simulated run (here with a planted bug)
+make sim-seeds SEEDS=10000              # run the simulator suites on more seeds
 make proto   # regenerate the gRPC code (needs protoc)
 ```
 

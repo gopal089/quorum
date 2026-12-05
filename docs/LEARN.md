@@ -1228,3 +1228,393 @@ and 3 ms later the cluster had its new leader.
 Run the real thing in the real environment. The unit tests, the simulator
 and the local process tests all passed. This bug lived in the gap between
 "addresses are IPs" and "addresses are container names".
+
+---
+
+## 6. Correctness testing: chaos, linearizability and planted bugs
+
+### What we built
+
+- **Harsher chaos in the simulator:** network partitions that heal after a
+  while, crashes in the middle of client writes, and **power cuts** that
+  lose whatever a node hadn't finished saving.
+- **The real key-value layer inside the simulator.** The KV-on-Raft logic
+  moved out of `server/` into a new pure package, `replica/`, so the server
+  and the simulator now run the *same* code. Simulated clients send PUT,
+  GET, APPEND and DELETE with client IDs and sequence numbers, and resend
+  when they hear nothing, just like the real client library.
+- **A history recorder:** every operation, written down the way its client
+  saw it.
+- **`checker/`:** a Porcupine model of the key-value store. The history of
+  every simulated run is checked for linearizability.
+- **Five planted bugs**, each switched on by a test-only flag, and a test
+  that proves the suite catches every one of them.
+- **CI:** 1,000 seeds per profile on every push, and 100,000 every week.
+- **`go run ./cmd/quorum-sim -seed N -check`:** checks one seed and says
+  PASS or FAIL in plain English.
+
+### Deterministic simulation testing
+
+Section 3 built the simulator. This section turns it into a way of testing,
+called **deterministic simulation testing**. The idea in one sentence: run
+the real code in a fake world that you control completely, and let a random
+number generator decide what goes wrong.
+
+The fake world is everything around the Raft and key-value logic: the
+network, the disks, the clock and the clients. The simulator owns all of
+them, and every random choice comes from one generator started from a
+**seed**. So a whole run is decided by its seed:
+
+```
+seed 14 → the same lost messages, the same crashes, the same partitions,
+          the same client requests and the same answers. Every time.
+```
+
+That gives us three things that tests on real machines can't:
+
+1. **Speed.** A simulated tick takes microseconds; a real one lasts 10 ms.
+   The 3,000 runs CI does on every push take a few seconds. At real speed
+   they would take over four hours, and someone would have to cause every
+   crash and partition on cue.
+2. **Replay.** A failing run prints its seed. Running the seed again runs
+   the failure again, exactly, as often as you like, with every event
+   printed.
+3. **Rare events, often.** A power cut in the instant between saving and
+   sending, or a partition that heals just as a new leader wins, almost
+   never happens on real machines. In 100,000 seeds it happens thousands of
+   times.
+
+This is also why `raft/` and `replica/` must stay pure. Code that reads the
+real clock or opens a real socket can't be put into a fake world.
+
+### The new faults
+
+| Fault | What happens | What it hunts for |
+|---|---|---|
+| Two groups | e.g. {n1, n4} and {n2, n3, n5} can't reach each other | a leader in the small group that keeps accepting work |
+| Leader cut off | the leader can't reach any other node, but clients can still reach it | an old leader that still answers clients |
+| One-way links | messages n1→n3 are lost, but n3→n1 still arrive | code that assumes "if I hear you, you hear me" |
+| Crash during a client write | a node crashes right after taking a request into its log: before saving it, or after saving and sending it but before it commits | lost writes, or writes applied twice |
+| Power cut | a crash *in the middle of* saving: that save never reaches the disk | anything sent before it was saved |
+
+Partitions heal by themselves after a random time (20 to 80 ticks in the
+check profile), and later a new one may start.
+
+**Power cuts.** An ordinary simulated crash happens between steps, when
+everything a node did is already on its disk. A real machine can lose power
+at any instant, including the moment between "I decided to vote" and "my
+vote is on disk". So now the simulated disk can fail a save with a power
+cut: nothing of that save is written, and the node is dead. When it
+restarts, it has only what was saved before.
+
+With the right order (save, then send) a power cut does no harm. The
+messages of that `Ready` were never sent, so nobody heard a promise that
+isn't on disk. With planted bug (d) the messages go out *first*. This is
+what happened on seed 5 of the chaos profile:
+
+```
+tick  382  n2 votes for n4 in term 19
+tick  382  POWER CUT at n2 while it was saving: whatever it had not finished saving is lost
+tick  407  n2 restarts from its saved state (term 18, voted for n2, 16 log entries, 15 committed)
+tick  408  SAFETY VIOLATION (Election Safety): n2 voted for both n4 and n1 in term 19
+```
+
+n4 got n2's vote, but the vote never reached n2's disk. After the restart
+n2 thought it hadn't voted in term 19, so it voted again, for n1. Now two
+candidates hold n2's vote in the same term, and two leaders become
+possible. Before power cuts, the simulator couldn't see this bug at all:
+an ordinary crash never fell between a send and its save.
+
+### Clients in the simulator
+
+In the check profile, five clients share three keys (`k0`, `k1` and `k2`),
+so they collide all the time. Each client runs one operation at a time:
+30% PUT, 30% APPEND, 30% GET and 10% DELETE. Every value written is unique: client 3's 17th request
+writes `3.17;`. So when a GET returns `"1.10;3.17;"`, we know exactly which
+writes it saw, and in which order.
+
+Like the real client library, a simulated client:
+
+- sends to the node it thinks is the leader, or else to the next node in
+  turn;
+- follows "I'm not the leader, ask n4" redirects;
+- resends the **same** request (same client ID, same sequence number) when
+  it hears nothing for 15 ticks. The duplicate filter from section 5 makes
+  sure a write is applied once, however many times it's sent;
+- gives up after 200 ticks. The outcome is then **unknown**: the write may
+  have happened, or not. (An operation still waiting when the run ends is
+  unknown too.)
+
+The clients talk to `replica.Replica`, the same code the real server runs.
+`replica/` takes requests in, puts them through the Raft log and hands the
+answers out. `server/` only adds gRPC, HTTP and the real disk around it.
+
+### The history
+
+The recorder writes down each operation the way the **client** saw it.
+Two real lines from seed 14:
+
+```
+client  operation          answer    sent at  answered at
+c3      put(k1, "3.11;")   ok        237      273
+c5      get(k1)            "3.10;"   281      302
+```
+
+Times are simulated ticks. (Each time is stored as tick × 1000 plus a
+counter, so two things that happen in the same tick keep their order.) An
+operation whose client gave up is written down with no answer and marked
+**unknown outcome**.
+
+The recorder never looks inside the cluster. That's the point:
+linearizability is a promise about what *clients* see.
+
+### Linearizability, with a simple example
+
+A key-value store is **linearizable** if it behaves as if there were only
+**one copy** of the data, and each operation took effect **at a single
+instant** somewhere between its request and its answer.
+
+In practice: once a write has been acknowledged, every read that *starts*
+after that must see it, or something newer.
+
+Here is an example with one key `x`, missing at first. Time goes to the
+right, and each bar runs from request to answer:
+
+```
+time →           1   2   3   4   5   6   7   8   9
+A: put(x, "1")   [-------]                          → ok
+B: get(x)                    [-------]              → "1"
+C: get(x)                                [-------]  → missing
+```
+
+Can one copy explain this? A's put takes effect somewhere between 1 and 3.
+B starts later and reads "1": fine. C starts after B has *finished*
+reading "1", and nobody deleted `x`, yet C reads "missing". One copy can't
+go from "1" back to missing on its own. **Not linearizable.** This is what
+a stale read looks like: C asked an old leader that never heard of the put.
+
+Now let A's put take longer:
+
+```
+time →           1   2   3   4   5   6   7   8   9
+A: put(x, "1")   [-------------------------------]  → ok
+C: get(x)            [-------]                      → missing
+B: get(x)                        [-------]          → "1"
+```
+
+Order them C, then A's put, then B, and one copy explains everything:
+**linearizable**. Operations that overlap in time may be put in either
+order. Operations that don't overlap must keep their real order. (Notice
+that B saw the put before A got its "ok". A write can take effect before
+its answer arrives.)
+
+An operation with an **unknown** outcome may have taken effect at any
+instant after its request, or never. The checker may pick whichever
+explains the history.
+
+### What Porcupine does
+
+[Porcupine](https://github.com/anishathalye/porcupine) is a Go library that
+answers one question: **is there an order of these operations that a
+single copy could have produced?** It finds out by searching:
+
+1. Pick an operation that could go first: one that was sent before every
+   other remaining operation got its answer.
+2. Run it on a **model**, a tiny single-copy version of the system, and
+   compare the model's answer with the answer the client really got.
+3. If they match, carry on with the remaining operations. If nothing can
+   go next, undo the last choice and try another one (backtracking).
+4. If some order explains every operation, the history is linearizable.
+   If every order gets stuck, it is not, and that's a proof.
+
+Our model, `checker.Model`, is about 30 lines. Its state is one key's value
+(or "missing"), and `Step` says what each operation must answer and what
+the value becomes:
+
+```
+get:     the answer must be the current value (or "missing")
+put:     the value becomes the new value
+append:  the value becomes the old value + the new value
+delete:  the key becomes missing
+```
+
+(PUT, APPEND and DELETE also answer whether the key existed before, and
+the model checks that too.)
+
+In general this search can explode (the problem is NP-complete), but two
+things keep it fast:
+
+- **One key at a time.** Keys never affect each other, so the model's
+  `Partition` function splits the history by key, and each small piece is
+  searched on its own.
+- **Remembering dead ends.** Porcupine caches the combinations of
+  "these operations done, this state" it has already tried.
+
+A history of 2,000 operations is checked in a few milliseconds.
+
+When a history is **not** linearizable, Porcupine can draw it as a web
+page: one row per client, one bar per operation from request to answer,
+and for each broken key the longest order that works plus the operation
+that can't be fitted in. `quorum-sim -check` and the tests save that page.
+
+### Bug (e): a stale read only Porcupine can see
+
+With planted bug (e), a leader answers GET from its own memory instead of
+putting the GET through the log. That's faster, and it's wrong. Seed 14
+shows why:
+
+```
+tick  239  NETWORK PARTITION: n2 (the leader) is cut off from every other node, though clients can still reach it (for 64 ticks)
+tick  259  n4 wins term 13 with votes from n3, n4 and n5 and becomes LEADER
+tick  273  client c3 gets its answer: put(k1, "3.11;") → ok, after 36 ticks
+tick  296  client c5 heard nothing about request #10 for 15 ticks and sends it again, to n2
+tick  302  client c5 gets its answer: get(k1) → "3.10;", after 21 ticks
+```
+
+n2 is cut off, so it never hears about term 13, and it still believes it is
+the leader. c5's GET reaches it, and n2 answers from memory: `"3.10;"`. But
+`"3.11;"` replaced that value at tick 273, before c5 even asked. That's
+row C of the first example.
+
+Raft's four safety properties all **pass** on this run. Every log is fine,
+and every node applies the same commands in the same order. Only what the
+clients saw is wrong, so only the linearizability check catches it:
+
+```
+Safety (Raft's guarantees, checked during the run): PASS
+Linearizability (Porcupine): FAIL
+  The clients saw answers that no single copy of the data could have given, on key k1
+```
+
+With the correct code, n2 puts the GET into its log. It can never commit
+it without a majority, so c5 never gets an answer from n2; after a retry
+it gets the right one from n4.
+
+### Planted bugs
+
+How do you know a test can catch bugs? Put one in on purpose and check that
+the test fails. Each planted bug is a one-line change behind a switch: a
+`bugs.Set` field in the config, which only tests and `quorum-sim -bugs`
+ever set. The real server never turns one on.
+
+`TestPlantedBugsAreCaught` is a table test with one row per bug. It runs
+the whole suite (all three profiles) seed after seed until something
+fails, and a bug that survives 300 seeds fails the test. The same suite
+with no bug planted must pass all 1,000 seeds of every profile.
+
+Failing seeds out of 1,000 per profile:
+
+| Bug | The planted mistake | Caught mostly by | chaos | leader-churn | check |
+|---|---|---|---|---|---|
+| (a) commit-old-term | commit an older term's entry by counting copies (Figure 8) | Leader Completeness | 0 | 37 | 1 |
+| (b) skip-prevlog-check | accept AppendEntries without checking `prevLogTerm` | Log Matching | 197 | 844 | 418 |
+| (c) double-vote | a follower may vote twice in one term | Election Safety | 1,000 | 1,000 | 996 |
+| (d) send-before-persist | send a `Ready`'s messages before saving it | Election Safety, Leader Completeness | 16 | 9 | 17 |
+| (e) stale-read | answer GET from the leader's memory | Linearizability | 1 | 0 | 46 |
+| no bug | | | 0 | 0 | 0 |
+
+What the table shows:
+
+- **Every bug is caught**, and correct code passes every seed.
+- **Each check earns its place.** The bugs are caught by different checks.
+  Bug (e) breaks none of Raft's four properties, so without Porcupine
+  nothing would notice it.
+- **Bug (d) needs power cuts.** A node sends a vote or an acknowledgement,
+  and then a power cut stops it from saving what it promised. A lost vote
+  can be given twice (Election Safety). A lost entry may already have been
+  counted by the leader, which then commits an entry that isn't really on
+  a majority, and a later leader doesn't have it (Leader Completeness).
+- **Profiles matter.** Plain chaos never caught bug (a). The check profile
+  is the only one that really catches bug (e), because it keeps five
+  clients busy reading through partitions.
+- **The numbers measure the tests themselves.** With realistic clients
+  (one request at a time, each waiting for its answer), leader-churn
+  caught bug (a) in only 8 of 1,000 seeds, down from 59 in section 4: far
+  fewer entries were waiting in the logs when leaders crashed. Eight busy
+  clients that resend after 10 ticks brought it up to 37. Without the
+  planted bug, nobody would have noticed that the test had become weaker.
+
+### Results
+
+**1,000 seeds per profile**, what CI runs on every push:
+
+| Profile | What it stresses | Elections | Crashes (power cuts) | Partitions | Conflicting entries deleted | Operations checked by Porcupine | Violations |
+|---|---|---|---|---|---|---|---|
+| chaos | everything at once; 20% of messages lost | 65,085 | 21,950 (2,082) | 4,774 | 936 | 8,373 | 0 |
+| leader-churn | the leader crashes every 15 ticks | 49,810 | 29,654 (2,510) | 0 | 20,149 | 12,514 | 0 |
+| check | five clients reading and writing through partitions | 40,756 | 11,338 (4,573) | 7,406 | 13,649 | 106,290 | 0 |
+
+**100,000 seeds per profile**, what the weekly job runs. We ran it once on
+a 10-core laptop, and it took about nine minutes:
+
+| Profile | Elections | Crashes (power cuts) | Partitions | Operations checked by Porcupine | Violations |
+|---|---|---|---|---|---|
+| chaos | 6,457,778 | 2,214,099 (209,656) | 471,621 | 850,711 | 0 |
+| leader-churn | 4,998,427 | 2,965,373 (256,836) | 0 | 1,242,864 | 0 |
+| check | 4,103,566 | 1,136,207 (455,562) | 740,447 | 10,593,827 | 0 |
+
+That's 300,000 runs: more than 15 million elections, 6 million crashes and
+12 million client operations checked, with zero violations. Porcupine never
+gave up on a history; every check ended with a clear answer.
+
+### CI
+
+- **Every push:** `go test -race ./...` with `QUORUM_SIM_SEEDS=1000`: 1,000
+  seeds of each profile and the planted-bug test, all under the race
+  detector. The job may take at most 10 minutes. On GitHub's machines it
+  takes about two, and the simulator's part (3,000 runs plus the planted
+  bugs) under one.
+- **Every Monday:** `.github/workflows/sim-weekly.yml` runs 100,000 seeds
+  of each profile, without the race detector (it makes everything several
+  times slower). It can also be started by hand from the Actions tab
+  ("Run workflow"), with any number of seeds.
+- **When something fails,** the failure folder is uploaded as an artifact.
+  `failing-seeds.txt` lists every failing seed with the command that
+  replays it. The first 20 failing runs per property are saved with their
+  event log and, for linearizability failures, Porcupine's web page.
+
+GitHub pauses scheduled workflows in a public repository after 60 days
+without any activity. The "Run workflow" button works either way.
+
+**The first CI run failed**, and not in the simulator. A transport test
+from section 5 checked "is n2 reachable?" the moment n2 had received a
+message. But the sender only marks n2 reachable when its call returns, a
+moment *after* n2 has the message. On a laptop that moment was always
+over by the time the test looked; on GitHub's slower machine it wasn't.
+The test now waits (up to 5 seconds) for the stats to catch up. Real
+machines have timing races that a deterministic simulator, by design,
+never shows. That's one more reason to have both kinds of tests.
+
+### What a pass does and doesn't tell you
+
+The checkers find bugs. They **can't prove there are none**. A pass means
+"we looked hard and found nothing", and nothing more:
+
+- 100,000 seeds is a tiny sample of all the ways messages, crashes and
+  requests can interleave. Bug (a) needed a profile built for it (see
+  section 4): plain chaos missed it.
+- The simulator only has the faults we thought of. Real disks can tear a
+  write in half, real networks can deliver a message twice, and real
+  clocks drift. None of that is simulated yet, and neither is the real
+  disk code or gRPC.
+- A check is only as good as its rules. A wrong model, or a hole in a
+  safety check, passes things it shouldn't.
+- Planted bugs show that the checkers see the bugs *we thought of*. They
+  say nothing about the bugs we didn't think of.
+
+So a green run is evidence, not proof. As Edsger Dijkstra pointed out long
+ago, testing can show that bugs are there, but never that they aren't.
+
+### Try it
+
+```bash
+go run ./cmd/quorum-sim -seed 7 -check
+go run ./cmd/quorum-sim -seed 14 -check -bugs stale-read
+go run ./cmd/quorum-sim -profile chaos -seed 5 -check -events -bugs send-before-persist
+go test -v -run PlantedBugs ./sim
+make sim-seeds SEEDS=10000
+```
+
+The second command fails on purpose: Porcupine catches the stale read and
+saves its web page of the history. The path is printed; open it in a
+browser and hover over the bars.
