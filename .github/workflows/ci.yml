@@ -10,15 +10,26 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # Everything, 1,000 simulator seeds per profile included, has to fit in
+    # 10 minutes.
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-
       - name: go vet
         run: go vet ./...
-
-      - name: go test -race
+      - name: go test -race (the simulator runs 1,000 seeds per profile)
+        env:
+          QUORUM_SIM_SEEDS: "1000"
+          QUORUM_SIM_FAILURES: ${{ github.workspace }}/sim-failures
         run: go test -race ./...
+      - name: Upload failing seeds and visualizations
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sim-failures
+          path: sim-failures/
+          if-no-files-found: ignore
+          retention-days: 30

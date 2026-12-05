@@ -4,7 +4,7 @@ GO      ?= go
 BIN_DIR := bin
 PKGS    := ./...
 
-.PHONY: all build test race bench sim proto vet fmt clean help
+.PHONY: all build test race bench sim sim-check sim-seeds proto vet fmt clean help
 
 all: vet test
 
@@ -30,6 +30,16 @@ SEED ?= 42
 WRITES ?= 10
 sim:
 	$(GO) run ./cmd/quorum-sim -seed $(SEED) -writes $(WRITES)
+
+## sim-check: check one simulated run for Raft safety and linearizability (SEED=42; BUGS=stale-read plants a bug)
+BUGS ?=
+sim-check:
+	$(GO) run ./cmd/quorum-sim -seed $(SEED) -check $(if $(BUGS),-bugs $(BUGS))
+
+## sim-seeds: run the simulator suites on SEEDS seeds per profile (10000 by default)
+SEEDS ?= 10000
+sim-seeds:
+	QUORUM_SIM_SEEDS=$(SEEDS) $(GO) test -count=1 -timeout 3h -run '^(TestSafetyUnderChaos|TestLinearizable)$$' ./sim
 
 ## proto: regenerate the gRPC code in proto/raftpb from proto/raft.proto (needs protoc)
 proto:

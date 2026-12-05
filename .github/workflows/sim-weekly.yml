@@ -1,0 +1,48 @@
+name: Simulator (weekly, 100,000 seeds)
+
+# Once a week, run the simulator suites on 100,000 seeds per profile
+# (chaos, leader-churn and check): Raft's safety properties are checked
+# during every run and every client history is checked for linearizability
+# with Porcupine. If anything fails, the failure folder is uploaded as an
+# artifact: failing-seeds.txt lists every failing seed with the command that
+# replays it, and the first failing runs are saved with their event log and,
+# for linearizability failures, Porcupine's HTML view of the history.
+#
+# Start it by hand from the Actions tab ("Run workflow"), optionally with a
+# different number of seeds.
+
+on:
+  schedule:
+    - cron: "17 3 * * 1" # Mondays at 03:17 UTC
+  workflow_dispatch:
+    inputs:
+      seeds:
+        description: Seeds per profile
+        required: true
+        default: "100000"
+
+permissions:
+  contents: read
+
+jobs:
+  simulate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      QUORUM_SIM_SEEDS: ${{ inputs.seeds || '100000' }}
+      QUORUM_SIM_FAILURES: ${{ github.workspace }}/sim-failures
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Simulate ${{ env.QUORUM_SIM_SEEDS }} seeds per profile
+        run: go test -count=1 -timeout 110m -v -run '^(TestSafetyUnderChaos|TestLinearizable)$' ./sim
+      - name: Upload failing seeds and visualizations
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sim-failures-${{ github.run_id }}
+          path: sim-failures/
+          if-no-files-found: ignore
+          retention-days: 90
