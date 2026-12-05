@@ -1,6 +1,7 @@
 package sim
 
 import (
+	"cmp"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -114,13 +115,10 @@ func (o outcome) replay() string {
 	return cmd
 }
 
-// save writes the run's problems and event log, and for a linearizability
-// failure Porcupine's HTML visualization, into the failure folder.
-func (o outcome) save() []string {
-	dir, err := failureDir()
-	if err != nil {
-		return []string{"(could not create a folder for the failure: " + err.Error() + ")"}
-	}
+// save writes the run's replay command, problems and event log into dir,
+// and for a linearizability failure Porcupine's HTML visualization too. It
+// returns the files written.
+func (o outcome) save(dir string) ([]string, error) {
 	base := filepath.Join(dir, fmt.Sprintf("%s-seed-%d", o.profile, o.cfg.Seed))
 	if o.cfg.Bugs != 0 {
 		base += "-" + o.cfg.Bugs.String()
@@ -132,18 +130,34 @@ func (o outcome) save() []string {
 	}
 	if o.sim != nil {
 		fmt.Fprintf(&b, "\nevents:\n%s", o.sim.EventLog())
+	} else {
+		fmt.Fprintf(&b, "\n(the event log was not kept: run the replay command to see it)\n")
 	}
 	files := []string{base + ".txt"}
 	if err := os.WriteFile(files[0], []byte(b.String()), 0o644); err != nil {
-		files[0] = "(could not write " + files[0] + ": " + err.Error() + ")"
+		return nil, fmt.Errorf("save seed %d: %w", o.cfg.Seed, err)
 	}
-	if !o.lin.Linearizable {
+	if o.sim != nil && o.broke(Linearizability) {
 		html := base + ".html"
-		if err := o.lin.Visualize(html); err == nil {
-			files = append(files, html)
+		if err := o.lin.Visualize(html); err != nil {
+			return files, fmt.Errorf("save the visualization of seed %d: %w", o.cfg.Seed, err)
 		}
+		files = append(files, html)
 	}
-	return files
+	return files, nil
+}
+
+// broke reports whether the run broke property.
+func (o outcome) broke(property string) bool {
+	return slices.ContainsFunc(o.problems, func(p problem) bool { return p.property == property })
+}
+
+// lastEvents is the end of the run's event log, if it was kept.
+func (o outcome) lastEvents(n int) string {
+	if o.sim == nil {
+		return "(not kept)"
+	}
+	return tail(o.sim.EventLog(), n)
 }
 
 func (o outcome) summary() string {
@@ -219,9 +233,7 @@ func runSuite(t *testing.T, p Profile, n int) (map[string][]outcome, *suiteTotal
 					continue
 				}
 				mu.Lock()
-				for _, pr := range o.problems {
-					failures[pr.property] = append(failures[pr.property], o)
-				}
+				addFailure(failures, o)
 				mu.Unlock()
 			}
 		})
@@ -230,8 +242,35 @@ func runSuite(t *testing.T, p Profile, n int) (map[string][]outcome, *suiteTotal
 	return failures, totals
 }
 
+// maxSavedPerProperty caps how many failing runs are saved per property, so
+// a bug that breaks every seed of a 100,000-seed run does not write 100,000
+// files. Every failing seed is still listed in failing-seeds.txt.
+const maxSavedPerProperty = 20
+
+// keepFullRuns is how many failing runs per property keep their event log
+// and history, which saving needs. Later ones keep only their seed and
+// problems, so a bug that breaks most of a 100,000-seed run cannot fill the
+// memory. Seeds are handed out in order, so the runs kept in full are (all
+// but certainly) the lowest failing seeds: the ones reported and saved.
+const keepFullRuns = 5 * maxSavedPerProperty
+
+// addFailure files a failing run under every property it broke.
+func addFailure(failures map[string][]outcome, o outcome) {
+	full := false
+	for _, pr := range o.problems {
+		full = full || len(failures[pr.property]) < keepFullRuns
+	}
+	if !full {
+		o.sim = nil
+		o.lin = checker.Result{Linearizable: o.lin.Linearizable, Operations: o.lin.Operations, BadKeys: o.lin.BadKeys}
+	}
+	for _, pr := range o.problems {
+		failures[pr.property] = append(failures[pr.property], o)
+	}
+}
+
 // reportByProperty makes one subtest per property, failing with the first
-// (lowest) failing seed, whose files it saves.
+// (lowest) failing seed, and saves the failing runs into the failure folder.
 func reportByProperty(t *testing.T, failures map[string][]outcome, seeds int) {
 	for _, property := range allProperties {
 		t.Run(strings.ReplaceAll(property, " ", ""), func(t *testing.T) {
@@ -239,13 +278,49 @@ func reportByProperty(t *testing.T, failures map[string][]outcome, seeds int) {
 			if len(fs) == 0 {
 				return
 			}
-			slices.SortFunc(fs, func(a, b outcome) int { return int(a.cfg.Seed - b.cfg.Seed) })
+			slices.SortFunc(fs, func(a, b outcome) int { return cmp.Compare(a.cfg.Seed, b.cfg.Seed) })
 			first := fs[0]
-			files := first.save()
-			t.Fatalf("%d of %d seeds broke %s. First one:\n%s\nsaved: %s\nlast events:\n%s",
-				len(fs), seeds, property, first.summary(), strings.Join(files, ", "), tail(first.sim.EventLog(), 25))
+			var saved string
+			if dir, err := failureDir(); err != nil {
+				saved = fmt.Sprintf("nothing saved: %v", err)
+			} else if files, err := saveFailures(dir, property, fs); err != nil {
+				saved = fmt.Sprintf("could not save the failing runs: %v", err)
+			} else {
+				saved = fmt.Sprintf("saved the first %d in %s (failing-seeds.txt there lists all of them); the first one is in %s",
+					min(len(fs), maxSavedPerProperty), dir, strings.Join(files, " and "))
+			}
+			t.Fatalf("%d of %d seeds broke %s. First one:\n%s\n%s\nlast events:\n%s",
+				len(fs), seeds, property, first.summary(), saved, first.lastEvents(25))
 		})
 	}
+}
+
+// saveFailures saves the first maxSavedPerProperty failing runs of a
+// property into dir (replay command, event log, Porcupine's view), appends
+// every failing seed with its replay command to dir/failing-seeds.txt, and
+// returns the files the first run was saved to.
+func saveFailures(dir, property string, fs []outcome) ([]string, error) {
+	var first []string
+	for i, o := range fs[:min(len(fs), maxSavedPerProperty)] {
+		files, err := o.save(dir)
+		if err != nil {
+			return nil, err
+		}
+		if i == 0 {
+			first = files
+		}
+	}
+	f, err := os.OpenFile(filepath.Join(dir, "failing-seeds.txt"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return nil, fmt.Errorf("list the failing seeds: %w", err)
+	}
+	for _, o := range fs {
+		fmt.Fprintf(f, "%-20s %-14s seed %-8d %s\n", property, o.profile, o.cfg.Seed, o.replay())
+	}
+	if err := f.Close(); err != nil {
+		return nil, fmt.Errorf("list the failing seeds: %w", err)
+	}
+	return first, nil
 }
 
 // TestSafetyUnderChaos runs the chaos and leader-churn profiles (1,000
@@ -304,6 +379,10 @@ func TestLinearizable(t *testing.T) {
 func TestPlantedBugsAreCaught(t *testing.T) {
 	const maxSeeds = 300
 	suite := []string{"chaos", "leader-churn", "check"}
+	dir, err := failureDir()
+	if err != nil {
+		t.Fatalf("no folder to save the caught runs in: %v", err)
+	}
 	for _, b := range bugs.All() {
 		t.Run(b.String(), func(t *testing.T) {
 			for seed := int64(1); seed <= maxSeeds; seed++ {
@@ -315,7 +394,10 @@ func TestPlantedBugsAreCaught(t *testing.T) {
 					if len(o.problems) == 0 {
 						continue
 					}
-					files := o.save()
+					files, err := o.save(dir)
+					if err != nil {
+						t.Errorf("save the caught run: %v", err)
+					}
 					t.Logf("planted bug %q (%s) caught on seed %d (%s profile) by %s:\n  %s\n  saved: %s",
 						b, b.Describe(), seed, name, o.problems[0].property, firstLine(o.problems[0].detail), strings.Join(files, ", "))
 					return
@@ -381,4 +463,63 @@ func contestedTerms(events []Event) int {
 		}
 	}
 	return n
+}
+
+// TestFailureBookkeeping checks how failing runs are kept and saved: only
+// the first keepFullRuns of each property keep their event log and history,
+// a run stays whole while any property it broke has room, and runs without
+// their event log are still saved and listed with their replay command.
+func TestFailureBookkeeping(t *testing.T) {
+	p, _ := ProfileByName("check")
+	failing := func(seed int64, properties ...string) outcome {
+		o := outcome{profile: p.Name, cfg: p.Config(seed), sim: &Sim{}}
+		for _, prop := range properties {
+			o.problems = append(o.problems, problem{prop, "what went wrong with " + prop})
+		}
+		return o
+	}
+	failures := make(map[string][]outcome)
+	last := int64(keepFullRuns + 5)
+	for seed := int64(1); seed < last; seed++ {
+		addFailure(failures, failing(seed, LogMatching))
+	}
+	addFailure(failures, failing(last, LogMatching, Panic)) // Panic still has room
+	fs := failures[LogMatching]
+	if len(fs) != int(last) || len(failures[Panic]) != 1 {
+		t.Fatalf("kept %d Log Matching and %d Panic failures, want %d and 1", len(fs), len(failures[Panic]), last)
+	}
+	for _, o := range fs {
+		wantWhole := o.cfg.Seed <= keepFullRuns || o.cfg.Seed == last
+		if whole := o.sim != nil; whole != wantWhole {
+			t.Errorf("seed %d kept whole = %v, want %v", o.cfg.Seed, whole, wantWhole)
+		}
+	}
+
+	dir := t.TempDir()
+	stripped := fs[keepFullRuns : keepFullRuns+2]
+	files, err := saveFailures(dir, LogMatching, stripped)
+	if err != nil {
+		t.Fatalf("saveFailures: %v", err)
+	}
+	want := filepath.Join(dir, fmt.Sprintf("check-seed-%d.txt", keepFullRuns+1))
+	if len(files) != 1 || files[0] != want {
+		t.Fatalf("saved %q, want just %q", files, want)
+	}
+	txt, err := os.ReadFile(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []string{stripped[0].replay(), "what went wrong with " + LogMatching, "event log was not kept"} {
+		if !strings.Contains(string(txt), s) {
+			t.Errorf("%s has no %q:\n%s", want, s, txt)
+		}
+	}
+	list, err := os.ReadFile(filepath.Join(dir, "failing-seeds.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lines := strings.Split(strings.TrimSpace(string(list)), "\n"); len(lines) != 2 ||
+		!strings.Contains(lines[1], stripped[1].replay()) {
+		t.Errorf("failing-seeds.txt =\n%s\nwant one line per failing seed, with its replay command", list)
+	}
 }
