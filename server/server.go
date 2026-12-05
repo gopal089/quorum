@@ -16,8 +16,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/gopal089/quorum/internal/bugs"
 	"github.com/gopal089/quorum/kv"
 	"github.com/gopal089/quorum/raft"
+	"github.com/gopal089/quorum/replica"
 	"github.com/gopal089/quorum/storage"
 	"github.com/gopal089/quorum/transport"
 )
@@ -47,7 +49,7 @@ var (
 	// request's log entry was committed. The entry may still be committed
 	// by the next leader, or it may be overwritten; retrying with the same
 	// client ID and sequence number is safe either way.
-	ErrProposalDropped = errors.New("server: leadership changed before the request committed; retry it")
+	ErrProposalDropped = replica.ErrProposalDropped
 )
 
 // NotLeaderError is returned for a request sent to a node that is not the
@@ -103,6 +105,7 @@ type Config struct {
 	// Test hooks: wrap the persister and sender the loop uses.
 	wrapPersister func(persister) persister
 	wrapSender    func(sender) sender
+	bugs          bugs.Set // planted bugs, for tests that check they are caught
 }
 
 // Server is one Quorum node: a Raft node with its storage, its transport to
@@ -116,9 +119,9 @@ type Server struct {
 	transport *transport.Transport // nil when the cluster is just this node
 	kv        *kv.Store
 
-	// The loop goroutine owns node, waiters and lastLeadership. Everyone
-	// else talks to it through these channels.
-	node      *raft.Node
+	// The loop goroutine owns rep, waiting, nextTicket and lastLeadership.
+	// Everyone else talks to it through these channels.
+	rep       *replica.Replica
 	persister persister
 	sender    sender
 	propc     chan *proposal
@@ -127,7 +130,8 @@ type Server struct {
 	done      chan struct{}
 	err       error // why the loop stopped, if it failed; read after done is closed
 
-	waiters        map[uint64]*proposal // proposals by log index, waiting to be applied
+	waiting        map[replica.Ticket]*proposal // requests submitted to rep, not yet answered
+	nextTicket     replica.Ticket
 	lastLeadership leadership
 
 	status atomic.Pointer[raft.Status] // published by the loop for readers
@@ -137,14 +141,10 @@ type Server struct {
 }
 
 // persister saves Raft state durably. *storage.RaftStorage implements it.
-type persister interface {
-	Save(hs raft.HardState, entries []raft.Entry) error
-}
+type persister = replica.Persister
 
 // sender hands messages to the network. *transport.Transport implements it.
-type sender interface {
-	Send(msgs []raft.Message)
-}
+type sender = replica.Sender
 
 type noSender struct{}
 
@@ -157,11 +157,10 @@ type leadership struct {
 	lead uint64
 }
 
-// proposal is a request waiting for its log entry to be applied.
+// proposal is a client request on its way through the loop.
 type proposal struct {
-	data        []byte
-	index, term uint64 // where it went in the log
-	done        chan proposalResult
+	cmd  kv.Command
+	done chan proposalResult
 }
 
 type proposalResult struct {
@@ -195,15 +194,18 @@ func Open(cfg Config) (*Server, error) {
 		log.Warn("cut off damaged end of the Raft log", "bytes", rec.TruncatedBytes, "reason", rec.Reason)
 	}
 	hs, entries := store.InitialState()
-	node, err := raft.NewNode(raft.Config{
-		ID:               cfg.ID,
-		Peers:            slices.Sorted(maps.Keys(cfg.Peers)),
-		ElectionTick:     cfg.ElectionTick,
-		HeartbeatTick:    cfg.HeartbeatTick,
-		MaxEntriesPerMsg: cfg.MaxEntriesPerMsg,
-		Rand:             rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64())),
-		HardState:        hs,
-		Entries:          entries,
+	rep, err := replica.New(replica.Config{
+		Raft: raft.Config{
+			ID:               cfg.ID,
+			Peers:            slices.Sorted(maps.Keys(cfg.Peers)),
+			ElectionTick:     cfg.ElectionTick,
+			HeartbeatTick:    cfg.HeartbeatTick,
+			MaxEntriesPerMsg: cfg.MaxEntriesPerMsg,
+			Rand:             rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64())),
+			HardState:        hs,
+			Entries:          entries,
+		},
+		Bugs: cfg.bugs,
 	})
 	if err != nil {
 		store.Close()
@@ -214,15 +216,15 @@ func Open(cfg Config) (*Server, error) {
 		cfg:       cfg,
 		log:       log,
 		storage:   store,
-		kv:        kv.NewStore(),
-		node:      node,
+		kv:        rep.Store(),
+		rep:       rep,
 		persister: store,
 		sender:    noSender{},
 		propc:     make(chan *proposal, 64),
 		recvc:     make(chan raft.Message, 1024),
 		stopc:     make(chan struct{}),
 		done:      make(chan struct{}),
-		waiters:   make(map[uint64]*proposal),
+		waiting:   make(map[replica.Ticket]*proposal),
 	}
 	if len(cfg.Peers) > 1 {
 		t, err := transport.New(transport.Config{
@@ -245,7 +247,7 @@ func Open(cfg Config) (*Server, error) {
 	if cfg.wrapSender != nil {
 		s.sender = cfg.wrapSender(s.sender)
 	}
-	st := node.Status()
+	st := rep.Status()
 	s.status.Store(&st)
 	s.lastLeadership = leadership{st.Role, st.Term, st.Lead}
 	log.Info("raft node started", "term", hs.Term, "vote", hs.Vote, "log_entries", len(entries),
@@ -303,11 +305,10 @@ func (s *Server) ID() uint64 { return s.cfg.ID }
 // that set a client ID and sequence number can simply retry: a duplicate
 // returns the saved result instead of running again.
 func (s *Server) Do(ctx context.Context, cmd kv.Command) (kv.Result, error) {
-	data, err := cmd.MarshalBinary() // also validates
-	if err != nil {
+	if err := cmd.Validate(); err != nil {
 		return kv.Result{}, err
 	}
-	p := &proposal{data: data, done: make(chan proposalResult, 1)}
+	p := &proposal{cmd: cmd, done: make(chan proposalResult, 1)}
 	select {
 	case s.propc <- p:
 	case <-ctx.Done():

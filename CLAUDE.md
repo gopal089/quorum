@@ -72,6 +72,7 @@ No Raft libraries (no etcd/raft, hashicorp/raft, dragonboat, etc.).
 | `storage/` | Write-ahead log + snapshots |
 | `transport/` | gRPC between nodes |
 | `kv/` | Key-value map + duplicate filter |
+| `replica/` | Pure KV-on-Raft core shared by server and simulator: requests in, log entries, answers out |
 | `server/` | Wires one node together |
 | `client/` | Go client library |
 | `sim/` | Deterministic simulator: fake network + fake clock + random seed |

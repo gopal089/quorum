@@ -1,0 +1,245 @@
+package replica
+
+import (
+	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"math/rand/v2"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/gopal089/quorum/internal/bugs"
+	"github.com/gopal089/quorum/kv"
+	"github.com/gopal089/quorum/raft"
+)
+
+// journal records the order of Save and Send calls.
+type journal struct {
+	calls   []string
+	failing bool
+	sent    []raft.Message
+}
+
+func (j *journal) Save(hs raft.HardState, entries []raft.Entry) error {
+	if hs.IsEmpty() && len(entries) == 0 {
+		return nil
+	}
+	j.calls = append(j.calls, "save")
+	if j.failing {
+		return errors.New("disk failed")
+	}
+	return nil
+}
+
+func (j *journal) Send(msgs []raft.Message) {
+	if len(msgs) > 0 {
+		j.calls = append(j.calls, "send")
+		j.sent = append(j.sent, msgs...)
+	}
+}
+
+func newReplica(t *testing.T, peers []uint64, b bugs.Set) *Replica {
+	t.Helper()
+	r, err := New(Config{Raft: raft.Config{ID: 1, Peers: peers, ElectionTick: 10, HeartbeatTick: 1,
+		Rand: rand.New(rand.NewPCG(1, 2))}, Bugs: b})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+// leaderAlone returns a one-node replica that has elected itself.
+func leaderAlone(t *testing.T, b bugs.Set) (*Replica, *journal) {
+	t.Helper()
+	r := newReplica(t, []uint64{1}, b)
+	j := &journal{}
+	for r.Status().Role != raft.Leader {
+		r.Tick()
+		mustHandle(t, r, j)
+	}
+	return r, j
+}
+
+func mustHandle(t *testing.T, r *Replica, j *journal) Output {
+	t.Helper()
+	out, err := r.HandleReady(j, j)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func TestFollowerRefusesRequests(t *testing.T) {
+	r := newReplica(t, []uint64{1, 2, 3}, 0)
+	resp := r.Submit(7, kv.Command{Op: kv.OpPut, Key: "k", Value: []byte("v")})
+	var nl *NotLeaderError
+	if resp == nil || resp.Ticket != 7 || !errors.As(resp.Err, &nl) || nl.Leader != raft.None {
+		t.Fatalf("Submit on a follower = %+v, want NotLeaderError with no leader", resp)
+	}
+}
+
+func TestInvalidCommandIsAnsweredAtOnce(t *testing.T) {
+	r, _ := leaderAlone(t, 0)
+	if resp := r.Submit(1, kv.Command{Op: kv.OpPut}); resp == nil || !errors.Is(resp.Err, kv.ErrInvalidCommand) {
+		t.Fatalf("Submit with an empty key = %+v, want ErrInvalidCommand", resp)
+	}
+}
+
+func TestRequestsAreAnsweredWhenApplied(t *testing.T) {
+	r, j := leaderAlone(t, 0)
+	if resp := r.Submit(1, kv.Command{Op: kv.OpPut, Key: "k", Value: []byte("v"), ClientID: 5, Seq: 1}); resp != nil {
+		t.Fatalf("PUT answered before it was in the log: %+v", resp)
+	}
+	if resp := r.Submit(2, kv.Command{Op: kv.OpGet, Key: "k", ClientID: 5, Seq: 2}); resp != nil {
+		t.Fatalf("GET answered before it was in the log: %+v", resp)
+	}
+	if r.Pending() != 2 {
+		t.Fatalf("Pending() = %d, want 2", r.Pending())
+	}
+	out := mustHandle(t, r, j)
+	if len(out.Responses) != 2 || out.Responses[0].Ticket != 1 || out.Responses[1].Ticket != 2 {
+		t.Fatalf("responses = %+v, want tickets 1 then 2", out.Responses)
+	}
+	if got := out.Responses[1].Result; !got.Found || string(got.Value) != "v" {
+		t.Fatalf("GET result = %+v, want v", got)
+	}
+	if len(out.Applied) != 2 || r.Pending() != 0 {
+		t.Fatalf("applied %d entries, %d still pending", len(out.Applied), r.Pending())
+	}
+}
+
+func TestSaveComesBeforeSend(t *testing.T) {
+	for _, tc := range []struct {
+		bugs bugs.Set
+		want []string
+	}{
+		{0, []string{"save", "send"}},
+		{bugs.SendBeforePersist, []string{"send", "save"}}, // planted bug (d)
+	} {
+		r := newReplica(t, []uint64{1, 2, 3}, tc.bugs)
+		j := &journal{}
+		for r.Status().Role != raft.Candidate {
+			r.Tick()
+		}
+		mustHandle(t, r, j) // the vote for itself, and the vote requests
+		if !slices.Equal(j.calls, tc.want) {
+			t.Fatalf("bugs=%v: calls %v, want %v", tc.bugs, j.calls, tc.want)
+		}
+	}
+}
+
+func TestFailedSaveSendsNothing(t *testing.T) {
+	r := newReplica(t, []uint64{1, 2, 3}, 0)
+	j := &journal{failing: true}
+	for r.Status().Role != raft.Candidate {
+		r.Tick()
+	}
+	if _, err := r.HandleReady(j, j); err == nil {
+		t.Fatal("HandleReady ignored a failed save")
+	}
+	if len(j.sent) != 0 {
+		t.Fatalf("sent %v although the save failed", j.sent)
+	}
+}
+
+func TestReadsGoThroughTheLog(t *testing.T) {
+	for _, tc := range []struct {
+		bugs       bugs.Set
+		answeredAt string
+	}{
+		{0, "apply"},
+		{bugs.StaleRead, "once"}, // planted bug (e)
+	} {
+		r, j := leaderAlone(t, tc.bugs)
+		r.Submit(1, kv.Command{Op: kv.OpPut, Key: "k", Value: []byte("v")})
+		mustHandle(t, r, j)
+		resp := r.Submit(2, kv.Command{Op: kv.OpGet, Key: "k"})
+		got := "apply"
+		if resp != nil {
+			got = "once"
+		}
+		if got != tc.answeredAt {
+			t.Fatalf("bugs=%v: GET answered at %s, want %s", tc.bugs, got, tc.answeredAt)
+		}
+	}
+}
+
+func TestLosingLeadershipDropsWaitingRequests(t *testing.T) {
+	r := newReplica(t, []uint64{1, 2, 3}, 0)
+	j := &journal{}
+	for r.Status().Role != raft.Candidate {
+		r.Tick()
+	}
+	mustHandle(t, r, j)
+	term := r.Status().Term
+	if err := r.Step(raft.Message{Type: raft.MsgVoteResp, From: 2, To: 1, Term: term, VoteGranted: true}); err != nil {
+		t.Fatal(err)
+	}
+	mustHandle(t, r, j)
+	if r.Status().Role != raft.Leader {
+		t.Fatal("setup: not leader")
+	}
+	r.Submit(1, kv.Command{Op: kv.OpPut, Key: "k", Value: []byte("v")})
+	mustHandle(t, r, j)
+
+	// A leader of a newer term shows up: our entry may never commit.
+	if err := r.Step(raft.Message{Type: raft.MsgApp, From: 2, To: 1, Term: term + 1}); err != nil {
+		t.Fatal(err)
+	}
+	out := mustHandle(t, r, j)
+	if len(out.Responses) != 1 || !errors.Is(out.Responses[0].Err, ErrProposalDropped) {
+		t.Fatalf("responses = %+v, want the request dropped", out.Responses)
+	}
+	if r.Pending() != 0 {
+		t.Fatalf("%d requests still waiting", r.Pending())
+	}
+}
+
+func TestDropAll(t *testing.T) {
+	r, _ := leaderAlone(t, 0)
+	r.Submit(1, kv.Command{Op: kv.OpPut, Key: "a", Value: []byte("1")})
+	r.Submit(2, kv.Command{Op: kv.OpPut, Key: "b", Value: []byte("2")})
+	closed := errors.New("closed")
+	out := r.DropAll(closed)
+	if len(out) != 2 || out[0].Ticket != 1 || !errors.Is(out[1].Err, closed) || r.Pending() != 0 {
+		t.Fatalf("DropAll = %+v", out)
+	}
+}
+
+// TestPackageIsPure keeps replica free of the clock, the network, the disk
+// and goroutines, so the simulator can run it deterministically.
+func TestPackageIsPure(t *testing.T) {
+	forbidden := []string{"time", "os", "net", "sync", "math/rand", "crypto/rand", "io", "syscall"}
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fset := token.NewFileSet()
+	for _, name := range files {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(fset, name, nil, parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, imp := range f.Imports {
+			path, _ := strconv.Unquote(imp.Path.Value)
+			for _, bad := range forbidden {
+				if path == bad || strings.HasPrefix(path, bad+"/") {
+					t.Errorf("%s imports %q; replica must stay pure", name, path)
+				}
+			}
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			if g, ok := n.(*ast.GoStmt); ok {
+				t.Errorf("%s: goroutine started at %v", name, fset.Position(g.Pos()))
+			}
+			return true
+		})
+	}
+}

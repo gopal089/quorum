@@ -5,6 +5,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/gopal089/quorum/internal/bugs"
 	"github.com/gopal089/quorum/raft"
 )
 
@@ -134,4 +135,29 @@ func TestStateIsSavedBeforeMessagesAreSent(t *testing.T) {
 		}
 	}
 	t.Logf("checked: %v", check.checked)
+}
+
+// TestOrderCheckCatchesSendBeforePersist switches on planted bug (d) and
+// expects the check above to notice.
+func TestOrderCheckCatchesSendBeforePersist(t *testing.T) {
+	check := &orderChecker{checked: make(map[string]int)}
+	c := newCluster(t, 3, func(cfg *Config) {
+		var rec *recordingPersister
+		id := cfg.ID
+		cfg.bugs = bugs.SendBeforePersist
+		cfg.wrapPersister = func(p persister) persister {
+			rec = &recordingPersister{inner: p}
+			return rec
+		}
+		cfg.wrapSender = func(s sender) sender {
+			return &checkingSender{inner: s, saved: rec, node: id, check: check}
+		}
+	})
+	c.do(put("k", "v"))
+	check.mu.Lock()
+	defer check.mu.Unlock()
+	if len(check.violations) == 0 {
+		t.Fatal("the planted send-before-persist bug went unnoticed")
+	}
+	t.Logf("caught: %s", check.violations[0])
 }
