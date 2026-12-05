@@ -81,6 +81,9 @@ type Result struct {
 	// Operations is how many operations were checked (reads whose outcome is
 	// unknown are left out: they constrain nothing).
 	Operations int
+	// BadKeys lists the keys whose operations cannot be explained, when the
+	// history is not linearizable.
+	BadKeys []string
 
 	info porcupine.LinearizationInfo
 }
@@ -90,12 +93,21 @@ type Result struct {
 func Check(history []Operation, timeout time.Duration) Result {
 	ops := toPorcupine(history)
 	res, info := porcupine.CheckOperationsVerbose(Model, ops, timeout)
-	return Result{
+	r := Result{
 		Linearizable: res != porcupine.Illegal,
 		TimedOut:     res == porcupine.Unknown,
 		Operations:   len(ops),
 		info:         info,
 	}
+	if !r.Linearizable {
+		// Say which keys broke: check each key on its own.
+		for _, part := range Model.Partition(ops) {
+			if porcupine.CheckOperationsTimeout(Model, part, timeout) == porcupine.Illegal {
+				r.BadKeys = append(r.BadKeys, part[0].Input.(input).key)
+			}
+		}
+	}
+	return r
 }
 
 // Visualize writes Porcupine's interactive HTML view of the checked history

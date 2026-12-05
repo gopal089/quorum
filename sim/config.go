@@ -5,28 +5,40 @@ import (
 	"flag"
 	"fmt"
 	"strconv"
+
+	"github.com/gopal089/quorum/internal/bugs"
 )
 
 // Config describes one simulated run. Every random choice in the run (timer
-// lengths, message delays, drops, crashes) is drawn from a generator seeded
-// with Seed, so the same Config always produces exactly the same run.
+// lengths, message delays, drops, crashes, partitions, client requests) is
+// drawn from a generator seeded with Seed, so the same Config always
+// produces exactly the same run.
 type Config struct {
 	Seed  int64
 	Nodes int // cluster size; default 5
 
 	ElectionTick  int // base election timeout in ticks; default 10
 	HeartbeatTick int // ticks between leader heartbeats; default 1
+	// MaxEntriesPerMsg caps the entries in one AppendEntries; 0 means the
+	// raft default. Small values make replication happen in more, smaller
+	// steps, which creates more interleavings to test.
+	MaxEntriesPerMsg int
 
 	DropRate float64 // chance that any one message is lost, 0 to 1
 	MinDelay int     // fewest ticks a message takes to arrive; default 1
 	MaxDelay int     // most ticks a message takes to arrive; default 3
 
 	// CrashRate is the chance, each tick, that one random running node
-	// crashes.
+	// crashes. A crash loses everything in memory; what was saved survives.
 	CrashRate float64
 	// LeaderCrashEvery crashes the current leader every that many ticks.
 	// Zero turns it off.
 	LeaderCrashEvery int
+	// PowerCutRate is the chance that a power cut hits a node while it is
+	// saving: the node loses what it was saving, then crashes. Anything it
+	// had already sent stays sent, which is what makes a node that sends
+	// before saving break Raft's promises.
+	PowerCutRate float64
 	// MinDowntime and MaxDowntime bound how long a crashed node stays down
 	// before it restarts; defaults 20 and 60.
 	MinDowntime int
@@ -36,20 +48,49 @@ type Config struct {
 	// to Nodes to allow crashing everyone.
 	MaxDown int
 
+	// PartitionRate is the chance, each tick with no partition, that the
+	// network splits: two groups that cannot reach each other, the leader
+	// cut off from everyone, or some links failing in one direction only.
+	// Clients can still reach every node.
+	PartitionRate float64
+	// MinPartition and MaxPartition bound how many ticks a partition lasts;
+	// defaults 20 and 100.
+	MinPartition int
+	MaxPartition int
+
+	// Clients is the number of simulated clients. Each runs one operation
+	// at a time (PUT, GET, APPEND or DELETE), sent to the node it thinks is
+	// the leader, retried with the same client ID and sequence number until
+	// it gets an answer or gives up.
+	Clients int
+	// OpRate is the chance, each tick, that an idle client starts a new
+	// operation.
+	OpRate float64
+	// MaxOps stops clients after that many operations in total. Zero means
+	// no limit.
+	MaxOps int
+	// Keys is how many different keys the clients use; default 3. Few keys
+	// mean many operations on the same key, which is where mistakes show.
+	Keys int
+	// RequestTimeout is how many ticks a client waits for an answer before
+	// sending the request again; default 20.
+	RequestTimeout int
+	// GiveUpAfter is how many ticks a client keeps trying one operation
+	// before giving up; its outcome is then unknown. Default 300.
+	GiveUpAfter int
+	// ClientCrashRate is the chance that a leader crashes right after taking
+	// a client's request into its log, either before or after saving it.
+	ClientCrashRate float64
+
 	// CalmAt, if positive, is the tick at which the chaos stops: from then on
-	// no message is lost, no node crashes, clients stop writing, and every
-	// crashed node restarts. Used to check that the cluster then converges.
+	// no message is lost, no node crashes, partitions heal, clients start no
+	// new operations, and every crashed node restarts. Used to check that
+	// the cluster then converges.
 	CalmAt int
 
-	// WriteRate is the chance, each tick, that a client sends a new write to
-	// the current leader. A write that finds no leader waits and retries.
-	WriteRate float64
-	// MaxWrites stops clients after that many writes. Zero means no limit.
-	MaxWrites int
-	// MaxEntriesPerMsg caps the entries in one AppendEntries; 0 means the
-	// raft default. Small values make replication happen in more, smaller
-	// steps, which creates more interleavings to test.
-	MaxEntriesPerMsg int
+	// Bugs switches on planted bugs in every node, for tests that check the
+	// suite catches them. Zero in normal runs.
+	Bugs bugs.Set
 }
 
 // withDefaults fills in zero fields with their defaults.
@@ -78,30 +119,77 @@ func (c Config) withDefaults() Config {
 	if c.MaxDown == 0 {
 		c.MaxDown = (c.Nodes - 1) / 2
 	}
+	if c.MinPartition == 0 {
+		c.MinPartition = 20
+	}
+	if c.MaxPartition == 0 {
+		c.MaxPartition = max(100, c.MinPartition)
+	}
+	if c.Keys == 0 {
+		c.Keys = 3
+	}
+	if c.RequestTimeout == 0 {
+		c.RequestTimeout = 20
+	}
+	if c.GiveUpAfter == 0 {
+		c.GiveUpAfter = 300
+	}
 	return c
 }
 
 func (c Config) validate() error {
+	rate := func(name string, v float64) error {
+		if v < 0 || v > 1 {
+			return fmt.Errorf("sim: %s must be between 0 and 1, got %v", name, v)
+		}
+		return nil
+	}
+	for _, r := range []struct {
+		name string
+		v    float64
+	}{{"DropRate", c.DropRate}, {"CrashRate", c.CrashRate}, {"PowerCutRate", c.PowerCutRate},
+		{"PartitionRate", c.PartitionRate}, {"OpRate", c.OpRate}, {"ClientCrashRate", c.ClientCrashRate}} {
+		if err := rate(r.name, r.v); err != nil {
+			return err
+		}
+	}
 	switch {
 	case c.Nodes < 1 || c.Nodes > 99:
 		return fmt.Errorf("sim: Nodes must be 1 to 99, got %d", c.Nodes)
-	case c.DropRate < 0 || c.DropRate > 1:
-		return fmt.Errorf("sim: DropRate must be between 0 and 1, got %v", c.DropRate)
-	case c.CrashRate < 0 || c.CrashRate > 1:
-		return fmt.Errorf("sim: CrashRate must be between 0 and 1, got %v", c.CrashRate)
 	case c.MinDelay < 1 || c.MaxDelay < c.MinDelay:
 		return fmt.Errorf("sim: need 1 <= MinDelay <= MaxDelay, got %d and %d", c.MinDelay, c.MaxDelay)
 	case c.MinDowntime < 1 || c.MaxDowntime < c.MinDowntime:
 		return fmt.Errorf("sim: need 1 <= MinDowntime <= MaxDowntime, got %d and %d", c.MinDowntime, c.MaxDowntime)
+	case c.MinPartition < 1 || c.MaxPartition < c.MinPartition:
+		return fmt.Errorf("sim: need 1 <= MinPartition <= MaxPartition, got %d and %d", c.MinPartition, c.MaxPartition)
 	case c.LeaderCrashEvery < 0:
 		return errors.New("sim: LeaderCrashEvery must not be negative")
 	case c.MaxDown < 0 || c.MaxDown > c.Nodes:
 		return fmt.Errorf("sim: MaxDown must be 0 to %d, got %d", c.Nodes, c.MaxDown)
-	case c.WriteRate < 0 || c.WriteRate > 1:
-		return fmt.Errorf("sim: WriteRate must be between 0 and 1, got %v", c.WriteRate)
-	case c.CalmAt < 0 || c.MaxWrites < 0 || c.MaxEntriesPerMsg < 0:
-		return errors.New("sim: CalmAt, MaxWrites and MaxEntriesPerMsg must not be negative")
+	case c.CalmAt < 0 || c.MaxOps < 0 || c.MaxEntriesPerMsg < 0 || c.Clients < 0 || c.Clients > 1000:
+		return errors.New("sim: CalmAt, MaxOps and MaxEntriesPerMsg must not be negative, Clients must be 0 to 1000")
+	case c.Keys < 1 || c.RequestTimeout < 1 || c.GiveUpAfter < c.RequestTimeout:
+		return errors.New("sim: need Keys >= 1 and 1 <= RequestTimeout <= GiveUpAfter")
 	}
+	return nil
+}
+
+// bugsFlag lets a bugs.Set be a command-line flag.
+type bugsFlag struct{ s *bugs.Set }
+
+func (f bugsFlag) String() string {
+	if f.s == nil {
+		return "none"
+	}
+	return f.s.String()
+}
+
+func (f bugsFlag) Set(v string) error {
+	b, err := bugs.Parse(v)
+	if err != nil {
+		return err
+	}
+	*f.s = b
 	return nil
 }
 
@@ -112,40 +200,64 @@ func (c *Config) RegisterFlags(fs *flag.FlagSet) {
 	fs.IntVar(&c.Nodes, "nodes", c.Nodes, "number of nodes")
 	fs.IntVar(&c.ElectionTick, "election-tick", c.ElectionTick, "base election timeout in ticks (actual: random in [n, 2n))")
 	fs.IntVar(&c.HeartbeatTick, "heartbeat-tick", c.HeartbeatTick, "ticks between leader heartbeats")
+	fs.IntVar(&c.MaxEntriesPerMsg, "max-entries-per-msg", c.MaxEntriesPerMsg, "most entries in one AppendEntries (0 = raft default)")
 	fs.Float64Var(&c.DropRate, "drop", c.DropRate, "chance that a message is lost (0 to 1)")
 	fs.IntVar(&c.MinDelay, "min-delay", c.MinDelay, "fewest ticks a message takes to arrive")
 	fs.IntVar(&c.MaxDelay, "max-delay", c.MaxDelay, "most ticks a message takes to arrive")
 	fs.Float64Var(&c.CrashRate, "crash-rate", c.CrashRate, "chance per tick that a random node crashes")
 	fs.IntVar(&c.LeaderCrashEvery, "crash-leader-every", c.LeaderCrashEvery, "crash the leader every N ticks (0 = never)")
+	fs.Float64Var(&c.PowerCutRate, "power-cuts", c.PowerCutRate, "chance that a power cut hits a node while it saves")
 	fs.IntVar(&c.MinDowntime, "min-downtime", c.MinDowntime, "fewest ticks a crashed node stays down")
 	fs.IntVar(&c.MaxDowntime, "max-downtime", c.MaxDowntime, "most ticks a crashed node stays down")
 	fs.IntVar(&c.MaxDown, "max-down", c.MaxDown, "most nodes down at once (0 = a minority)")
-	fs.IntVar(&c.CalmAt, "calm-at", c.CalmAt, "tick at which drops, crashes and writes stop and crashed nodes restart (0 = never)")
-	fs.Float64Var(&c.WriteRate, "write-rate", c.WriteRate, "chance per tick that a client sends a write to the leader")
-	fs.IntVar(&c.MaxWrites, "max-writes", c.MaxWrites, "stop clients after this many writes (0 = no limit)")
-	fs.IntVar(&c.MaxEntriesPerMsg, "max-entries-per-msg", c.MaxEntriesPerMsg, "most entries in one AppendEntries (0 = raft default)")
+	fs.Float64Var(&c.PartitionRate, "partitions", c.PartitionRate, "chance per tick that the network splits")
+	fs.IntVar(&c.MinPartition, "min-partition", c.MinPartition, "fewest ticks a partition lasts")
+	fs.IntVar(&c.MaxPartition, "max-partition", c.MaxPartition, "most ticks a partition lasts")
+	fs.IntVar(&c.Clients, "clients", c.Clients, "number of simulated clients")
+	fs.Float64Var(&c.OpRate, "op-rate", c.OpRate, "chance per tick that an idle client starts an operation")
+	fs.IntVar(&c.MaxOps, "max-ops", c.MaxOps, "stop clients after this many operations (0 = no limit)")
+	fs.IntVar(&c.Keys, "keys", c.Keys, "number of different keys clients use")
+	fs.IntVar(&c.RequestTimeout, "request-timeout", c.RequestTimeout, "ticks a client waits before resending a request")
+	fs.IntVar(&c.GiveUpAfter, "give-up-after", c.GiveUpAfter, "ticks a client keeps trying one operation")
+	fs.Float64Var(&c.ClientCrashRate, "client-crash-rate", c.ClientCrashRate, "chance a leader crashes right after taking a client's write")
+	fs.IntVar(&c.CalmAt, "calm-at", c.CalmAt, "tick at which the chaos stops and crashed nodes restart (0 = never)")
+	fs.Var(bugsFlag{&c.Bugs}, "bugs", "planted bugs to switch on, comma-separated (for testing the tests)")
 }
 
-// Args returns command-line flags that reproduce c, for printing a
-// "run this to replay it" command.
+// Args returns command-line flags that reproduce c, for printing a "run
+// this to replay it" command.
 func (c Config) Args() []string {
 	f := func(v float64) string { return strconv.FormatFloat(v, 'g', -1, 64) }
-	return []string{
+	i := strconv.Itoa
+	args := []string{
 		"-seed", strconv.FormatInt(c.Seed, 10),
-		"-nodes", strconv.Itoa(c.Nodes),
-		"-election-tick", strconv.Itoa(c.ElectionTick),
-		"-heartbeat-tick", strconv.Itoa(c.HeartbeatTick),
+		"-nodes", i(c.Nodes),
+		"-election-tick", i(c.ElectionTick),
+		"-heartbeat-tick", i(c.HeartbeatTick),
+		"-max-entries-per-msg", i(c.MaxEntriesPerMsg),
 		"-drop", f(c.DropRate),
-		"-min-delay", strconv.Itoa(c.MinDelay),
-		"-max-delay", strconv.Itoa(c.MaxDelay),
+		"-min-delay", i(c.MinDelay),
+		"-max-delay", i(c.MaxDelay),
 		"-crash-rate", f(c.CrashRate),
-		"-crash-leader-every", strconv.Itoa(c.LeaderCrashEvery),
-		"-min-downtime", strconv.Itoa(c.MinDowntime),
-		"-max-downtime", strconv.Itoa(c.MaxDowntime),
-		"-max-down", strconv.Itoa(c.MaxDown),
-		"-calm-at", strconv.Itoa(c.CalmAt),
-		"-write-rate", f(c.WriteRate),
-		"-max-writes", strconv.Itoa(c.MaxWrites),
-		"-max-entries-per-msg", strconv.Itoa(c.MaxEntriesPerMsg),
+		"-crash-leader-every", i(c.LeaderCrashEvery),
+		"-power-cuts", f(c.PowerCutRate),
+		"-min-downtime", i(c.MinDowntime),
+		"-max-downtime", i(c.MaxDowntime),
+		"-max-down", i(c.MaxDown),
+		"-partitions", f(c.PartitionRate),
+		"-min-partition", i(c.MinPartition),
+		"-max-partition", i(c.MaxPartition),
+		"-clients", i(c.Clients),
+		"-op-rate", f(c.OpRate),
+		"-max-ops", i(c.MaxOps),
+		"-keys", i(c.Keys),
+		"-request-timeout", i(c.RequestTimeout),
+		"-give-up-after", i(c.GiveUpAfter),
+		"-client-crash-rate", f(c.ClientCrashRate),
+		"-calm-at", i(c.CalmAt),
 	}
+	if c.Bugs != 0 {
+		args = append(args, "-bugs", c.Bugs.String())
+	}
+	return args
 }

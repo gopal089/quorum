@@ -3,6 +3,8 @@ package sim
 import (
 	"fmt"
 	"strings"
+
+	"github.com/gopal089/quorum/kv"
 )
 
 // EventKind says what happened in an Event.
@@ -25,7 +27,7 @@ const (
 	EvStepDown
 	// EvViolation: a safety property was broken. This is always a bug.
 	EvViolation
-	// EvPropose: a client's write was added to the leader's log at First.
+	// EvPropose: a leader added a client's command to its log at First.
 	EvPropose
 	// EvNoop: a new leader added its start-of-term no-op entry at First.
 	EvNoop
@@ -39,10 +41,27 @@ const (
 	EvTruncate
 	// EvCommit: leader Node advanced its commit index over First..Last.
 	EvCommit
+	// EvPowerCut: a power cut hit Node while it was saving.
+	EvPowerCut
+	// EvPartition: the network split as described in Detail.
+	EvPartition
+	// EvHeal: a partition ended.
+	EvHeal
+	// EvClientStart: client Client started an operation (Detail).
+	EvClientStart
+	// EvClientRetry: client Client heard nothing and sent its request again.
+	EvClientRetry
+	// EvClientRedirect: node Node told client Client to try another node.
+	EvClientRedirect
+	// EvClientDone: client Client got its answer.
+	EvClientDone
+	// EvClientGaveUp: client Client gave up; the outcome is unknown.
+	EvClientGaveUp
 )
 
 // The safety properties the simulator checks (Raft paper, Figure 3), plus
-// Simulator for internal errors that should never happen.
+// Simulator for internal errors that should never happen. Linearizability
+// is checked separately, on the recorded history (see package checker).
 const (
 	ElectionSafety     = "Election Safety"
 	LogMatching        = "Log Matching"
@@ -61,6 +80,7 @@ type Event struct {
 	Voters []uint64 // EvLeader: who voted for the winner
 	First  uint64   // log events: first entry index involved
 	Last   uint64   // log events: last entry index involved
+	Client int      // client events: the client, from 1
 	Detail string   // extra explanation, such as why a vote was refused
 	// Property is the safety property an EvViolation breaks, such as
 	// LogMatching.
@@ -89,8 +109,7 @@ func (e Event) String() string {
 	case EvViolation:
 		s = fmt.Sprintf("SAFETY VIOLATION (%s): %s", e.Property, e.Detail)
 	case EvPropose:
-		s = fmt.Sprintf("a client asks leader n%d to write %s. n%d adds it to its log as entry %d (term %d)",
-			e.Node, e.Detail, e.Node, e.First, e.Term)
+		s = fmt.Sprintf("n%d adds %s to its log as entry %d (term %d)", e.Node, e.Detail, e.First, e.Term)
 	case EvNoop:
 		s = fmt.Sprintf("n%d adds a no-op as entry %d (term %d), so it has an entry from its own term to commit",
 			e.Node, e.First, e.Term)
@@ -103,6 +122,22 @@ func (e Event) String() string {
 			e.Node, entryRange(e.First, e.Last), e.Detail, pick(e.First == e.Last, "it conflicts", "they conflict"), e.Peer)
 	case EvCommit:
 		s = fmt.Sprintf("n%d COMMITS %s: %s", e.Node, entryRange(e.First, e.Last), e.Detail)
+	case EvPowerCut:
+		s = fmt.Sprintf("POWER CUT at n%d while it was saving: %s", e.Node, e.Detail)
+	case EvPartition:
+		s = "NETWORK PARTITION: " + e.Detail
+	case EvHeal:
+		s = "the network is whole again"
+	case EvClientStart:
+		s = fmt.Sprintf("client c%d sends %s to n%d", e.Client, e.Detail, e.Node)
+	case EvClientRetry:
+		s = fmt.Sprintf("client c%d %s", e.Client, e.Detail)
+	case EvClientRedirect:
+		s = fmt.Sprintf("n%d is not the leader and tells client c%d %s", e.Node, e.Client, e.Detail)
+	case EvClientDone:
+		s = fmt.Sprintf("client c%d gets its answer: %s", e.Client, e.Detail)
+	case EvClientGaveUp:
+		s = fmt.Sprintf("client c%d gives up on %s: the outcome is unknown", e.Client, e.Detail)
 	default:
 		s = fmt.Sprintf("event %d on n%d", e.Kind, e.Node)
 	}
@@ -135,5 +170,41 @@ func joinAnd(items []string) string {
 		return items[0]
 	default:
 		return strings.Join(items[:len(items)-1], ", ") + " and " + items[len(items)-1]
+	}
+}
+
+// pick returns a if cond is true, else b.
+func pick(cond bool, a, b string) string {
+	if cond {
+		return a
+	}
+	return b
+}
+
+// describeEntry names a log entry's command for the story, such as
+// `c2's put(k1, "2.5;")`, or "a no-op".
+func describeEntry(data []byte) string {
+	if len(data) == 0 {
+		return "a no-op"
+	}
+	var cmd kv.Command
+	if err := cmd.UnmarshalBinary(data); err != nil {
+		return fmt.Sprintf("%q", data)
+	}
+	who := ""
+	if cmd.ClientID != 0 {
+		who = fmt.Sprintf("c%d's ", cmd.ClientID)
+	}
+	return who + describeCommand(cmd)
+}
+
+// describeCommand writes a command like put(k1, "2.5;") or get(k1).
+func describeCommand(cmd kv.Command) string {
+	op := strings.ToLower(cmd.Op.String())
+	switch cmd.Op {
+	case kv.OpPut, kv.OpAppend:
+		return fmt.Sprintf("%s(%s, %q)", op, cmd.Key, cmd.Value)
+	default:
+		return fmt.Sprintf("%s(%s)", op, cmd.Key)
 	}
 }

@@ -159,6 +159,9 @@ func TestVisualize(t *testing.T) {
 		t.Fatal("setup: the history should not be linearizable")
 	}
 	path := filepath.Join(t.TempDir(), "viz.html")
+	if len(r.BadKeys) != 1 || r.BadKeys[0] != "x" {
+		t.Fatalf("BadKeys = %v, want [x]", r.BadKeys)
+	}
 	if err := r.Visualize(path); err != nil {
 		t.Fatal(err)
 	}

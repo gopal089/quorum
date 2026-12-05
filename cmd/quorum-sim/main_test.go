@@ -3,94 +3,111 @@ package main
 import (
 	"bytes"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
 
-func TestDefaultRunTellsAStory(t *testing.T) {
+func runSim(t *testing.T, args ...string) (string, error) {
+	t.Helper()
 	var out, errOut bytes.Buffer
-	if err := run([]string{"-seed", "42"}, &out, &errOut); err != nil {
-		t.Fatalf("run: %v\n%s", err, errOut.String())
+	err := run(args, &out, &errOut)
+	return out.String() + errOut.String(), err
+}
+
+func TestStoryIsDeterministic(t *testing.T) {
+	story, err := runSim(t, "-seed", "42")
+	if err != nil {
+		t.Fatalf("run: %v\n%s", err, story)
 	}
-	story := out.String()
 	for _, want := range []string{
-		"Simulating 5 Raft nodes for 300 ticks with seed 42",
-		"becomes a candidate for term 1",
-		"votes for",
-		"becomes LEADER",
-		"crashes",
-		"Safety:    OK",
+		"Simulating 5 Raft nodes for 300 ticks with seed 42 (story profile)",
+		"becomes a candidate for term 1", "votes for", "becomes LEADER",
+		"client c1 sends", "to its log as entry", "COMMITS", "gets its answer",
+		"Safety:    OK", "Data:",
 	} {
 		if !strings.Contains(story, want) {
 			t.Errorf("output has no %q:\n%s", want, story)
 		}
 	}
-
-	var again bytes.Buffer
-	if err := run([]string{"-seed", "42"}, &again, &errOut); err != nil {
-		t.Fatal(err)
-	}
-	if again.String() != story {
+	again, _ := runSim(t, "-seed", "42")
+	if again != story {
 		t.Fatal("the same seed printed a different story")
 	}
 }
 
-func TestWritesFlag(t *testing.T) {
-	tests := []struct {
-		args     []string
-		want     []string
-		dontWant []string
-	}{
-		{
-			args: []string{"-seed", "42", "-writes", "20"},
-			want: []string{"Clients:  20 writes", "a client asks leader", "saves entr", "COMMITS",
-				"20 client writes added to a leader's log", "Data:      after applying"},
-		},
-		{
-			args:     []string{"-seed", "42", "-writes", "0"},
-			want:     []string{"Clients:  none"},
-			dontWant: []string{"a client asks leader", "Log:"},
-		},
-		{
-			// Replay commands from failing tests set the rate directly; -writes
-			// must not override it.
-			args: []string{"-seed", "42", "-write-rate", "1", "-max-writes", "3"},
-			want: []string{"Clients:  3 writes", "3 client writes added"},
-		},
+func TestOpsFlag(t *testing.T) {
+	ops, err := runSim(t, "-seed", "42", "-ops", "20")
+	if err != nil || !strings.Contains(ops, "2 clients, 20 operations") {
+		t.Fatalf("-ops 20: %v\n%s", err, ops)
 	}
-	for _, tc := range tests {
-		var out, errOut bytes.Buffer
-		if err := run(tc.args, &out, &errOut); err != nil {
-			t.Fatalf("run(%q): %v\n%s", tc.args, err, errOut.String())
-		}
-		for _, w := range tc.want {
-			if !strings.Contains(out.String(), w) {
-				t.Errorf("run(%q): output has no %q", tc.args, w)
-			}
-		}
-		for _, w := range tc.dontWant {
-			if strings.Contains(out.String(), w) {
-				t.Errorf("run(%q): output unexpectedly has %q", tc.args, w)
-			}
+	writes, _ := runSim(t, "-seed", "42", "-writes", "20")
+	if writes != ops {
+		t.Fatal("-writes is not the same as -ops")
+	}
+	none, err := runSim(t, "-seed", "42", "-ops", "0")
+	if err != nil || !strings.Contains(none, "Clients:  none") || strings.Contains(none, "client c1 sends") {
+		t.Fatalf("-ops 0: %v\n%s", err, none)
+	}
+}
+
+func TestProfileSettingsCanBeOverridden(t *testing.T) {
+	out, err := runSim(t, "-profile", "chaos", "-seed", "3", "-ticks", "100", "-drop", "0.3")
+	if err != nil {
+		t.Fatalf("run: %v\n%s", err, out)
+	}
+	for _, want := range []string{"chaos profile", "for 100 ticks", "30% of messages are lost", "power cut"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output has no %q", want)
 		}
 	}
 }
 
+func TestCheckPasses(t *testing.T) {
+	out, err := runSim(t, "-seed", "1", "-check")
+	if err != nil {
+		t.Fatalf("-check on correct code: %v\n%s", err, out)
+	}
+	for _, want := range []string{"check profile", "Safety (Raft's guarantees, checked during the run): PASS",
+		"Linearizability (Porcupine): PASS", "RESULT: PASS"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output has no %q:\n%s", want, out)
+		}
+	}
+}
+
+// TestCheckCatchesStaleReads plants bug (e), reads served from a leader's
+// memory, on a seed where a cut-off leader answers a read: Raft's safety
+// checks still pass, but Porcupine catches the stale read.
+func TestCheckCatchesStaleReads(t *testing.T) {
+	viz := filepath.Join(t.TempDir(), "viz.html")
+	out, err := runSim(t, "-seed", "14", "-check", "-bugs", "stale-read", "-viz", viz)
+	if !errors.Is(err, errFail) {
+		t.Fatalf("-check with a planted stale-read bug = %v, want a failure\n%s", err, out)
+	}
+	for _, want := range []string{"Planted bug: stale-read", "Linearizability (Porcupine): FAIL", "on key", viz,
+		"RESULT: FAIL (seed 14)", "-bugs stale-read"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output has no %q:\n%s", want, out)
+		}
+	}
+	if b, err := os.ReadFile(viz); err != nil || !bytes.Contains(b, []byte("<html")) {
+		t.Fatalf("visualization not saved: %v", err)
+	}
+}
+
 func TestFlags(t *testing.T) {
-	var out, errOut bytes.Buffer
-	if err := run([]string{"-help"}, &out, &errOut); err != nil {
-		t.Fatalf("-help: %v", err)
+	if out, err := runSim(t, "-help"); err != nil || !strings.Contains(out, "-profile") {
+		t.Fatalf("-help = %v\n%s", err, out)
 	}
-	if !strings.Contains(errOut.String(), "-seed") {
-		t.Fatalf("-help output does not mention -seed:\n%s", errOut.String())
-	}
-	for _, args := range [][]string{{"-bogus"}, {"extra"}, {"-ticks", "0"}, {"-writes", "-1"}} {
-		if err := run(args, &out, &errOut); !errors.Is(err, errUsage) {
+	for _, args := range [][]string{{"-bogus"}, {"extra"}, {"-ticks", "0"}, {"-ops", "-1"}, {"-profile", "nope"}, {"-bugs", "no-such-bug"}} {
+		if _, err := runSim(t, args...); !errors.Is(err, errUsage) {
 			t.Errorf("run(%q) = %v, want a usage error", args, err)
 		}
 	}
-	if err := run([]string{"-drop", "2"}, &out, &errOut); err == nil {
-		t.Error("run(-drop 2) succeeded, want an invalid config error")
+	if _, err := runSim(t, "-drop", "2"); err == nil || errors.Is(err, errUsage) {
+		t.Errorf("run(-drop 2) = %v, want an invalid-settings error", err)
 	}
 }
 

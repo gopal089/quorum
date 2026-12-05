@@ -5,10 +5,15 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
+	"github.com/gopal089/quorum/checker"
+	"github.com/gopal089/quorum/kv"
 	"github.com/gopal089/quorum/sim"
 )
 
@@ -25,57 +30,219 @@ func main() {
 }
 
 var (
-	errUsage     = errors.New("usage error")
-	errViolation = errors.New("safety violation found")
+	errUsage = errors.New("usage error")
+	errFail  = errors.New("the run broke a safety property or linearizability")
 )
 
-// run simulates one cluster and prints its election story to stdout.
-func run(args []string, stdout, stderr io.Writer) error {
-	cfg := sim.Config{Seed: 42, DropRate: 0.05, LeaderCrashEvery: 100}
-	fs := flag.NewFlagSet("quorum-sim", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	cfg.RegisterFlags(fs)
-	ticks := fs.Int("ticks", 300, "how many ticks to simulate")
-	writes := fs.Int("writes", 10, "how many client writes to spread over the run (ignored if -write-rate or -max-writes is set)")
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return nil
-		}
-		return errUsage
-	}
-	if fs.NArg() > 0 || *ticks < 1 || *writes < 0 {
-		fmt.Fprintln(stderr, "usage: quorum-sim [-seed N] [-ticks N] [-writes N] [flags]; see -help")
-		return errUsage
-	}
-	explicit := false
-	fs.Visit(func(f *flag.Flag) { explicit = explicit || f.Name == "write-rate" || f.Name == "max-writes" })
-	if !explicit {
-		// Spread the writes over roughly the first two thirds of the run (a
-		// write waits while there is no leader), so the last ones have time
-		// to commit.
-		cfg.MaxWrites = *writes
-		cfg.WriteRate = min(1, 1.5*float64(*writes)/float64(*ticks))
-	}
+// options are quorum-sim's own flags, beside the simulator's settings.
+type options struct {
+	profile string
+	ticks   int
+	ops     int
+	check   bool
+	events  bool
+	viz     string
+}
 
+func registerOptions(fs *flag.FlagSet, o *options) {
+	fs.StringVar(&o.profile, "profile", "", "named settings to start from: "+profileNames()+" (default story, or check with -check)")
+	fs.IntVar(&o.ticks, "ticks", 0, "how many ticks to simulate (default: the profile's)")
+	fs.IntVar(&o.ops, "ops", 10, "how many client operations the story profile runs")
+	fs.IntVar(&o.ops, "writes", 10, "older name for -ops")
+	fs.BoolVar(&o.check, "check", false, "check the run: Raft's safety properties and linearizability (Porcupine); print PASS or FAIL")
+	fs.BoolVar(&o.events, "events", false, "with -check, also print every event")
+	fs.StringVar(&o.viz, "viz", "", "where to save Porcupine's HTML view if linearizability fails (default: a file in the temp directory)")
+}
+
+func profileNames() string {
+	var names []string
+	for _, p := range sim.Profiles {
+		names = append(names, p.Name)
+	}
+	return strings.Join(names, ", ")
+}
+
+// run simulates one cluster and prints its story, or with -check, a
+// verdict.
+func run(args []string, stdout, stderr io.Writer) error {
+	cfg, p, opts, err := parseFlags(args, stderr)
+	if errors.Is(err, flag.ErrHelp) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
 	s, err := sim.New(cfg)
 	if err != nil {
 		return err
 	}
 	cfg = s.Config() // with defaults filled in
+	s.Run(opts.ticks)
 
-	printHeader(stdout, cfg, *ticks)
-	s.Run(*ticks)
+	if opts.check {
+		return printCheck(stdout, s, p, opts)
+	}
+	printHeader(stdout, cfg, p, opts.ticks)
 	fmt.Fprint(stdout, s.EventLog())
 	printSummary(stdout, s, cfg)
-
 	if len(s.Violations()) > 0 {
-		return errViolation
+		return errFail
 	}
 	return nil
 }
 
-func printHeader(w io.Writer, cfg sim.Config, ticks int) {
-	fmt.Fprintf(w, "Simulating %d Raft nodes for %d ticks with seed %d.\n", cfg.Nodes, ticks, cfg.Seed)
+// parseFlags reads the command line in two passes: the first finds the
+// profile and which flags were given; the second starts from the profile's
+// settings and applies the given flags on top. So
+// "-profile check -seed 7 -drop 0.3" means "the check settings, seed 7,
+// but 30% message loss".
+func parseFlags(args []string, stderr io.Writer) (sim.Config, sim.Profile, options, error) {
+	var opts options
+	var scratch sim.Config
+	first := flag.NewFlagSet("quorum-sim", flag.ContinueOnError)
+	first.SetOutput(stderr)
+	registerOptions(first, &opts)
+	scratch.RegisterFlags(first)
+	if err := first.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return sim.Config{}, sim.Profile{}, opts, flag.ErrHelp
+		}
+		return sim.Config{}, sim.Profile{}, opts, errUsage
+	}
+	given := make(map[string]bool)
+	first.Visit(func(f *flag.Flag) { given[f.Name] = true })
+	if first.NArg() > 0 || opts.ops < 0 || (given["ticks"] && opts.ticks < 1) {
+		fmt.Fprintln(stderr, "usage: quorum-sim [-profile name] [-seed N] [-ticks N] [-ops N] [-check] [flags]; see -help")
+		return sim.Config{}, sim.Profile{}, opts, errUsage
+	}
+
+	name := opts.profile
+	if name == "" {
+		name = "story"
+		if opts.check {
+			name = "check"
+		}
+	}
+	p, ok := sim.ProfileByName(name)
+	if !ok {
+		fmt.Fprintf(stderr, "unknown profile %q (known: %s)\n", name, profileNames())
+		return sim.Config{}, sim.Profile{}, opts, errUsage
+	}
+	seed := int64(42)
+	if given["seed"] {
+		seed = scratch.Seed
+	}
+	cfg := p.Config(seed)
+	if !given["ticks"] {
+		opts.ticks = p.Ticks
+	}
+	if name == "story" && !given["op-rate"] && !given["max-ops"] && !given["clients"] {
+		// Spread the operations over about the first two thirds of the run
+		// (an operation waits while there is no leader), so the last ones
+		// have time to finish.
+		cfg.MaxOps = opts.ops
+		if opts.ops == 0 {
+			cfg.Clients = 0
+		} else {
+			cfg.OpRate = min(1, 1.5*float64(opts.ops)/float64(cfg.Clients*opts.ticks))
+		}
+	}
+
+	second := flag.NewFlagSet("quorum-sim", flag.ContinueOnError)
+	second.SetOutput(io.Discard)
+	var ignored options
+	registerOptions(second, &ignored)
+	cfg.RegisterFlags(second)
+	if err := second.Parse(args); err != nil {
+		return sim.Config{}, sim.Profile{}, opts, errUsage
+	}
+	return cfg, p, opts, nil
+}
+
+// printCheck checks a finished run and prints the verdict.
+func printCheck(w io.Writer, s *sim.Sim, p sim.Profile, opts options) error {
+	cfg := s.Config()
+	st := s.Stats()
+	fmt.Fprintf(w, "Checking seed %d with the %s profile (%s), %d ticks.\n", cfg.Seed, p.Name, p.About, opts.ticks)
+	if cfg.Bugs != 0 {
+		fmt.Fprintf(w, "Planted bug: %s (%s).\n", cfg.Bugs, cfg.Bugs.Describe())
+	}
+	fmt.Fprintf(w, "\nWhat happened: %d elections, %d network partitions, %d crashes (%d of them power cuts),\n",
+		st.Elections, st.Partitions, st.Crashes, st.PowerCuts)
+	fmt.Fprintf(w, "and %d client operations: %d answered, %d given up on (outcome unknown).\n\n",
+		st.Ops, st.OpsDone, st.OpsUnknown)
+	if opts.events {
+		fmt.Fprint(w, s.EventLog(), "\n")
+	}
+
+	failed := false
+	if v := s.Violations(); len(v) > 0 {
+		failed = true
+		fmt.Fprintf(w, "Safety (Raft's guarantees, checked during the run): FAIL\n")
+		for _, e := range v[:min(len(v), 5)] {
+			fmt.Fprintf(w, "  %s\n", e)
+		}
+		if len(v) > 5 {
+			fmt.Fprintf(w, "  ... and %d more\n", len(v)-5)
+		}
+	} else {
+		fmt.Fprintf(w, "Safety (Raft's guarantees, checked during the run): PASS\n")
+		fmt.Fprintf(w, "  Never two leaders in a term, logs always matched, every leader had every committed\n")
+		fmt.Fprintf(w, "  entry, and every node applied the same commands in the same order.\n")
+	}
+
+	history := s.History()
+	res := checker.Check(history, time.Minute)
+	switch {
+	case res.TimedOut:
+		fmt.Fprintf(w, "\nLinearizability (Porcupine): UNKNOWN. The check took too long and gave up;\n")
+		fmt.Fprintf(w, "  no violation was found, but none was ruled out either.\n")
+	case res.Linearizable:
+		fmt.Fprintf(w, "\nLinearizability (Porcupine): PASS\n")
+		fmt.Fprintf(w, "  All %d operations can be explained by one copy of the data, changed one operation\n", res.Operations)
+		fmt.Fprintf(w, "  at a time, each at some moment between its request and its answer.\n")
+	default:
+		failed = true
+		fmt.Fprintf(w, "\nLinearizability (Porcupine): FAIL\n")
+		fmt.Fprintf(w, "  The clients saw answers that no single copy of the data could have given, on key %s:\n",
+			strings.Join(res.BadKeys, ", "))
+		fmt.Fprintf(w, "  no order of the operations, each placed between its request and its answer, explains\n")
+		fmt.Fprintf(w, "  them all. (A read returning a value that a finished write had already replaced is one\n")
+		fmt.Fprintf(w, "  way this happens.)\n")
+		path := opts.viz
+		if path == "" {
+			path = filepath.Join(os.TempDir(), fmt.Sprintf("quorum-sim-%s-seed-%d.html", p.Name, cfg.Seed))
+		}
+		if err := res.Visualize(path); err != nil {
+			fmt.Fprintf(w, "  (could not save the visualization: %v)\n", err)
+		} else {
+			fmt.Fprintf(w, "  Porcupine's view of the history is saved here; open it in a browser:\n    %s\n", path)
+			fmt.Fprintf(w, "  It shows, per key, the longest ordering that works and the operation that cannot fit.\n")
+		}
+	}
+
+	if failed {
+		fmt.Fprintf(w, "\nRESULT: FAIL (seed %d). Replay: go run ./cmd/quorum-sim -profile %s -seed %d -check%s\n",
+			cfg.Seed, p.Name, cfg.Seed, bugsFlag(cfg))
+		if !opts.events {
+			fmt.Fprintf(w, "Add -events to see everything that happened.\n")
+		}
+		return errFail
+	}
+	fmt.Fprintf(w, "\nRESULT: PASS\n")
+	fmt.Fprintf(w, "(A pass means no bug showed up in this run. Checkers find bugs; they cannot prove there are none.)\n")
+	return nil
+}
+
+func bugsFlag(cfg sim.Config) string {
+	if cfg.Bugs == 0 {
+		return ""
+	}
+	return " -bugs " + cfg.Bugs.String()
+}
+
+func printHeader(w io.Writer, cfg sim.Config, p sim.Profile, ticks int) {
+	fmt.Fprintf(w, "Simulating %d Raft nodes for %d ticks with seed %d (%s profile).\n", cfg.Nodes, ticks, cfg.Seed, p.Name)
 	fmt.Fprintf(w, "  Clock:    one tick is one step of the fake clock. Each node waits a random %d-%d ticks\n",
 		cfg.ElectionTick, 2*cfg.ElectionTick-1)
 	fmt.Fprintf(w, "            without hearing from a leader before it starts an election.\n")
@@ -89,20 +256,30 @@ func printHeader(w io.Writer, cfg sim.Config, ticks int) {
 	if cfg.CrashRate > 0 {
 		faults = append(faults, fmt.Sprintf("each tick there is a %s chance a random node crashes", percent(cfg.CrashRate)))
 	}
+	if cfg.PowerCutRate > 0 {
+		faults = append(faults, fmt.Sprintf("a %s chance of a power cut during each save", percent(cfg.PowerCutRate)))
+	}
+	if cfg.PartitionRate > 0 {
+		faults = append(faults, fmt.Sprintf("each tick a %s chance the network splits", percent(cfg.PartitionRate)))
+	}
 	if len(faults) == 0 {
 		faults = append(faults, "none")
 	} else {
 		faults = append(faults, fmt.Sprintf("crashed nodes restart after %d-%d ticks, at most %d down at once",
 			cfg.MinDowntime, cfg.MaxDowntime, cfg.MaxDown))
 	}
-	fmt.Fprintf(w, "  Crashes:  %s.\n", strings.Join(faults, "; "))
+	fmt.Fprintf(w, "  Faults:   %s.\n", strings.Join(faults, "; "))
 	switch {
-	case cfg.WriteRate == 0:
-		fmt.Fprintln(w, "  Clients:  none (add -writes 20 to see log replication).")
-	case cfg.MaxWrites > 0:
-		fmt.Fprintf(w, "  Clients:  %d writes like k3=7 (\"set key k3 to 7\"), each sent to whoever is leader.\n", cfg.MaxWrites)
+	case cfg.Clients == 0:
+		fmt.Fprintln(w, "  Clients:  none (add -ops 20 to see client requests replicated).")
+	case cfg.MaxOps > 0:
+		fmt.Fprintf(w, "  Clients:  %d clients, %d operations in all (put, get, append, delete), each sent to whoever they think leads.\n",
+			cfg.Clients, cfg.MaxOps)
 	default:
-		fmt.Fprintf(w, "  Clients:  each tick there is a %s chance of a new write, sent to whoever is leader.\n", percent(cfg.WriteRate))
+		fmt.Fprintf(w, "  Clients:  %d clients, each starting a new operation with a %s chance per tick.\n", cfg.Clients, percent(cfg.OpRate))
+	}
+	if cfg.Bugs != 0 {
+		fmt.Fprintf(w, "  BUG:      planted bug %s (%s).\n", cfg.Bugs, cfg.Bugs.Describe())
 	}
 	fmt.Fprintln(w)
 }
@@ -121,11 +298,14 @@ func printSummary(w io.Writer, s *sim.Sim, cfg sim.Config) {
 	}
 	fmt.Fprintf(w, "  Leaders:   %s\n", strings.Join(leaders, ", "))
 	st := s.Stats()
-	fmt.Fprintf(w, "  Elections: %d started, %d crashes\n", st.Elections, st.Crashes)
-	fmt.Fprintf(w, "  Messages:  %d sent, %d lost by the network, %d arrived at a crashed node\n",
-		st.Sent, st.Dropped, st.LostToCrash)
-	if st.Writes > 0 {
-		printLogSummary(w, s, cfg, st)
+	fmt.Fprintf(w, "  Elections: %d started, %d crashes (%d power cuts), %d partitions\n",
+		st.Elections, st.Crashes, st.PowerCuts, st.Partitions)
+	fmt.Fprintf(w, "  Messages:  %d sent, %d lost by the network, %d cut by partitions, %d arrived at a crashed node\n",
+		st.Sent, st.Dropped, st.Partitioned, st.LostToCrash)
+	if st.Ops > 0 {
+		fmt.Fprintf(w, "  Clients:   %d operations: %d answered, %d given up on (outcome unknown), %d requests resent\n",
+			st.Ops, st.OpsDone, st.OpsUnknown, st.Retries)
+		fmt.Fprintf(w, "  Data:      %s\n", finalData(s, cfg))
 	}
 	if v := s.Violations(); len(v) > 0 {
 		fmt.Fprintf(w, "  Safety:    BROKEN, %d violation(s). First: %s\n", len(v), v[0])
@@ -135,46 +315,38 @@ func printSummary(w io.Writer, s *sim.Sim, cfg sim.Config) {
 		fmt.Fprintln(w, "             commands in the same order.")
 	}
 	fmt.Fprintf(w, "\nThe same seed always tells the same story. Try another one: go run ./cmd/quorum-sim -seed %d\n", cfg.Seed+1)
+	fmt.Fprintf(w, "Or check a harsher run for linearizability: go run ./cmd/quorum-sim -seed %d -check\n", cfg.Seed)
 }
 
-// printLogSummary reports what was written, what got committed, and the
-// data the committed writes produce.
-func printLogSummary(w io.Writer, s *sim.Sim, cfg sim.Config, st sim.Stats) {
-	// The longest applied list is the most complete history; the safety
-	// checks guarantee every other node's list is a prefix of it.
+// finalData replays the most complete applied log into a key-value store
+// and lists the keys, like any replica would hold them.
+func finalData(s *sim.Sim, cfg sim.Config) string {
 	var applied []sim.AppliedEntry
 	for id := uint64(1); id <= uint64(cfg.Nodes); id++ {
 		if a := s.Applied(id); len(a) > len(applied) {
 			applied = a
 		}
 	}
-	data := make(map[string]string)
-	committedWrites := 0
+	store := kv.NewStore()
+	keys := make(map[string]bool)
 	for _, e := range applied {
-		if key, value, ok := strings.Cut(e.Data, "="); ok {
-			data[key] = value
-			committedWrites++
+		var cmd kv.Command
+		if e.Data == "" || cmd.UnmarshalBinary([]byte(e.Data)) != nil {
+			continue
+		}
+		store.Apply(cmd)
+		keys[cmd.Key] = true
+	}
+	var pairs []string
+	for _, k := range slices.Sorted(maps.Keys(keys)) {
+		if res, _ := store.Apply(kv.Command{Op: kv.OpGet, Key: k}); res.Found {
+			pairs = append(pairs, fmt.Sprintf("%s=%q", k, res.Value))
 		}
 	}
-	fmt.Fprintf(w, "  Log:       %d client writes added to a leader's log, %d committed and applied",
-		st.Writes, committedWrites)
-	if st.Truncated > 0 {
-		fmt.Fprintf(w, "; %d conflicting entries deleted from followers", st.Truncated)
+	if len(pairs) == 0 {
+		return "(empty)"
 	}
-	fmt.Fprintln(w)
-	if lost := st.Writes - committedWrites; lost > 0 {
-		fmt.Fprintf(w, "             (%d writes were not committed yet, or were dropped when their leader lost its term)\n", lost)
-	}
-	keys := make([]string, 0, len(data))
-	for k := range data {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	pairs := make([]string, len(keys))
-	for i, k := range keys {
-		pairs[i] = k + "=" + data[k]
-	}
-	fmt.Fprintf(w, "  Data:      after applying the committed writes in order: %s\n", strings.Join(pairs, " "))
+	return strings.Join(pairs, " ")
 }
 
 func percent(f float64) string {

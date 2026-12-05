@@ -1,16 +1,28 @@
-// Command quorum-sim runs a simulated Raft cluster and prints, in plain
-// English, the story of the run: who timed out, who voted for whom, who
-// became leader in which term, which client writes went into the log, how
-// followers saved (or rejected, or deleted) entries, when entries were
-// committed, and what happened when nodes crashed.
+// Command quorum-sim runs a simulated Quorum cluster, clients included, and
+// either prints the story of the run in plain English or, with -check,
+// checks it and prints PASS or FAIL.
 //
-// Every run is determined by its flags, so the same seed always prints the
-// same story:
+// The story shows who timed out, who voted for whom, who led each term,
+// which client requests went into the log, how followers saved (or
+// rejected, or deleted) entries, when entries were committed, network
+// partitions, crashes and power cuts.
+//
+// -check runs the checks the test suite runs: Raft's safety properties,
+// watched during the run, and linearizability of the clients' history,
+// checked afterwards with Porcupine. If linearizability fails, Porcupine's
+// interactive HTML view of the history is saved.
+//
+// Every run is determined by its flags, so the same seed always gives the
+// same run:
 //
 //	go run ./cmd/quorum-sim -seed 42
-//	go run ./cmd/quorum-sim -seed 42 -writes 20
-//	go run ./cmd/quorum-sim -seed 7 -drop 0.3 -crash-rate 0.02 -ticks 500
+//	go run ./cmd/quorum-sim -seed 42 -ops 20
+//	go run ./cmd/quorum-sim -seed 7 -check
+//	go run ./cmd/quorum-sim -seed 14 -check -bugs stale-read
+//	go run ./cmd/quorum-sim -profile chaos -seed 3 -drop 0.3
 //
-// The safety tests print a quorum-sim command that replays any failing run.
-// The exit status is 1 if a safety violation is found.
+// -profile picks named settings (story, chaos, leader-churn, check); any
+// other flag overrides one setting. The tests print a quorum-sim command
+// that replays any failing run. The exit status is 1 if the run broke
+// anything.
 package main
