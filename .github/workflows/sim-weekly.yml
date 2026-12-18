@@ -32,15 +32,15 @@ jobs:
       QUORUM_SIM_SEEDS: ${{ inputs.seeds || '100000' }}
       QUORUM_SIM_FAILURES: ${{ github.workspace }}/sim-failures
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
       - name: Simulate ${{ env.QUORUM_SIM_SEEDS }} seeds per profile
         run: go test -count=1 -timeout 110m -v -run '^(TestSafetyUnderChaos|TestLinearizable)$' ./sim
       - name: Upload failing seeds and visualizations
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: sim-failures-${{ github.run_id }}
           path: sim-failures/
