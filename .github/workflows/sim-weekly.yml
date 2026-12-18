@@ -8,8 +8,13 @@ name: Simulator (weekly, 100,000 seeds)
 # replays it, and the first failing runs are saved with their event log and,
 # for linearizability failures, Porcupine's HTML view of the history.
 #
+# Each run tests new seeds: run number N starts at seed (N-1)*100,000 + 1,
+# so the first run covered seeds 1 to 100,000, the next one starts at
+# 100,001, and so on. The simulator is deterministic, so rerunning the same
+# seeds on unchanged code would only repeat the same runs.
+#
 # Start it by hand from the Actions tab ("Run workflow"), optionally with a
-# different number of seeds.
+# different number of seeds or a chosen first seed.
 
 on:
   schedule:
@@ -20,6 +25,10 @@ on:
         description: Seeds per profile
         required: true
         default: "100000"
+      first_seed:
+        description: First seed (empty means where this run number's block starts)
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -36,6 +45,13 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+      - name: Choose the first seed
+        env:
+          FIRST_SEED: ${{ inputs.first_seed }}
+        run: |
+          first="${FIRST_SEED:-$(( (GITHUB_RUN_NUMBER - 1) * 100000 + 1 ))}"
+          echo "QUORUM_SIM_FIRST_SEED=$first" >> "$GITHUB_ENV"
+          echo "Seeds $first to $(( first + QUORUM_SIM_SEEDS - 1 )) of each profile"
       - name: Simulate ${{ env.QUORUM_SIM_SEEDS }} seeds per profile
         run: go test -count=1 -timeout 110m -v -run '^(TestSafetyUnderChaos|TestLinearizable)$' ./sim
       - name: Upload failing seeds and visualizations

@@ -45,6 +45,21 @@ func seedCount(t *testing.T, def int) int {
 	return def
 }
 
+// firstSeed is the first seed a suite test runs: $QUORUM_SIM_FIRST_SEED if
+// set, otherwise 1. The weekly CI job sets it so that each week tests seeds
+// no earlier week has run, instead of repeating 1..N.
+func firstSeed(t *testing.T) int64 {
+	v := os.Getenv("QUORUM_SIM_FIRST_SEED")
+	if v == "" {
+		return 1
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n < 1 {
+		t.Fatalf("QUORUM_SIM_FIRST_SEED=%q is not a positive number", v)
+	}
+	return n
+}
+
 // failureDir is where failing runs are saved: $QUORUM_SIM_FAILURES if set
 // (CI uploads it), otherwise a new folder in the system's temp directory,
 // kept after the test so the files can be opened.
@@ -210,9 +225,9 @@ func (st *suiteTotals) String() string {
 		st.Elections, st.contested, st.Crashes, st.PowerCuts, st.Partitions, st.Truncated, st.Ops, st.OpsUnknown, st.checked, st.timeouts)
 }
 
-// runSuite runs seeds 1..n of profile p in parallel and returns the failing
-// runs, grouped by the property they broke.
-func runSuite(t *testing.T, p Profile, n int) (map[string][]outcome, *suiteTotals) {
+// runSuite runs n seeds of profile p, starting at first, in parallel and
+// returns the failing runs, grouped by the property they broke.
+func runSuite(t *testing.T, p Profile, first int64, n int) (map[string][]outcome, *suiteTotals) {
 	failures := make(map[string][]outcome)
 	totals := &suiteTotals{}
 	var (
@@ -223,10 +238,11 @@ func runSuite(t *testing.T, p Profile, n int) (map[string][]outcome, *suiteTotal
 	for range runtime.GOMAXPROCS(0) {
 		wg.Go(func() {
 			for {
-				seed := next.Add(1)
-				if seed > int64(n) {
+				i := next.Add(1)
+				if i > int64(n) {
 					return
 				}
+				seed := first + i - 1
 				o := runOne(p, p.Config(seed))
 				totals.add(o)
 				if len(o.problems) == 0 {
@@ -337,13 +353,13 @@ func saveFailures(dir, property string, fs []outcome) ([]string, error) {
 //     applied list must be a prefix of the others'.
 //   - Linearizability: the clients' history, checked by Porcupine.
 func TestSafetyUnderChaos(t *testing.T) {
-	seeds := seedCount(t, 1000)
+	seeds, first := seedCount(t, 1000), firstSeed(t)
 	for _, name := range []string{"chaos", "leader-churn"} {
 		p, _ := ProfileByName(name)
 		t.Run(name, func(t *testing.T) {
-			failures, totals := runSuite(t, p, seeds)
+			failures, totals := runSuite(t, p, first, seeds)
 			reportByProperty(t, failures, seeds)
-			t.Logf("%d seeds: %s", seeds, totals)
+			t.Logf("%d seeds (%d to %d): %s", seeds, first, first+int64(seeds)-1, totals)
 			// Make sure the runs were actually hard: competing candidates,
 			// conflicting entries to repair, and clients at work. (These
 			// profiles are so harsh that clients finish only about ten
@@ -362,11 +378,11 @@ func TestSafetyUnderChaos(t *testing.T) {
 // safety property. A failing run is saved (event log, and Porcupine's
 // HTML view of the history) and its seed printed with a replay command.
 func TestLinearizable(t *testing.T) {
-	seeds := seedCount(t, 1000)
+	seeds, first := seedCount(t, 1000), firstSeed(t)
 	p, _ := ProfileByName("check")
-	failures, totals := runSuite(t, p, seeds)
+	failures, totals := runSuite(t, p, first, seeds)
 	reportByProperty(t, failures, seeds)
-	t.Logf("%d seeds: %s", seeds, totals)
+	t.Logf("%d seeds (%d to %d): %s", seeds, first, first+int64(seeds)-1, totals)
 	if totals.Partitions < seeds || totals.PowerCuts < seeds/2 || totals.Ops < seeds*50 {
 		t.Fatalf("the check settings are too gentle to prove anything: %s", totals)
 	}

@@ -36,10 +36,11 @@ BUGS ?=
 sim-check:
 	$(GO) run ./cmd/quorum-sim -seed $(SEED) -check $(if $(BUGS),-bugs $(BUGS))
 
-## sim-seeds: run the simulator suites on SEEDS seeds per profile (10000 by default)
+## sim-seeds: run the simulator suites on SEEDS seeds per profile from seed FIRST (10000 from 1 by default)
 SEEDS ?= 10000
+FIRST ?= 1
 sim-seeds:
-	QUORUM_SIM_SEEDS=$(SEEDS) $(GO) test -count=1 -timeout 3h -run '^(TestSafetyUnderChaos|TestLinearizable)$$' ./sim
+	QUORUM_SIM_SEEDS=$(SEEDS) QUORUM_SIM_FIRST_SEED=$(FIRST) $(GO) test -count=1 -timeout 3h -run '^(TestSafetyUnderChaos|TestLinearizable)$$' ./sim
 
 ## proto: regenerate the gRPC code in proto/raftpb from proto/raft.proto (needs protoc)
 proto:
