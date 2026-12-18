@@ -1618,3 +1618,121 @@ make sim-seeds SEEDS=10000
 The second command fails on purpose: Porcupine catches the stale read and
 saves its web page of the history. The path is printed; open it in a
 browser and hover over the bars.
+
+---
+
+## 6.1 Maintenance after two weeks away
+
+### What we did
+
+Nothing in Quorum changed for two weeks, and every test still passed. But
+the world around it moved. A health check found four things to fix, and none
+of them was a bug in our code:
+
+1. a Go security release we weren't using;
+2. security fixes in a library we don't even import ourselves;
+3. GitHub Actions warnings;
+4. a weekly test that had quietly stopped testing anything new.
+
+### Go patch releases
+
+Go puts out a small "patch" release (1.27.4 → 1.27.5) every month or so.
+Patch releases never change the language. They fix bugs, and often
+security problems. Go 1.27.5 fixed six advisories, for example a request
+that could make `net/http` use far too much memory or CPU.
+
+Our `go.mod` says `go 1.27.4`. That line is a minimum, and it also tells
+CI which Go to install (`setup-go` reads it). So CI kept using 1.27.4
+until we changed one line:
+
+```
+go 1.27.5
+```
+
+With `GOTOOLCHAIN=auto` (the default), running any `go` command in the
+repo then fetches Go 1.27.5 from Go's own download servers if your machine
+has an older one.
+
+**How risky was it?** We checked what Quorum actually uses. It doesn't
+parse forms or file uploads and doesn't go through proxies, and it only
+reads JSON from its own servers. So the risk was low. Still, updating is
+cheap, and it's much easier than working out the risk every time.
+
+### Indirect dependencies
+
+`go.mod` lists modules we don't import ourselves, marked `// indirect`.
+For example, gRPC needs `golang.org/x/net` (for HTTP/2). That code is
+compiled into our binaries just like ours, so its bugs are our bugs. The
+version we had, v0.60.0, had two advisories in packages our build
+includes. We moved to v0.65.0, and gRPC to v1.86.0:
+
+```bash
+go get go@1.27.5 google.golang.org/grpc@v1.86.0 golang.org/x/net@latest
+go mod tidy
+```
+
+Then the full test suite ran, as before every commit.
+
+How did we find these? We asked [OSV](https://osv.dev), a public database
+of advisories, about each version we use. Go's own tool,
+`govulncheck ./...`, goes further: it also checks whether our code can
+actually *reach* the vulnerable functions.
+
+### Actions and Node.js
+
+GitHub Actions such as `actions/checkout` are small JavaScript programs.
+Each one says which Node.js version it needs. The versions we used asked
+for Node.js 20, which GitHub has retired, so every run printed a warning
+and ran them on Node.js 24 anyway. Version 7 of all three asks for
+Node.js 24, so the warnings are gone. We checked first that v7 still
+accepts every setting our workflows pass (`go-version-file`, `path`,
+`retention-days` and so on).
+
+### A test that stopped finding anything
+
+This one is about testing, not upkeep. The weekly job ran seeds 1 to
+100,000 each week. But the simulator is **deterministic**: the same code
+and the same seed give exactly the same run. So while the code didn't
+change, every week repeated last week's 300,000 runs exactly. The December 14
+run printed the same numbers as December 7, down to the last digit. It
+could never find a new bug.
+
+The fix is to give each week new seeds. The suites now start at
+`QUORUM_SIM_FIRST_SEED` (1 if unset), and the weekly job sets it from its
+run number:
+
+```
+run 1: seeds        1 to 100,000
+run 2: seeds  100,001 to 200,000
+run 3: seeds  200,001 to 300,000
+run 4: seeds  300,001 to 400,000   ← the next Monday
+```
+
+Over a year that's more than five million seeds per profile instead of the
+same 100,000 again and again. A failing seed is still printed with its
+exact replay command, so it doesn't matter how big the number gets.
+
+Before switching, we ran the next block, seeds 300,001 to 400,000, on a
+laptop (about eight minutes). These were 300,000 runs the cluster had never
+been through: 15.6 million elections, 6.3 million crashes (920,000 of
+them power cuts) and 12.7 million client operations checked by Porcupine.
+There were zero violations. The numbers are close to the old block's but
+not identical, which is exactly the point: these were different runs.
+
+You can pick any range by hand too:
+
+```bash
+make sim-seeds SEEDS=10000 FIRST=1000001
+```
+
+### A note on the plan
+
+Section 5 said "Snapshots (prompt 6)" and "ReadIndex (prompt 7)". Prompt 6
+became correctness testing instead, so those numbers are out of date.
+Snapshots and faster reads are still the next big pieces.
+
+### Lesson
+
+Code that isn't touched still ages: Go, libraries and CI tools all
+publish fixes. And a test that passes every week isn't necessarily
+testing anything. Check that it still explores something new.

@@ -68,7 +68,7 @@ docker compose -f deploy/docker-compose.yml down -v         # stop and delete th
   code with simulated clients, through partitions, crashes and power cuts.
   It checks Raft's safety properties during every run, and every client
   history for linearizability. CI runs 1,000 seeds per profile on every
-  push and 100,000 every week.
+  push, and 100,000 new seeds every week.
 
 `docs/LEARN.md` explains every part step by step.
 
@@ -116,7 +116,7 @@ make race    # run tests with the race detector
 make bench   # run benchmarks
 make sim     # print the story of a simulated run
 make sim-check SEED=14 BUGS=stale-read  # check one simulated run (here with a planted bug)
-make sim-seeds SEEDS=10000              # run the simulator suites on more seeds
+make sim-seeds SEEDS=10000 FIRST=1     # run the simulator suites on more seeds
 make proto   # regenerate the gRPC code (needs protoc)
 ```
 
