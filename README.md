@@ -122,4 +122,4 @@ make proto   # regenerate the gRPC code (needs protoc)
 
 ## License
 
-_TBD._
+MIT, copyright (c) 2026 Gopal Tenneti. See [LICENSE](LICENSE).
