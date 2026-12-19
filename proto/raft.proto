@@ -15,6 +15,25 @@ option go_package = "github.com/gopal089/quorum/proto/raftpb;raftpb";
 // single Send call carries a batch of messages and returns nothing.
 service Raft {
   rpc Send(Batch) returns (Ack);
+
+  // SendSnapshot carries one InstallSnapshot message, whose snapshot can be
+  // far bigger than a normal message, as a stream of chunks: Figure 13's
+  // offset, data and done fields. It has its own call so a big snapshot
+  // never holds up heartbeats.
+  rpc SendSnapshot(stream SnapshotChunk) returns (Ack);
+}
+
+// SnapshotChunk is one piece of an InstallSnapshot message.
+message SnapshotChunk {
+  // The message, with its snapshot's data left out. First chunk only.
+  Message message = 1;
+  // Where data goes in the snapshot's data: the bytes sent so far.
+  uint64 offset = 2;
+  bytes data = 3;
+  // done marks the last chunk, which also carries the CRC-32C (Castagnoli)
+  // of the whole data, so a damaged or incomplete transfer is refused.
+  bool done = 4;
+  uint32 checksum = 5;
 }
 
 // Batch is a group of messages for one receiver.

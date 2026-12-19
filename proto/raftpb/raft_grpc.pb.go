@@ -25,7 +25,8 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	Raft_Send_FullMethodName = "/quorum.raft.v1.Raft/Send"
+	Raft_Send_FullMethodName         = "/quorum.raft.v1.Raft/Send"
+	Raft_SendSnapshot_FullMethodName = "/quorum.raft.v1.Raft/SendSnapshot"
 )
 
 // RaftClient is the client API for Raft service.
@@ -37,6 +38,11 @@ const (
 // single Send call carries a batch of messages and returns nothing.
 type RaftClient interface {
 	Send(ctx context.Context, in *Batch, opts ...grpc.CallOption) (*Ack, error)
+	// SendSnapshot carries one InstallSnapshot message, whose snapshot can be
+	// far bigger than a normal message, as a stream of chunks: Figure 13's
+	// offset, data and done fields. It has its own call so a big snapshot
+	// never holds up heartbeats.
+	SendSnapshot(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[SnapshotChunk, Ack], error)
 }
 
 type raftClient struct {
@@ -57,6 +63,19 @@ func (c *raftClient) Send(ctx context.Context, in *Batch, opts ...grpc.CallOptio
 	return out, nil
 }
 
+func (c *raftClient) SendSnapshot(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[SnapshotChunk, Ack], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &Raft_ServiceDesc.Streams[0], Raft_SendSnapshot_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[SnapshotChunk, Ack]{ClientStream: stream}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type Raft_SendSnapshotClient = grpc.ClientStreamingClient[SnapshotChunk, Ack]
+
 // RaftServer is the server API for Raft service.
 // All implementations must embed UnimplementedRaftServer
 // for forward compatibility.
@@ -66,6 +85,11 @@ func (c *raftClient) Send(ctx context.Context, in *Batch, opts ...grpc.CallOptio
 // single Send call carries a batch of messages and returns nothing.
 type RaftServer interface {
 	Send(context.Context, *Batch) (*Ack, error)
+	// SendSnapshot carries one InstallSnapshot message, whose snapshot can be
+	// far bigger than a normal message, as a stream of chunks: Figure 13's
+	// offset, data and done fields. It has its own call so a big snapshot
+	// never holds up heartbeats.
+	SendSnapshot(grpc.ClientStreamingServer[SnapshotChunk, Ack]) error
 	mustEmbedUnimplementedRaftServer()
 }
 
@@ -78,6 +102,9 @@ type UnimplementedRaftServer struct{}
 
 func (UnimplementedRaftServer) Send(context.Context, *Batch) (*Ack, error) {
 	return nil, status.Error(codes.Unimplemented, "method Send not implemented")
+}
+func (UnimplementedRaftServer) SendSnapshot(grpc.ClientStreamingServer[SnapshotChunk, Ack]) error {
+	return status.Error(codes.Unimplemented, "method SendSnapshot not implemented")
 }
 func (UnimplementedRaftServer) mustEmbedUnimplementedRaftServer() {}
 func (UnimplementedRaftServer) testEmbeddedByValue()              {}
@@ -118,6 +145,13 @@ func _Raft_Send_Handler(srv interface{}, ctx context.Context, dec func(interface
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Raft_SendSnapshot_Handler(srv interface{}, stream grpc.ServerStream) error {
+	return srv.(RaftServer).SendSnapshot(&grpc.GenericServerStream[SnapshotChunk, Ack]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type Raft_SendSnapshotServer = grpc.ClientStreamingServer[SnapshotChunk, Ack]
+
 // Raft_ServiceDesc is the grpc.ServiceDesc for Raft service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -130,6 +164,12 @@ var Raft_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _Raft_Send_Handler,
 		},
 	},
-	Streams:  []grpc.StreamDesc{},
+	Streams: []grpc.StreamDesc{
+		{
+			StreamName:    "SendSnapshot",
+			Handler:       _Raft_SendSnapshot_Handler,
+			ClientStreams: true,
+		},
+	},
 	Metadata: "proto/raft.proto",
 }

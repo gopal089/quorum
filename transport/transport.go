@@ -64,6 +64,14 @@ type Config struct {
 	// hear from the leader before its election timer fires, or it starts
 	// an election it cannot win and makes the real leader step down.
 	MaxRetryDelay time.Duration
+
+	// SnapshotChunkBytes is how much snapshot data one chunk of an
+	// InstallSnapshot stream carries.
+	SnapshotChunkBytes int
+	// SnapshotTimeout bounds sending one whole snapshot.
+	SnapshotTimeout time.Duration
+	// MaxSnapshotBytes is the largest snapshot this node accepts.
+	MaxSnapshotBytes int
 }
 
 // Transport carries Raft messages between nodes over gRPC.
@@ -80,12 +88,16 @@ type Config struct {
 //     backing off from 10 ms up to MaxRetryDelay while the peer stays
 //     unreachable.
 //   - gRPC reconnects on its own once the peer is back.
+//   - Snapshots (InstallSnapshot messages) go through a call of their own,
+//     in chunks, so a big one neither hits gRPC's message size limit nor
+//     holds up the heartbeats behind it.
 type Transport struct {
-	id      uint64
-	log     *slog.Logger
-	deliver func(context.Context, raft.Message) error
-	server  *grpc.Server
-	peers   map[uint64]*peer
+	id          uint64
+	log         *slog.Logger
+	deliver     func(context.Context, raft.Message) error
+	server      *grpc.Server
+	peers       map[uint64]*peer
+	maxSnapshot int
 
 	ctx       context.Context // canceled by Close; bounds in-flight sends
 	cancel    context.CancelFunc
@@ -100,6 +112,7 @@ type PeerStats struct {
 	Failed    uint64 // lost because a send to the peer failed
 	Dropped   uint64 // never sent: the queue was full or held stale messages after a failure
 	Reachable bool   // whether the last send succeeded
+	Snapshots uint64 // snapshots delivered to the peer (also counted in Sent)
 }
 
 // New starts a transport: a gRPC server on cfg.Listener and one sending
@@ -121,6 +134,15 @@ func New(cfg Config) (*Transport, error) {
 	if cfg.MaxRetryDelay <= 0 {
 		cfg.MaxRetryDelay = DefaultMaxRetryDelay
 	}
+	if cfg.SnapshotChunkBytes <= 0 {
+		cfg.SnapshotChunkBytes = DefaultSnapshotChunkBytes
+	}
+	if cfg.SnapshotTimeout <= 0 {
+		cfg.SnapshotTimeout = DefaultSnapshotTimeout
+	}
+	if cfg.MaxSnapshotBytes <= 0 {
+		cfg.MaxSnapshotBytes = DefaultMaxSnapshotBytes
+	}
 	log := cfg.Logger
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
@@ -128,12 +150,13 @@ func New(cfg Config) (*Transport, error) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t := &Transport{
-		id:      cfg.ID,
-		log:     log,
-		deliver: cfg.Deliver,
-		peers:   make(map[uint64]*peer),
-		ctx:     ctx,
-		cancel:  cancel,
+		id:          cfg.ID,
+		log:         log,
+		deliver:     cfg.Deliver,
+		peers:       make(map[uint64]*peer),
+		maxSnapshot: cfg.MaxSnapshotBytes,
+		ctx:         ctx,
+		cancel:      cancel,
 	}
 	for id, addr := range cfg.Peers {
 		if id == cfg.ID {
@@ -162,7 +185,9 @@ func New(cfg Config) (*Transport, error) {
 		p := &peer{
 			id: id, addr: addr, conn: conn, client: raftpb.NewRaftClient(conn),
 			queue:   make(chan raft.Message, cfg.QueueSize),
+			snapc:   make(chan raft.Message, 1),
 			timeout: cfg.SendTimeout, maxBatch: cfg.MaxBatchBytes, maxDelay: cfg.MaxRetryDelay,
+			chunkBytes: cfg.SnapshotChunkBytes, snapTimeout: cfg.SnapshotTimeout,
 			log: log.With("peer", fmt.Sprintf("n%d", id), "addr", addr),
 		}
 		p.reachable.Store(true)
@@ -179,10 +204,14 @@ func New(cfg Config) (*Transport, error) {
 		}
 	}()
 	for _, p := range t.peers {
-		t.wg.Add(1)
+		t.wg.Add(2)
 		go func() {
 			defer t.wg.Done()
 			p.run(t.ctx)
+		}()
+		go func() {
+			defer t.wg.Done()
+			p.runSnapshots(t.ctx)
 		}()
 	}
 	return t, nil
@@ -193,7 +222,12 @@ func New(cfg Config) (*Transport, error) {
 // dropped; Raft retries what matters.
 func (t *Transport) Send(msgs []raft.Message) {
 	for _, m := range msgs {
-		if p, ok := t.peers[m.To]; ok {
+		p, ok := t.peers[m.To]
+		switch {
+		case !ok:
+		case m.Type == raft.MsgSnap:
+			p.enqueueSnapshot(m)
+		default:
 			p.enqueue(m)
 		}
 	}
@@ -206,6 +240,7 @@ func (t *Transport) Stats() map[uint64]PeerStats {
 		out[id] = PeerStats{
 			Addr: p.addr, Sent: p.sent.Load(), Failed: p.failed.Load(),
 			Dropped: p.dropped.Load(), Reachable: p.reachable.Load(),
+			Snapshots: p.snapshots.Load(),
 		}
 	}
 	return out
@@ -263,8 +298,12 @@ type peer struct {
 	maxDelay time.Duration
 	log      *slog.Logger
 
-	sent, failed, dropped atomic.Uint64
-	reachable             atomic.Bool
+	snapc       chan raft.Message // InstallSnapshot messages, sent by runSnapshots
+	chunkBytes  int
+	snapTimeout time.Duration
+
+	sent, failed, dropped, snapshots atomic.Uint64
+	reachable                        atomic.Bool
 }
 
 func (p *peer) enqueue(m raft.Message) {

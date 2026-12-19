@@ -86,6 +86,87 @@ func (MessageType) EnumDescriptor() ([]byte, []int) {
 	return file_proto_raft_proto_rawDescGZIP(), []int{0}
 }
 
+// SnapshotChunk is one piece of an InstallSnapshot message.
+type SnapshotChunk struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The message, with its snapshot's data left out. First chunk only.
+	Message *Message `protobuf:"bytes,1,opt,name=message,proto3" json:"message,omitempty"`
+	// Where data goes in the snapshot's data: the bytes sent so far.
+	Offset uint64 `protobuf:"varint,2,opt,name=offset,proto3" json:"offset,omitempty"`
+	Data   []byte `protobuf:"bytes,3,opt,name=data,proto3" json:"data,omitempty"`
+	// done marks the last chunk, which also carries the CRC-32C (Castagnoli)
+	// of the whole data, so a damaged or incomplete transfer is refused.
+	Done          bool   `protobuf:"varint,4,opt,name=done,proto3" json:"done,omitempty"`
+	Checksum      uint32 `protobuf:"varint,5,opt,name=checksum,proto3" json:"checksum,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SnapshotChunk) Reset() {
+	*x = SnapshotChunk{}
+	mi := &file_proto_raft_proto_msgTypes[0]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SnapshotChunk) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SnapshotChunk) ProtoMessage() {}
+
+func (x *SnapshotChunk) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_raft_proto_msgTypes[0]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SnapshotChunk.ProtoReflect.Descriptor instead.
+func (*SnapshotChunk) Descriptor() ([]byte, []int) {
+	return file_proto_raft_proto_rawDescGZIP(), []int{0}
+}
+
+func (x *SnapshotChunk) GetMessage() *Message {
+	if x != nil {
+		return x.Message
+	}
+	return nil
+}
+
+func (x *SnapshotChunk) GetOffset() uint64 {
+	if x != nil {
+		return x.Offset
+	}
+	return 0
+}
+
+func (x *SnapshotChunk) GetData() []byte {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *SnapshotChunk) GetDone() bool {
+	if x != nil {
+		return x.Done
+	}
+	return false
+}
+
+func (x *SnapshotChunk) GetChecksum() uint32 {
+	if x != nil {
+		return x.Checksum
+	}
+	return 0
+}
+
 // Batch is a group of messages for one receiver.
 type Batch struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -96,7 +177,7 @@ type Batch struct {
 
 func (x *Batch) Reset() {
 	*x = Batch{}
-	mi := &file_proto_raft_proto_msgTypes[0]
+	mi := &file_proto_raft_proto_msgTypes[1]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -108,7 +189,7 @@ func (x *Batch) String() string {
 func (*Batch) ProtoMessage() {}
 
 func (x *Batch) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_raft_proto_msgTypes[0]
+	mi := &file_proto_raft_proto_msgTypes[1]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -121,7 +202,7 @@ func (x *Batch) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Batch.ProtoReflect.Descriptor instead.
 func (*Batch) Descriptor() ([]byte, []int) {
-	return file_proto_raft_proto_rawDescGZIP(), []int{0}
+	return file_proto_raft_proto_rawDescGZIP(), []int{1}
 }
 
 func (x *Batch) GetMessages() []*Message {
@@ -140,7 +221,7 @@ type Ack struct {
 
 func (x *Ack) Reset() {
 	*x = Ack{}
-	mi := &file_proto_raft_proto_msgTypes[1]
+	mi := &file_proto_raft_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -152,7 +233,7 @@ func (x *Ack) String() string {
 func (*Ack) ProtoMessage() {}
 
 func (x *Ack) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_raft_proto_msgTypes[1]
+	mi := &file_proto_raft_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -165,7 +246,7 @@ func (x *Ack) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Ack.ProtoReflect.Descriptor instead.
 func (*Ack) Descriptor() ([]byte, []int) {
-	return file_proto_raft_proto_rawDescGZIP(), []int{1}
+	return file_proto_raft_proto_rawDescGZIP(), []int{2}
 }
 
 // Entry matches raft.Entry.
@@ -180,7 +261,7 @@ type Entry struct {
 
 func (x *Entry) Reset() {
 	*x = Entry{}
-	mi := &file_proto_raft_proto_msgTypes[2]
+	mi := &file_proto_raft_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -192,7 +273,7 @@ func (x *Entry) String() string {
 func (*Entry) ProtoMessage() {}
 
 func (x *Entry) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_raft_proto_msgTypes[2]
+	mi := &file_proto_raft_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -205,7 +286,7 @@ func (x *Entry) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Entry.ProtoReflect.Descriptor instead.
 func (*Entry) Descriptor() ([]byte, []int) {
-	return file_proto_raft_proto_rawDescGZIP(), []int{2}
+	return file_proto_raft_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *Entry) GetIndex() uint64 {
@@ -241,7 +322,7 @@ type Snapshot struct {
 
 func (x *Snapshot) Reset() {
 	*x = Snapshot{}
-	mi := &file_proto_raft_proto_msgTypes[3]
+	mi := &file_proto_raft_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -253,7 +334,7 @@ func (x *Snapshot) String() string {
 func (*Snapshot) ProtoMessage() {}
 
 func (x *Snapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_raft_proto_msgTypes[3]
+	mi := &file_proto_raft_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -266,7 +347,7 @@ func (x *Snapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Snapshot.ProtoReflect.Descriptor instead.
 func (*Snapshot) Descriptor() ([]byte, []int) {
-	return file_proto_raft_proto_rawDescGZIP(), []int{3}
+	return file_proto_raft_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *Snapshot) GetIndex() uint64 {
@@ -319,7 +400,7 @@ type Message struct {
 
 func (x *Message) Reset() {
 	*x = Message{}
-	mi := &file_proto_raft_proto_msgTypes[4]
+	mi := &file_proto_raft_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -331,7 +412,7 @@ func (x *Message) String() string {
 func (*Message) ProtoMessage() {}
 
 func (x *Message) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_raft_proto_msgTypes[4]
+	mi := &file_proto_raft_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -344,7 +425,7 @@ func (x *Message) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Message.ProtoReflect.Descriptor instead.
 func (*Message) Descriptor() ([]byte, []int) {
-	return file_proto_raft_proto_rawDescGZIP(), []int{4}
+	return file_proto_raft_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *Message) GetType() MessageType {
@@ -463,7 +544,13 @@ var File_proto_raft_proto protoreflect.FileDescriptor
 
 const file_proto_raft_proto_rawDesc = "" +
 	"\n" +
-	"\x10proto/raft.proto\x12\x0equorum.raft.v1\"<\n" +
+	"\x10proto/raft.proto\x12\x0equorum.raft.v1\"\x9e\x01\n" +
+	"\rSnapshotChunk\x121\n" +
+	"\amessage\x18\x01 \x01(\v2\x17.quorum.raft.v1.MessageR\amessage\x12\x16\n" +
+	"\x06offset\x18\x02 \x01(\x04R\x06offset\x12\x12\n" +
+	"\x04data\x18\x03 \x01(\fR\x04data\x12\x12\n" +
+	"\x04done\x18\x04 \x01(\bR\x04done\x12\x1a\n" +
+	"\bchecksum\x18\x05 \x01(\rR\bchecksum\"<\n" +
 	"\x05Batch\x123\n" +
 	"\bmessages\x18\x01 \x03(\v2\x17.quorum.raft.v1.MessageR\bmessages\"\x05\n" +
 	"\x03Ack\"E\n" +
@@ -499,9 +586,10 @@ const file_proto_raft_proto_rawDesc = "" +
 	"\x1aMESSAGE_TYPE_VOTE_RESPONSE\x10\x02\x12\x17\n" +
 	"\x13MESSAGE_TYPE_APPEND\x10\x03\x12 \n" +
 	"\x1cMESSAGE_TYPE_APPEND_RESPONSE\x10\x04\x12\x19\n" +
-	"\x15MESSAGE_TYPE_SNAPSHOT\x10\x052:\n" +
+	"\x15MESSAGE_TYPE_SNAPSHOT\x10\x052\x80\x01\n" +
 	"\x04Raft\x122\n" +
-	"\x04Send\x12\x15.quorum.raft.v1.Batch\x1a\x13.quorum.raft.v1.AckB0Z.github.com/gopal089/quorum/proto/raftpb;raftpbb\x06proto3"
+	"\x04Send\x12\x15.quorum.raft.v1.Batch\x1a\x13.quorum.raft.v1.Ack\x12D\n" +
+	"\fSendSnapshot\x12\x1d.quorum.raft.v1.SnapshotChunk\x1a\x13.quorum.raft.v1.Ack(\x01B0Z.github.com/gopal089/quorum/proto/raftpb;raftpbb\x06proto3"
 
 var (
 	file_proto_raft_proto_rawDescOnce sync.Once
@@ -516,27 +604,31 @@ func file_proto_raft_proto_rawDescGZIP() []byte {
 }
 
 var file_proto_raft_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_proto_raft_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
+var file_proto_raft_proto_msgTypes = make([]protoimpl.MessageInfo, 6)
 var file_proto_raft_proto_goTypes = []any{
-	(MessageType)(0), // 0: quorum.raft.v1.MessageType
-	(*Batch)(nil),    // 1: quorum.raft.v1.Batch
-	(*Ack)(nil),      // 2: quorum.raft.v1.Ack
-	(*Entry)(nil),    // 3: quorum.raft.v1.Entry
-	(*Snapshot)(nil), // 4: quorum.raft.v1.Snapshot
-	(*Message)(nil),  // 5: quorum.raft.v1.Message
+	(MessageType)(0),      // 0: quorum.raft.v1.MessageType
+	(*SnapshotChunk)(nil), // 1: quorum.raft.v1.SnapshotChunk
+	(*Batch)(nil),         // 2: quorum.raft.v1.Batch
+	(*Ack)(nil),           // 3: quorum.raft.v1.Ack
+	(*Entry)(nil),         // 4: quorum.raft.v1.Entry
+	(*Snapshot)(nil),      // 5: quorum.raft.v1.Snapshot
+	(*Message)(nil),       // 6: quorum.raft.v1.Message
 }
 var file_proto_raft_proto_depIdxs = []int32{
-	5, // 0: quorum.raft.v1.Batch.messages:type_name -> quorum.raft.v1.Message
-	0, // 1: quorum.raft.v1.Message.type:type_name -> quorum.raft.v1.MessageType
-	3, // 2: quorum.raft.v1.Message.entries:type_name -> quorum.raft.v1.Entry
-	4, // 3: quorum.raft.v1.Message.snapshot:type_name -> quorum.raft.v1.Snapshot
-	1, // 4: quorum.raft.v1.Raft.Send:input_type -> quorum.raft.v1.Batch
-	2, // 5: quorum.raft.v1.Raft.Send:output_type -> quorum.raft.v1.Ack
-	5, // [5:6] is the sub-list for method output_type
-	4, // [4:5] is the sub-list for method input_type
-	4, // [4:4] is the sub-list for extension type_name
-	4, // [4:4] is the sub-list for extension extendee
-	0, // [0:4] is the sub-list for field type_name
+	6, // 0: quorum.raft.v1.SnapshotChunk.message:type_name -> quorum.raft.v1.Message
+	6, // 1: quorum.raft.v1.Batch.messages:type_name -> quorum.raft.v1.Message
+	0, // 2: quorum.raft.v1.Message.type:type_name -> quorum.raft.v1.MessageType
+	4, // 3: quorum.raft.v1.Message.entries:type_name -> quorum.raft.v1.Entry
+	5, // 4: quorum.raft.v1.Message.snapshot:type_name -> quorum.raft.v1.Snapshot
+	2, // 5: quorum.raft.v1.Raft.Send:input_type -> quorum.raft.v1.Batch
+	1, // 6: quorum.raft.v1.Raft.SendSnapshot:input_type -> quorum.raft.v1.SnapshotChunk
+	3, // 7: quorum.raft.v1.Raft.Send:output_type -> quorum.raft.v1.Ack
+	3, // 8: quorum.raft.v1.Raft.SendSnapshot:output_type -> quorum.raft.v1.Ack
+	7, // [7:9] is the sub-list for method output_type
+	5, // [5:7] is the sub-list for method input_type
+	5, // [5:5] is the sub-list for extension type_name
+	5, // [5:5] is the sub-list for extension extendee
+	0, // [0:5] is the sub-list for field type_name
 }
 
 func init() { file_proto_raft_proto_init() }
@@ -550,7 +642,7 @@ func file_proto_raft_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_raft_proto_rawDesc), len(file_proto_raft_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   5,
+			NumMessages:   6,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
