@@ -32,10 +32,18 @@ enum MessageType {
   MESSAGE_TYPE_VOTE_RESPONSE = 2;    // RequestVote response
   MESSAGE_TYPE_APPEND = 3;           // AppendEntries (also the heartbeat)
   MESSAGE_TYPE_APPEND_RESPONSE = 4;  // AppendEntries response
+  MESSAGE_TYPE_SNAPSHOT = 5;         // InstallSnapshot
 }
 
 // Entry matches raft.Entry.
 message Entry {
+  uint64 index = 1;
+  uint64 term = 2;
+  bytes data = 3;
+}
+
+// Snapshot matches raft.Snapshot.
+message Snapshot {
   uint64 index = 1;
   uint64 term = 2;
   bytes data = 3;
@@ -64,4 +72,7 @@ message Message {
   uint64 index = 13;
   uint64 conflict_term = 14;
   uint64 conflict_index = 15;
+
+  // InstallSnapshot
+  Snapshot snapshot = 16;
 }

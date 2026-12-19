@@ -25,6 +25,9 @@ func toPB(m raft.Message) *raftpb.Message {
 		ConflictTerm:  m.ConflictTerm,
 		ConflictIndex: m.ConflictIndex,
 	}
+	if !m.Snapshot.IsEmpty() {
+		pm.Snapshot = &raftpb.Snapshot{Index: m.Snapshot.Index, Term: m.Snapshot.Term, Data: m.Snapshot.Data}
+	}
 	if len(m.Entries) > 0 {
 		pm.Entries = make([]*raftpb.Entry, len(m.Entries))
 		for i, e := range m.Entries {
@@ -39,7 +42,7 @@ func toPB(m raft.Message) *raftpb.Message {
 func fromPB(pm *raftpb.Message) (raft.Message, error) {
 	t := raft.MessageType(pm.GetType())
 	switch t {
-	case raft.MsgVote, raft.MsgVoteResp, raft.MsgApp, raft.MsgAppResp:
+	case raft.MsgVote, raft.MsgVoteResp, raft.MsgApp, raft.MsgAppResp, raft.MsgSnap:
 	default:
 		return raft.Message{}, fmt.Errorf("transport: unknown message type %d", pm.GetType())
 	}
@@ -58,6 +61,9 @@ func fromPB(pm *raftpb.Message) (raft.Message, error) {
 		Index:         pm.GetIndex(),
 		ConflictTerm:  pm.GetConflictTerm(),
 		ConflictIndex: pm.GetConflictIndex(),
+	}
+	if ps := pm.GetSnapshot(); ps != nil {
+		m.Snapshot = raft.Snapshot{Index: ps.GetIndex(), Term: ps.GetTerm(), Data: ps.GetData()}
 	}
 	if es := pm.GetEntries(); len(es) > 0 {
 		m.Entries = make([]raft.Entry, len(es))

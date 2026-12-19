@@ -45,8 +45,13 @@ const (
 	// MsgApp is an AppendEntries RPC from a leader. With no entries it is a
 	// heartbeat.
 	MsgApp
-	// MsgAppResp answers a MsgApp.
+	// MsgAppResp answers a MsgApp. It also answers a MsgSnap.
 	MsgAppResp
+	// MsgSnap is an InstallSnapshot RPC (Raft section 7, Figure 13): the
+	// leader sends its latest snapshot to a follower that needs entries the
+	// leader has already discarded. The follower answers with a MsgAppResp
+	// whose Index is the snapshot's last included index.
+	MsgSnap
 )
 
 // String returns the RPC name, such as "RequestVote".
@@ -60,6 +65,8 @@ func (t MessageType) String() string {
 		return "AppendEntries"
 	case MsgAppResp:
 		return "AppendEntriesResponse"
+	case MsgSnap:
+		return "InstallSnapshot"
 	default:
 		return fmt.Sprintf("MessageType(%d)", uint8(t))
 	}
@@ -105,6 +112,11 @@ type Message struct {
 	// ConflictIndex is the first index it holds from that term.
 	ConflictTerm  uint64
 	ConflictIndex uint64
+
+	// Snapshot is the InstallSnapshot argument: the leader's latest
+	// snapshot. Figure 13 sends it in chunks (offset, data, done); here raft
+	// sends it whole and the transport splits it into chunks on the wire.
+	Snapshot Snapshot
 }
 
 // String returns a short human-readable description, for logs and tests.
@@ -123,6 +135,8 @@ func (m Message) String() string {
 		if !m.Success {
 			s += fmt.Sprintf(" conflict=%d@%d", m.ConflictIndex, m.ConflictTerm)
 		}
+	case MsgSnap:
+		s += fmt.Sprintf(" snapshot=%d@%d bytes=%d", m.Snapshot.Index, m.Snapshot.Term, len(m.Snapshot.Data))
 	}
 	return s
 }
@@ -141,6 +155,18 @@ type Entry struct {
 // IsNoop reports whether e is a leader's start-of-term no-op entry.
 func (e Entry) IsNoop() bool { return len(e.Data) == 0 }
 
+// Snapshot replaces a prefix of the log (Raft section 7): Data is the state
+// machine's state after applying every entry up to Index, whose term is
+// Term. Once a node has a snapshot it can discard those entries.
+type Snapshot struct {
+	Index uint64 // last included index
+	Term  uint64 // last included term
+	Data  []byte // the state machine's state, opaque to raft
+}
+
+// IsEmpty reports whether s is the zero Snapshot (no snapshot).
+func (s Snapshot) IsEmpty() bool { return s.Index == 0 }
+
 // HardState is the state a node must save to stable storage before it sends
 // any message (Figure 2, "Persistent state on all servers"). Commit is not in
 // Figure 2's list; saving it lets a restarted node re-apply committed entries
@@ -157,14 +183,19 @@ func (hs HardState) IsEmpty() bool { return hs == HardState{} }
 
 // Ready is a batch of work the caller must do, in this order:
 //
-//  1. Save HardState (if not empty) and Entries to stable storage, and fsync.
+//  1. Save Snapshot (if not empty), then HardState (if not empty) and
+//     Entries, to stable storage, and fsync.
 //  2. Send Messages.
-//  3. Apply CommittedEntries to the state machine.
+//  3. If Snapshot is not empty, replace the state machine's state with
+//     Snapshot.Data. Then apply CommittedEntries to the state machine.
 //  4. Call Node.Advance.
 //
 // Step 1 must finish before step 2: a node must never tell another node
-// about a vote or an entry that it could forget in a crash.
+// about a vote, an entry or a snapshot that it could forget in a crash.
 type Ready struct {
+	// Snapshot is a snapshot received from the leader (InstallSnapshot),
+	// empty if none. The log entries it covers are gone from the node's log.
+	Snapshot         Snapshot
 	HardState        HardState // empty if unchanged since the last Ready
 	Entries          []Entry   // new log entries to save
 	Messages         []Message // messages to send
@@ -173,7 +204,7 @@ type Ready struct {
 
 // containsUpdates reports whether rd holds any work.
 func (rd Ready) containsUpdates() bool {
-	return !rd.HardState.IsEmpty() || len(rd.Entries) > 0 ||
+	return !rd.Snapshot.IsEmpty() || !rd.HardState.IsEmpty() || len(rd.Entries) > 0 ||
 		len(rd.Messages) > 0 || len(rd.CommittedEntries) > 0
 }
 
@@ -189,4 +220,8 @@ type Status struct {
 	Applied   uint64 // lastApplied: highest entry handed out for applying
 	LastIndex uint64
 	LastTerm  uint64
+	// SnapshotIndex and SnapshotTerm describe the node's latest snapshot:
+	// the log holds only the entries after SnapshotIndex.
+	SnapshotIndex uint64
+	SnapshotTerm  uint64
 }

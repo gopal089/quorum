@@ -21,7 +21,7 @@ type Rand interface {
 const DefaultMaxEntriesPerMsg = 64
 
 // Config describes one node. To restart a node after a crash, pass the
-// HardState and Entries it saved before the crash.
+// Snapshot, HardState and Entries it saved before the crash.
 type Config struct {
 	// ID is this node's ID. It must be non-zero and listed in Peers.
 	ID uint64
@@ -45,14 +45,19 @@ type Config struct {
 	// Rand supplies randomness for election timeouts.
 	Rand Rand
 
+	// Snapshot is the latest snapshot saved before a restart, if any. The
+	// caller must already have restored the state machine from it.
+	Snapshot Snapshot
 	// HardState is the persistent state saved before a restart. Zero for a
 	// brand-new node.
 	HardState HardState
-	// Entries is the log saved before a restart, starting at index 1.
+	// Entries is the log saved before a restart: the entries after
+	// Snapshot, starting at Snapshot.Index+1 (index 1 with no snapshot).
 	Entries []Entry
 	// Applied is the highest log index the state machine has already
 	// applied. Zero means "apply every committed entry again", which is
-	// right for a state machine that lives only in memory.
+	// right for a state machine that lives only in memory. It is raised to
+	// Snapshot.Index, since the state machine starts from the snapshot.
 	Applied uint64
 }
 
@@ -92,6 +97,13 @@ type Node struct {
 	applied uint64 // lastApplied
 	log     *raftLog
 
+	// snapshot is the node's latest snapshot (empty if none). A leader sends
+	// it to followers that need entries it has discarded.
+	snapshot Snapshot
+	// pendingSnap is a snapshot from the leader that the caller has not yet
+	// saved and restored (handed out in Ready.Snapshot).
+	pendingSnap Snapshot
+
 	electionElapsed           int // ticks since the timer was last reset (followers, candidates)
 	heartbeatElapsed          int // ticks since the last heartbeat (leader)
 	randomizedElectionTimeout int // current timeout, in [electionTick, 2*electionTick)
@@ -116,6 +128,10 @@ type progress struct {
 	// next is nextIndex: the index of the next entry to send. It starts just
 	// past the leader's log and moves back when the follower rejects.
 	next uint64
+	// snapWait counts down the ticks until the leader may send its snapshot
+	// to this follower again; while it is above zero a snapshot is on its
+	// way and the follower gets only heartbeats.
+	snapWait int
 }
 
 // readyMark remembers what the last Ready handed out, so Advance can mark
@@ -126,6 +142,7 @@ type readyMark struct {
 	lastTerm  uint64 // and its term
 	msgs      int    // number of messages in Ready.Messages
 	applied   uint64 // index of the last entry in Ready.CommittedEntries
+	snapIndex uint64 // index of Ready.Snapshot, 0 if none
 }
 
 // NewNode creates a node from cfg. A new node starts as a follower in term
@@ -134,11 +151,24 @@ func NewNode(cfg Config) (*Node, error) {
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
-	log, err := newRaftLog(cfg.Entries)
+	log, err := newRaftLog(cfg.Snapshot, cfg.Entries)
 	if err != nil {
 		return nil, err
 	}
 	hs := cfg.HardState
+	if snap := cfg.Snapshot; !snap.IsEmpty() {
+		// Everything in a snapshot is committed. A crash between saving a
+		// snapshot from the leader and saving the HardState that came with
+		// it can leave a saved commit index (and term) below the snapshot's.
+		hs.Commit = max(hs.Commit, snap.Index)
+		if hs.Term < snap.Term {
+			// The node was in a term of at least snap.Term when it accepted
+			// the snapshot, but that term never reached the disk, so neither
+			// did any vote in it: no vote was sent, since votes are saved
+			// before they are sent. Moving to snap.Term with no vote is safe.
+			hs.Term, hs.Vote = snap.Term, None
+		}
+	}
 	if hs.Commit > log.lastIndex() {
 		return nil, fmt.Errorf("raft: HardState.Commit %d is past the last log index %d", hs.Commit, log.lastIndex())
 	}
@@ -167,9 +197,10 @@ func NewNode(cfg Config) (*Node, error) {
 		term:          hs.Term,
 		vote:          hs.Vote,
 		commit:        hs.Commit,
-		applied:       cfg.Applied,
+		applied:       max(cfg.Applied, cfg.Snapshot.Index),
 		log:           log,
-		prevHardState: hs, // already on disk
+		snapshot:      cfg.Snapshot,
+		prevHardState: cfg.HardState, // already on disk; any change above is saved by the first Ready
 	}
 	n.resetElectionTimer()
 	return n, nil
@@ -205,6 +236,9 @@ func (c Config) validate() error {
 	if c.Rand == nil {
 		return errors.New("raft: Config.Rand is required")
 	}
+	if c.Snapshot.IsEmpty() && c.Snapshot.Term != 0 {
+		return errors.New("raft: Config.Snapshot has a term but no index")
+	}
 	if v := c.HardState.Vote; v != None && !seen[v] {
 		return fmt.Errorf("raft: HardState.Vote n%d is not in Config.Peers", v)
 	}
@@ -214,6 +248,11 @@ func (c Config) validate() error {
 // Tick advances the node's logical clock by one tick.
 func (n *Node) Tick() {
 	if n.role == Leader {
+		for _, pr := range n.prs {
+			if pr.snapWait > 0 {
+				pr.snapWait--
+			}
+		}
 		n.heartbeatElapsed++
 		if n.heartbeatElapsed >= n.heartbeatTick {
 			n.heartbeatElapsed = 0
@@ -246,7 +285,7 @@ func (n *Node) Step(m Message) error {
 		return fmt.Errorf("raft: n%d received a message from unknown node n%d", n.id, m.From)
 	}
 	switch m.Type {
-	case MsgVote, MsgVoteResp, MsgApp, MsgAppResp:
+	case MsgVote, MsgVoteResp, MsgApp, MsgAppResp, MsgSnap:
 	default:
 		return fmt.Errorf("raft: n%d received a message of unknown type %d", n.id, m.Type)
 	}
@@ -256,8 +295,8 @@ func (n *Node) Step(m Message) error {
 		// Figure 2, All Servers: "If RPC request or response contains term
 		// T > currentTerm: set currentTerm = T, convert to follower."
 		lead := None
-		if m.Type == MsgApp {
-			lead = m.From // only a leader sends AppendEntries
+		if m.Type == MsgApp || m.Type == MsgSnap {
+			lead = m.From // only a leader sends AppendEntries and InstallSnapshot
 		}
 		n.becomeFollower(m.Term, lead)
 
@@ -271,6 +310,10 @@ func (n *Node) Step(m Message) error {
 			n.send(Message{Type: MsgVoteResp, To: m.From, VoteGranted: false})
 		case MsgApp:
 			n.send(Message{Type: MsgAppResp, To: m.From, Success: false, Index: m.PrevLogIndex})
+		case MsgSnap:
+			// Figure 13, InstallSnapshot receiver rule 1: "Reply
+			// immediately if term < currentTerm."
+			n.send(Message{Type: MsgAppResp, To: m.From, Success: false, Index: m.Snapshot.Index})
 		}
 		return nil
 	}
@@ -285,6 +328,8 @@ func (n *Node) Step(m Message) error {
 		n.handleAppendEntries(m)
 	case MsgAppResp:
 		n.handleAppendResponse(m)
+	case MsgSnap:
+		n.handleSnapshot(m)
 	}
 	return nil
 }
@@ -311,7 +356,8 @@ func (n *Node) Propose(data []byte) error {
 
 // HasReady reports whether Ready would return any work.
 func (n *Node) HasReady() bool {
-	return n.hardState() != n.prevHardState ||
+	return !n.pendingSnap.IsEmpty() ||
+		n.hardState() != n.prevHardState ||
 		n.log.stable < n.log.lastIndex() ||
 		len(n.msgs) > 0 ||
 		n.commit > n.applied
@@ -321,15 +367,20 @@ func (n *Node) HasReady() bool {
 // required order. Calling Ready again before Advance returns the same work
 // plus anything new; Advance then marks all of it as done.
 func (n *Node) Ready() Ready {
+	applied := n.applied
 	rd := Ready{
-		Entries:          n.log.unstableEntries(),
-		Messages:         slices.Clone(n.msgs),
-		CommittedEntries: n.log.slice(n.applied, n.commit),
+		Snapshot: n.pendingSnap,
+		Entries:  n.log.unstableEntries(),
+		Messages: slices.Clone(n.msgs),
 	}
+	if !rd.Snapshot.IsEmpty() {
+		applied = max(applied, rd.Snapshot.Index) // the snapshot replaces the entries it covers
+	}
+	rd.CommittedEntries = n.log.slice(applied, n.commit)
 	if hs := n.hardState(); hs != n.prevHardState {
 		rd.HardState = hs
 	}
-	mark := &readyMark{hardState: rd.HardState, msgs: len(rd.Messages), applied: n.applied}
+	mark := &readyMark{hardState: rd.HardState, msgs: len(rd.Messages), applied: applied, snapIndex: rd.Snapshot.Index}
 	if len(rd.Entries) > 0 {
 		last := rd.Entries[len(rd.Entries)-1]
 		mark.lastEntry, mark.lastTerm = last.Index, last.Term
@@ -353,6 +404,9 @@ func (n *Node) Advance() {
 	if !p.hardState.IsEmpty() {
 		n.prevHardState = p.hardState
 	}
+	if p.snapIndex != 0 && n.pendingSnap.Index == p.snapIndex {
+		n.pendingSnap = Snapshot{}
+	}
 	n.log.stableTo(p.lastEntry, p.lastTerm)
 	n.msgs = slices.Clone(n.msgs[p.msgs:])
 	// Figure 2, All Servers: "If commitIndex > lastApplied: increment
@@ -372,7 +426,33 @@ func (n *Node) Status() Status {
 		Applied:   n.applied,
 		LastIndex: n.log.lastIndex(),
 		LastTerm:  n.log.lastTerm(),
+
+		SnapshotIndex: n.log.snapIndex,
+		SnapshotTerm:  n.log.snapTerm,
 	}
+}
+
+// ErrCompacted is returned by Compact for an index the node's snapshot
+// already covers.
+var ErrCompacted = errors.New("raft: index is already covered by the snapshot")
+
+// Compact records that data is the state machine's state after applying
+// every entry up to index, and discards those entries from the log (Raft
+// section 7). index must already be applied. It returns the new snapshot,
+// which the caller must save durably; raft keeps it too, to send to
+// followers that fall too far behind. Raft does not copy data, so the
+// caller must not change it afterwards.
+func (n *Node) Compact(index uint64, data []byte) (Snapshot, error) {
+	if index <= n.log.snapIndex {
+		return Snapshot{}, fmt.Errorf("%w: compact to %d, snapshot is at %d", ErrCompacted, index, n.log.snapIndex)
+	}
+	if index > n.applied {
+		return Snapshot{}, fmt.Errorf("raft: cannot compact to %d: only %d entries are applied", index, n.applied)
+	}
+	snap := Snapshot{Index: index, Term: n.log.term(index), Data: data}
+	n.log.compact(index)
+	n.snapshot = snap
+	return snap, nil
 }
 
 // ---- elections (Raft section 5.2) ----
@@ -470,6 +550,10 @@ func (n *Node) broadcastAppend() {
 func (n *Node) sendAppend(to uint64) {
 	pr := n.prs[to]
 	prev := pr.next - 1
+	if n.log.compacted(prev) {
+		n.sendSnapshot(to, pr)
+		return
+	}
 	n.send(Message{
 		Type:         MsgApp,
 		To:           to,
@@ -478,6 +562,58 @@ func (n *Node) sendAppend(to uint64) {
 		Entries:      n.log.slice(prev, prev+uint64(n.maxMsgEntries)),
 		LeaderCommit: n.commit,
 	})
+}
+
+// sendSnapshot sends the leader's snapshot to a follower that needs entries
+// the leader has already discarded (Raft section 7). A snapshot can be big,
+// so it is not resent on every heartbeat: while one is on its way, the
+// follower gets plain heartbeats (which keep it from starting an election),
+// and the snapshot goes out again only if no answer came within an election
+// timeout. The heartbeat's prevLogIndex is the snapshot's last index: a
+// follower that has installed the snapshot accepts it, one that has not
+// rejects it, and the leader ignores that rejection while it waits.
+func (n *Node) sendSnapshot(to uint64, pr *progress) {
+	if pr.snapWait > 0 {
+		n.send(Message{
+			Type: MsgApp, To: to, PrevLogIndex: n.log.snapIndex, PrevLogTerm: n.log.snapTerm,
+			LeaderCommit: n.commit,
+		})
+		return
+	}
+	pr.snapWait = n.electionTick
+	n.send(Message{Type: MsgSnap, To: to, Snapshot: n.snapshot})
+}
+
+// handleSnapshot handles an InstallSnapshot from the leader of the current
+// term (Figure 13, receiver rules). Rules 2 to 5 (chunks) are the transport's
+// job: the snapshot arrives whole.
+func (n *Node) handleSnapshot(m Message) {
+	switch n.role {
+	case Leader:
+		// As in handleAppendEntries: another leader in our term cannot be.
+		n.send(Message{Type: MsgAppResp, To: m.From, Success: false, Index: m.Snapshot.Index})
+		return
+	case Candidate:
+		n.becomeFollower(m.Term, m.From)
+	}
+	n.lead = m.From
+	n.resetElectionTimer()
+
+	snap := m.Snapshot
+	if snap.Index <= n.commit {
+		// Everything the snapshot covers is already committed here, and
+		// committed entries match the leader's. Report how far we match.
+		n.send(Message{Type: MsgAppResp, To: m.From, Success: true, Index: n.commit})
+		return
+	}
+	// Rules 6 and 7: keep the entries after the snapshot if they follow
+	// it, otherwise discard the whole log. Rule 8 ("Reset state machine
+	// using snapshot contents") is the caller's, via Ready.Snapshot.
+	n.log.restore(snap)
+	n.snapshot = snap
+	n.pendingSnap = snap
+	n.commit = snap.Index
+	n.send(Message{Type: MsgAppResp, To: m.From, Success: true, Index: snap.Index})
 }
 
 // handleAppendEntries handles an AppendEntries from the leader of the
@@ -498,6 +634,14 @@ func (n *Node) handleAppendEntries(m Message) {
 	// Figure 2, Followers: hearing from the current leader resets the
 	// election timer.
 	n.resetElectionTimer()
+
+	if n.log.compacted(m.PrevLogIndex) {
+		// A late or duplicated message about entries our snapshot already
+		// covers. Those entries are committed, and committed entries match
+		// the leader's log, so we match it at least up to our commit index.
+		n.send(Message{Type: MsgAppResp, To: m.From, Success: true, Index: n.commit})
+		return
+	}
 
 	// Figure 2, AppendEntries receiver rule 2: "Reply false if log doesn't
 	// contain an entry at prevLogIndex whose term matches prevLogTerm."
@@ -551,6 +695,7 @@ func (n *Node) handleAppendResponse(m Message) {
 		// Figure 2, Leaders: "If successful: update nextIndex and matchIndex
 		// for follower." Responses can arrive out of order, so only move
 		// forward.
+		pr.snapWait = 0 // the follower has caught up past any snapshot we sent
 		if m.Index > pr.match {
 			pr.match = m.Index
 			n.maybeCommit()

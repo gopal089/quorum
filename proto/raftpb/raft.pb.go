@@ -36,6 +36,7 @@ const (
 	MessageType_MESSAGE_TYPE_VOTE_RESPONSE   MessageType = 2 // RequestVote response
 	MessageType_MESSAGE_TYPE_APPEND          MessageType = 3 // AppendEntries (also the heartbeat)
 	MessageType_MESSAGE_TYPE_APPEND_RESPONSE MessageType = 4 // AppendEntries response
+	MessageType_MESSAGE_TYPE_SNAPSHOT        MessageType = 5 // InstallSnapshot
 )
 
 // Enum value maps for MessageType.
@@ -46,6 +47,7 @@ var (
 		2: "MESSAGE_TYPE_VOTE_RESPONSE",
 		3: "MESSAGE_TYPE_APPEND",
 		4: "MESSAGE_TYPE_APPEND_RESPONSE",
+		5: "MESSAGE_TYPE_SNAPSHOT",
 	}
 	MessageType_value = map[string]int32{
 		"MESSAGE_TYPE_UNSPECIFIED":     0,
@@ -53,6 +55,7 @@ var (
 		"MESSAGE_TYPE_VOTE_RESPONSE":   2,
 		"MESSAGE_TYPE_APPEND":          3,
 		"MESSAGE_TYPE_APPEND_RESPONSE": 4,
+		"MESSAGE_TYPE_SNAPSHOT":        5,
 	}
 )
 
@@ -226,6 +229,67 @@ func (x *Entry) GetData() []byte {
 	return nil
 }
 
+// Snapshot matches raft.Snapshot.
+type Snapshot struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Index         uint64                 `protobuf:"varint,1,opt,name=index,proto3" json:"index,omitempty"`
+	Term          uint64                 `protobuf:"varint,2,opt,name=term,proto3" json:"term,omitempty"`
+	Data          []byte                 `protobuf:"bytes,3,opt,name=data,proto3" json:"data,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Snapshot) Reset() {
+	*x = Snapshot{}
+	mi := &file_proto_raft_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Snapshot) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Snapshot) ProtoMessage() {}
+
+func (x *Snapshot) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_raft_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Snapshot.ProtoReflect.Descriptor instead.
+func (*Snapshot) Descriptor() ([]byte, []int) {
+	return file_proto_raft_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *Snapshot) GetIndex() uint64 {
+	if x != nil {
+		return x.Index
+	}
+	return 0
+}
+
+func (x *Snapshot) GetTerm() uint64 {
+	if x != nil {
+		return x.Term
+	}
+	return 0
+}
+
+func (x *Snapshot) GetData() []byte {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
 // Message matches raft.Message.
 type Message struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -247,13 +311,15 @@ type Message struct {
 	Index         uint64 `protobuf:"varint,13,opt,name=index,proto3" json:"index,omitempty"`
 	ConflictTerm  uint64 `protobuf:"varint,14,opt,name=conflict_term,json=conflictTerm,proto3" json:"conflict_term,omitempty"`
 	ConflictIndex uint64 `protobuf:"varint,15,opt,name=conflict_index,json=conflictIndex,proto3" json:"conflict_index,omitempty"`
+	// InstallSnapshot
+	Snapshot      *Snapshot `protobuf:"bytes,16,opt,name=snapshot,proto3" json:"snapshot,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Message) Reset() {
 	*x = Message{}
-	mi := &file_proto_raft_proto_msgTypes[3]
+	mi := &file_proto_raft_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -265,7 +331,7 @@ func (x *Message) String() string {
 func (*Message) ProtoMessage() {}
 
 func (x *Message) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_raft_proto_msgTypes[3]
+	mi := &file_proto_raft_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -278,7 +344,7 @@ func (x *Message) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Message.ProtoReflect.Descriptor instead.
 func (*Message) Descriptor() ([]byte, []int) {
-	return file_proto_raft_proto_rawDescGZIP(), []int{3}
+	return file_proto_raft_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *Message) GetType() MessageType {
@@ -386,6 +452,13 @@ func (x *Message) GetConflictIndex() uint64 {
 	return 0
 }
 
+func (x *Message) GetSnapshot() *Snapshot {
+	if x != nil {
+		return x.Snapshot
+	}
+	return nil
+}
+
 var File_proto_raft_proto protoreflect.FileDescriptor
 
 const file_proto_raft_proto_rawDesc = "" +
@@ -397,7 +470,11 @@ const file_proto_raft_proto_rawDesc = "" +
 	"\x05Entry\x12\x14\n" +
 	"\x05index\x18\x01 \x01(\x04R\x05index\x12\x12\n" +
 	"\x04term\x18\x02 \x01(\x04R\x04term\x12\x12\n" +
-	"\x04data\x18\x03 \x01(\fR\x04data\"\xfb\x03\n" +
+	"\x04data\x18\x03 \x01(\fR\x04data\"H\n" +
+	"\bSnapshot\x12\x14\n" +
+	"\x05index\x18\x01 \x01(\x04R\x05index\x12\x12\n" +
+	"\x04term\x18\x02 \x01(\x04R\x04term\x12\x12\n" +
+	"\x04data\x18\x03 \x01(\fR\x04data\"\xb1\x04\n" +
 	"\aMessage\x12/\n" +
 	"\x04type\x18\x01 \x01(\x0e2\x1b.quorum.raft.v1.MessageTypeR\x04type\x12\x12\n" +
 	"\x04from\x18\x02 \x01(\x04R\x04from\x12\x0e\n" +
@@ -414,13 +491,15 @@ const file_proto_raft_proto_rawDesc = "" +
 	"\asuccess\x18\f \x01(\bR\asuccess\x12\x14\n" +
 	"\x05index\x18\r \x01(\x04R\x05index\x12#\n" +
 	"\rconflict_term\x18\x0e \x01(\x04R\fconflictTerm\x12%\n" +
-	"\x0econflict_index\x18\x0f \x01(\x04R\rconflictIndex*\x9d\x01\n" +
+	"\x0econflict_index\x18\x0f \x01(\x04R\rconflictIndex\x124\n" +
+	"\bsnapshot\x18\x10 \x01(\v2\x18.quorum.raft.v1.SnapshotR\bsnapshot*\xb8\x01\n" +
 	"\vMessageType\x12\x1c\n" +
 	"\x18MESSAGE_TYPE_UNSPECIFIED\x10\x00\x12\x15\n" +
 	"\x11MESSAGE_TYPE_VOTE\x10\x01\x12\x1e\n" +
 	"\x1aMESSAGE_TYPE_VOTE_RESPONSE\x10\x02\x12\x17\n" +
 	"\x13MESSAGE_TYPE_APPEND\x10\x03\x12 \n" +
-	"\x1cMESSAGE_TYPE_APPEND_RESPONSE\x10\x042:\n" +
+	"\x1cMESSAGE_TYPE_APPEND_RESPONSE\x10\x04\x12\x19\n" +
+	"\x15MESSAGE_TYPE_SNAPSHOT\x10\x052:\n" +
 	"\x04Raft\x122\n" +
 	"\x04Send\x12\x15.quorum.raft.v1.Batch\x1a\x13.quorum.raft.v1.AckB0Z.github.com/gopal089/quorum/proto/raftpb;raftpbb\x06proto3"
 
@@ -437,25 +516,27 @@ func file_proto_raft_proto_rawDescGZIP() []byte {
 }
 
 var file_proto_raft_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_proto_raft_proto_msgTypes = make([]protoimpl.MessageInfo, 4)
+var file_proto_raft_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
 var file_proto_raft_proto_goTypes = []any{
 	(MessageType)(0), // 0: quorum.raft.v1.MessageType
 	(*Batch)(nil),    // 1: quorum.raft.v1.Batch
 	(*Ack)(nil),      // 2: quorum.raft.v1.Ack
 	(*Entry)(nil),    // 3: quorum.raft.v1.Entry
-	(*Message)(nil),  // 4: quorum.raft.v1.Message
+	(*Snapshot)(nil), // 4: quorum.raft.v1.Snapshot
+	(*Message)(nil),  // 5: quorum.raft.v1.Message
 }
 var file_proto_raft_proto_depIdxs = []int32{
-	4, // 0: quorum.raft.v1.Batch.messages:type_name -> quorum.raft.v1.Message
+	5, // 0: quorum.raft.v1.Batch.messages:type_name -> quorum.raft.v1.Message
 	0, // 1: quorum.raft.v1.Message.type:type_name -> quorum.raft.v1.MessageType
 	3, // 2: quorum.raft.v1.Message.entries:type_name -> quorum.raft.v1.Entry
-	1, // 3: quorum.raft.v1.Raft.Send:input_type -> quorum.raft.v1.Batch
-	2, // 4: quorum.raft.v1.Raft.Send:output_type -> quorum.raft.v1.Ack
-	4, // [4:5] is the sub-list for method output_type
-	3, // [3:4] is the sub-list for method input_type
-	3, // [3:3] is the sub-list for extension type_name
-	3, // [3:3] is the sub-list for extension extendee
-	0, // [0:3] is the sub-list for field type_name
+	4, // 3: quorum.raft.v1.Message.snapshot:type_name -> quorum.raft.v1.Snapshot
+	1, // 4: quorum.raft.v1.Raft.Send:input_type -> quorum.raft.v1.Batch
+	2, // 5: quorum.raft.v1.Raft.Send:output_type -> quorum.raft.v1.Ack
+	5, // [5:6] is the sub-list for method output_type
+	4, // [4:5] is the sub-list for method input_type
+	4, // [4:4] is the sub-list for extension type_name
+	4, // [4:4] is the sub-list for extension extendee
+	0, // [0:4] is the sub-list for field type_name
 }
 
 func init() { file_proto_raft_proto_init() }
@@ -469,7 +550,7 @@ func file_proto_raft_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_raft_proto_rawDesc), len(file_proto_raft_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   4,
+			NumMessages:   5,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
