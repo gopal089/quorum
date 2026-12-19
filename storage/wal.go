@@ -232,6 +232,13 @@ func (w *WAL) Append(records ...[]byte) error {
 	return nil
 }
 
+// Size returns the WAL file's size in bytes, once ReadAll has run.
+func (w *WAL) Size() int64 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.size
+}
+
 // Close releases the file and its lock. Every successful Append is already
 // durable, so Close does not need to flush anything. Calling Close twice
 // returns ErrClosed.
