@@ -213,6 +213,8 @@ func (st *suiteTotals) add(o outcome) {
 	st.Truncated += s.Truncated
 	st.Ops += s.Ops
 	st.OpsUnknown += s.OpsUnknown
+	st.Snapshots += s.Snapshots
+	st.Installs += s.Installs
 	st.contested += contestedTerms(o.sim.Events())
 	st.checked += o.lin.Operations
 	if o.lin.TimedOut {
@@ -221,8 +223,8 @@ func (st *suiteTotals) add(o outcome) {
 }
 
 func (st *suiteTotals) String() string {
-	return fmt.Sprintf("%d elections, %d contested terms, %d crashes (%d power cuts), %d partitions, %d conflicting entries deleted, %d client operations (%d with unknown outcome), %d checked for linearizability, %d checks timed out",
-		st.Elections, st.contested, st.Crashes, st.PowerCuts, st.Partitions, st.Truncated, st.Ops, st.OpsUnknown, st.checked, st.timeouts)
+	return fmt.Sprintf("%d elections, %d contested terms, %d crashes (%d power cuts), %d partitions, %d conflicting entries deleted, %d snapshots taken, %d installed from a leader, %d client operations (%d with unknown outcome), %d checked for linearizability, %d checks timed out",
+		st.Elections, st.contested, st.Crashes, st.PowerCuts, st.Partitions, st.Truncated, st.Snapshots, st.Installs, st.Ops, st.OpsUnknown, st.checked, st.timeouts)
 }
 
 // runSuite runs n seeds of profile p, starting at first, in parallel and
@@ -365,7 +367,7 @@ func TestSafetyUnderChaos(t *testing.T) {
 			// profiles are so harsh that clients finish only about ten
 			// operations a run; the check profile is the one that stresses
 			// linearizability.)
-			if totals.contested < seeds/2 || totals.Truncated < seeds/2 || totals.Ops < seeds*5 {
+			if totals.contested < seeds/2 || totals.Truncated < seeds/2 || totals.Ops < seeds*5 || totals.Installs < seeds/2 {
 				t.Fatalf("the %s settings are too gentle to prove anything: %s", name, totals)
 			}
 		})
@@ -383,7 +385,7 @@ func TestLinearizable(t *testing.T) {
 	failures, totals := runSuite(t, p, first, seeds)
 	reportByProperty(t, failures, seeds)
 	t.Logf("%d seeds (%d to %d): %s", seeds, first, first+int64(seeds)-1, totals)
-	if totals.Partitions < seeds || totals.PowerCuts < seeds/2 || totals.Ops < seeds*50 {
+	if totals.Partitions < seeds || totals.PowerCuts < seeds/2 || totals.Ops < seeds*50 || totals.Installs < seeds {
 		t.Fatalf("the check settings are too gentle to prove anything: %s", totals)
 	}
 }
@@ -424,20 +426,24 @@ func TestPlantedBugsAreCaught(t *testing.T) {
 	}
 }
 
-// prefixProblem describes a node whose applied commands are not a prefix of
-// the longest applied list, or returns "".
+// prefixProblem describes two nodes that applied different commands at the
+// same index, or returns "". Each node's applied list covers the entries
+// after the snapshot its state machine started from.
 func prefixProblem(s *Sim) string {
-	var longest []AppliedEntry
-	var longestID uint64
-	for _, sn := range s.nodes {
-		if len(sn.applied) > len(longest) {
-			longest, longestID = sn.applied, sn.id
-		}
+	type at struct {
+		e    AppliedEntry
+		node uint64
 	}
+	seen := make(map[uint64]at)
 	for _, sn := range s.nodes {
-		for i, e := range sn.applied {
-			if e != longest[i] {
-				return fmt.Sprintf("n%d applied %+v at position %d, but n%d applied %+v", sn.id, e, i, longestID, longest[i])
+		for _, e := range sn.applied {
+			first, ok := seen[e.Index]
+			if !ok {
+				seen[e.Index] = at{e, sn.id}
+				continue
+			}
+			if first.e != e {
+				return fmt.Sprintf("n%d applied %+v at index %d, but n%d applied %+v", sn.id, e, e.Index, first.node, first.e)
 			}
 		}
 	}
@@ -449,11 +455,12 @@ func prefixProblem(s *Sim) string {
 func logMatchingProblem(s *Sim) string {
 	for i, a := range s.nodes {
 		for _, b := range s.nodes[i+1:] {
-			n := min(len(a.disk.entries), len(b.disk.entries))
-			for j := range n {
-				if a.disk.entries[j].Term == b.disk.entries[j].Term && a.disk.hashes[j] != b.disk.hashes[j] {
+			lo := max(a.disk.snap.Index, b.disk.snap.Index) + 1
+			hi := min(a.disk.lastIndex(), b.disk.lastIndex())
+			for j := lo; j <= hi; j++ {
+				if a.disk.term(j) == b.disk.term(j) && a.disk.hashes[j-1] != b.disk.hashes[j-1] {
 					return fmt.Sprintf("n%d and n%d both have entry %d from term %d but different logs before it",
-						a.id, b.id, j+1, a.disk.entries[j].Term)
+						a.id, b.id, j, a.disk.term(j))
 				}
 			}
 		}

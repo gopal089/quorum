@@ -11,9 +11,34 @@ import (
 
 // disk is what a node has saved, durably, to stable storage.
 type disk struct {
+	snap      raft.Snapshot // the latest saved snapshot, empty if none
 	hardState raft.HardState
-	entries   []raft.Entry
-	hashes    []uint64 // hashes[i]: hash of entries[0..i], for comparing logs quickly
+	entries   []raft.Entry // the saved log after snap
+	// hashes[i] is the hash of the node's history up to entry i+1, from
+	// entry 1, for comparing logs quickly. It goes back past the snapshot:
+	// it is the referee's record, not something the node saved.
+	hashes []uint64
+}
+
+// lastIndex is the index of the last saved entry, or of the snapshot.
+func (d *disk) lastIndex() uint64 { return d.snap.Index + uint64(len(d.entries)) }
+
+// term returns the term of saved entry i, which must be in [snap.Index, lastIndex].
+func (d *disk) term(i uint64) uint64 {
+	if i == d.snap.Index {
+		return d.snap.Term
+	}
+	return d.entries[i-d.snap.Index-1].Term
+}
+
+// entriesIn returns the saved entries with indexes in (lo, hi] that the
+// snapshot has not replaced.
+func (d *disk) entriesIn(lo, hi uint64) []raft.Entry {
+	lo, hi = max(lo, d.snap.Index), min(hi, d.lastIndex())
+	if lo >= hi {
+		return nil
+	}
+	return d.entries[lo-d.snap.Index : hi-d.snap.Index]
 }
 
 type voteKey struct{ node, term uint64 }
@@ -38,6 +63,11 @@ type appliedRecord struct {
 
 type rejectKey struct{ leader, term, index uint64 }
 
+type snapRecord struct {
+	hash uint64 // hash of the snapshot's data
+	node uint64 // first node seen with it
+}
+
 // logChange describes what persist did to a node's saved log.
 type logChange struct {
 	first, last       uint64 // entries saved (0 if none)
@@ -53,28 +83,29 @@ func (s *Sim) persist(sn *simNode, entries []raft.Entry) logChange {
 	var ch logChange
 	d := &sn.disk
 	for _, e := range entries {
-		if e.Index == 0 || int(e.Index) > len(d.entries)+1 {
+		if e.Index <= d.snap.Index || e.Index > d.lastIndex()+1 {
 			// A broken raft could hand out an entry that leaves a hole in
-			// the log. Report it instead of crashing the referee.
-			s.violation(LogMatching, fmt.Sprintf("n%d was asked to save entry %d, but its log ends at %d: that leaves a gap",
-				sn.id, e.Index, len(d.entries)))
+			// the log, or one its snapshot already replaced. Report it
+			// instead of crashing the referee.
+			s.violation(LogMatching, fmt.Sprintf("n%d was asked to save entry %d, but its log ends at %d (snapshot at %d): that leaves a gap",
+				sn.id, e.Index, d.lastIndex(), d.snap.Index))
 			return ch
 		}
-		if i := int(e.Index); i <= len(d.entries) && ch.cutFirst == 0 && d.entries[i-1].Term != e.Term {
-			ch.cutFirst, ch.cutLast = e.Index, uint64(len(d.entries))
-			for _, old := range d.entries[i-1:] {
+		if e.Index <= d.lastIndex() && ch.cutFirst == 0 && d.term(e.Index) != e.Term {
+			ch.cutFirst, ch.cutLast = e.Index, d.lastIndex()
+			for _, old := range d.entriesIn(e.Index-1, d.lastIndex()) {
 				if !slices.Contains(ch.cutTerms, old.Term) {
 					ch.cutTerms = append(ch.cutTerms, old.Term)
 				}
 			}
-			s.stats.Truncated += len(d.entries) - i + 1
+			s.stats.Truncated += int(d.lastIndex() - e.Index + 1)
 		}
 		var prev uint64
 		if e.Index > 1 {
 			prev = d.hashes[e.Index-2]
 		}
 		h := hashEntry(prev, e)
-		d.entries = append(d.entries[:e.Index-1], e)
+		d.entries = append(d.entries[:e.Index-d.snap.Index-1], e)
 		d.hashes = append(d.hashes[:e.Index-1], h)
 		if ch.first == 0 {
 			ch.first = e.Index
@@ -84,6 +115,61 @@ func (s *Sim) persist(sn *simNode, entries []raft.Entry) logChange {
 		s.checkLogMatching(sn.id, e, h)
 	}
 	return ch
+}
+
+// saveSnapshot writes snap to sn's disk, keeping the saved entries after it
+// only if the disk has the snapshot's last entry (Figure 13, rules 6-7, as
+// storage.RaftStorage does). It also checks the snapshot: it must describe
+// an entry some node saved, and every snapshot of the same entry must hold
+// the same state (State Machine Safety).
+func (s *Sim) saveSnapshot(sn *simNode, snap raft.Snapshot) {
+	d := &sn.disk
+	if snap.Index <= d.snap.Index {
+		return
+	}
+	s.checkSnapshot(sn.id, snap)
+	rec, known := s.entries[entryKey{snap.Index, snap.Term}]
+	if !known {
+		s.violation(Simulator, fmt.Sprintf("n%d saved a snapshot of entry %d from term %d, which no node ever saved",
+			sn.id, snap.Index, snap.Term))
+		return
+	}
+	if snap.Index <= d.lastIndex() && d.term(snap.Index) == snap.Term {
+		d.entries = slices.Clone(d.entriesIn(snap.Index, d.lastIndex()))
+	} else {
+		// The whole log is replaced. Its history up to the snapshot is the
+		// history of whichever node has the same history hash there.
+		d.entries, d.hashes = nil, nil
+		for _, other := range s.nodes {
+			if uint64(len(other.disk.hashes)) >= snap.Index && other.disk.hashes[snap.Index-1] == rec.hash {
+				d.hashes = slices.Clone(other.disk.hashes[:snap.Index])
+				break
+			}
+		}
+		if d.hashes == nil {
+			s.violation(Simulator, fmt.Sprintf("n%d saved a snapshot of entry %d, but no node's history leads to it", sn.id, snap.Index))
+			d.hashes = make([]uint64, snap.Index)
+		}
+	}
+	d.snap = snap
+}
+
+// checkSnapshot checks that every snapshot of one entry holds the same
+// state: the states of two nodes that applied the same entries are equal,
+// so their snapshots are equal byte for byte.
+func (s *Sim) checkSnapshot(node uint64, snap raft.Snapshot) {
+	h := fnv.New64a()
+	h.Write(snap.Data)
+	sum := h.Sum64()
+	rec, seen := s.snapshots[snap.Index]
+	if !seen {
+		s.snapshots[snap.Index] = snapRecord{hash: sum, node: node}
+		return
+	}
+	if rec.hash != sum {
+		s.violation(StateMachineSafety, fmt.Sprintf("n%d's snapshot of entries 1-%d holds a different state from n%d's",
+			node, snap.Index, rec.node))
+	}
 }
 
 // hashEntry extends the hash of a log by one entry. Two logs have the same
@@ -241,7 +327,10 @@ func (s *Sim) recordCommit(sn *simNode, oldCommit uint64, after raft.Status) {
 		}
 	}
 	var what []string
-	for _, e := range sn.disk.entries[oldCommit:idx] {
+	if kept := sn.disk.entriesIn(oldCommit, idx); uint64(len(kept)) < idx-oldCommit {
+		what = append(what, fmt.Sprintf("%d entries already in its snapshot", idx-oldCommit-uint64(len(kept))))
+	}
+	for _, e := range sn.disk.entriesIn(oldCommit, idx) {
 		what = append(what, describeEntry(e.Data))
 	}
 	if len(what) > 4 {

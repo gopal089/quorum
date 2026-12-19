@@ -88,6 +88,11 @@ type Config struct {
 	// the cluster then converges.
 	CalmAt int
 
+	// SnapshotEvery makes each node snapshot its key-value store and discard
+	// the log entries it covers every that many applied entries. Zero means
+	// never.
+	SnapshotEvery uint64
+
 	// Bugs switches on planted bugs in every node, for tests that check the
 	// suite catches them. Zero in normal runs.
 	Bugs bugs.Set
@@ -221,6 +226,7 @@ func (c *Config) RegisterFlags(fs *flag.FlagSet) {
 	fs.IntVar(&c.GiveUpAfter, "give-up-after", c.GiveUpAfter, "ticks a client keeps trying one operation")
 	fs.Float64Var(&c.ClientCrashRate, "client-crash-rate", c.ClientCrashRate, "chance a leader crashes right after taking a client's write")
 	fs.IntVar(&c.CalmAt, "calm-at", c.CalmAt, "tick at which the chaos stops and crashed nodes restart (0 = never)")
+	fs.Uint64Var(&c.SnapshotEvery, "snapshot-every", c.SnapshotEvery, "each node snapshots its state every N applied entries (0 = never)")
 	fs.Var(bugsFlag{&c.Bugs}, "bugs", "planted bugs to switch on, comma-separated (for testing the tests)")
 }
 
@@ -255,6 +261,7 @@ func (c Config) Args() []string {
 		"-give-up-after", i(c.GiveUpAfter),
 		"-client-crash-rate", f(c.ClientCrashRate),
 		"-calm-at", i(c.CalmAt),
+		"-snapshot-every", strconv.FormatUint(c.SnapshotEvery, 10),
 	}
 	if c.Bugs != 0 {
 		args = append(args, "-bugs", c.Bugs.String())

@@ -57,6 +57,12 @@ const (
 	EvClientDone
 	// EvClientGaveUp: client Client gave up; the outcome is unknown.
 	EvClientGaveUp
+	// EvSnapshot: a node saved a snapshot of its key-value store as of
+	// entry Last and dropped the log entries it covers.
+	EvSnapshot
+	// EvInstall: a node replaced its state with leader Peer's snapshot of
+	// entries 1..Last.
+	EvInstall
 )
 
 // The safety properties the simulator checks (Raft paper, Figure 3), plus
@@ -138,6 +144,12 @@ func (e Event) String() string {
 		s = fmt.Sprintf("client c%d gets its answer: %s", e.Client, e.Detail)
 	case EvClientGaveUp:
 		s = fmt.Sprintf("client c%d gives up on %s: the outcome is unknown", e.Client, e.Detail)
+	case EvSnapshot:
+		s = fmt.Sprintf("n%d saves a SNAPSHOT of its key-value store as of entry %d and deletes the log entries it covers (%s)",
+			e.Node, e.Last, e.Detail)
+	case EvInstall:
+		s = fmt.Sprintf("n%d is missing entries leader n%d has already deleted, so it INSTALLS n%d's snapshot of entries 1-%d (%s)",
+			e.Node, e.Peer, e.Peer, e.Last, e.Detail)
 	default:
 		s = fmt.Sprintf("event %d on n%d", e.Kind, e.Node)
 	}

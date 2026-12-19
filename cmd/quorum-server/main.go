@@ -51,6 +51,8 @@ func run(ctx context.Context, args []string, stderr io.Writer) error {
 	peers := flags.String("peers", "", "every node's Raft address, like 1=127.0.0.1:9081,2=127.0.0.1:9082 (empty: a one-node cluster)")
 	clientURLs := flags.String("client-urls", "", "every node's client URL, for redirecting to the leader, like 1=http://127.0.0.1:8081,2=...")
 	tick := flags.Duration("tick", server.DefaultTickInterval, "length of one Raft tick")
+	snapshotEvery := flags.Uint64("snapshot-every", server.DefaultSnapshotEvery,
+		"take a snapshot and discard the log it covers every this many applied entries")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -85,7 +87,7 @@ func run(ctx context.Context, args []string, stderr io.Writer) error {
 	}
 	srv, err := server.Open(server.Config{
 		ID: *id, DataDir: *dataDir, Peers: peerMap, ClientURLs: urlMap,
-		RaftListener: raftLn, TickInterval: *tick, Logger: logger,
+		RaftListener: raftLn, TickInterval: *tick, Logger: logger, SnapshotEvery: *snapshotEvery,
 	})
 	if err != nil {
 		if raftLn != nil {

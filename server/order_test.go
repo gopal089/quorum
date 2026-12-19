@@ -33,6 +33,10 @@ func (r *recordingPersister) Save(hs raft.HardState, entries []raft.Entry) error
 	return nil
 }
 
+func (r *recordingPersister) SaveSnapshot(snap raft.Snapshot) error {
+	return r.inner.SaveSnapshot(snap)
+}
+
 func (r *recordingPersister) snapshot() (raft.HardState, uint64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

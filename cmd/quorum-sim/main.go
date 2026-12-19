@@ -5,10 +5,8 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"maps"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
@@ -318,27 +316,21 @@ func printSummary(w io.Writer, s *sim.Sim, cfg sim.Config) {
 	fmt.Fprintf(w, "Or check a harsher run for linearizability: go run ./cmd/quorum-sim -seed %d -check\n", cfg.Seed)
 }
 
-// finalData replays the most complete applied log into a key-value store
-// and lists the keys, like any replica would hold them.
+// finalData lists the keys in the store of the running node that has
+// applied the most entries.
 func finalData(s *sim.Sim, cfg sim.Config) string {
-	var applied []sim.AppliedEntry
+	var store *kv.Store
+	var best uint64
 	for id := uint64(1); id <= uint64(cfg.Nodes); id++ {
-		if a := s.Applied(id); len(a) > len(applied) {
-			applied = a
+		if st, up := s.Status(id); up && (store == nil || st.Applied > best) {
+			store, best = s.Store(id), st.Applied
 		}
 	}
-	store := kv.NewStore()
-	keys := make(map[string]bool)
-	for _, e := range applied {
-		var cmd kv.Command
-		if e.Data == "" || cmd.UnmarshalBinary([]byte(e.Data)) != nil {
-			continue
-		}
-		store.Apply(cmd)
-		keys[cmd.Key] = true
+	if store == nil {
+		return "(every node is down)"
 	}
 	var pairs []string
-	for _, k := range slices.Sorted(maps.Keys(keys)) {
+	for _, k := range store.Keys() {
 		if res, _ := store.Apply(kv.Command{Op: kv.OpGet, Key: k}); res.Found {
 			pairs = append(pairs, fmt.Sprintf("%s=%q", k, res.Value))
 		}

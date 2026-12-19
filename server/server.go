@@ -39,6 +39,7 @@ const (
 	DefaultHeartbeatTick    = 3  // a heartbeat every 30 ms
 	DefaultMaxEntriesPerMsg = 16
 	DefaultRequestTimeout   = 2 * time.Second
+	DefaultSnapshotEvery    = 1000
 )
 
 var (
@@ -98,6 +99,10 @@ type Config struct {
 	// RequestTimeout is how long an HTTP request waits for its entry to be
 	// committed and applied.
 	RequestTimeout time.Duration
+	// SnapshotEvery is how many applied entries trigger a snapshot, after
+	// which the log entries it covers are discarded. Zero means
+	// DefaultSnapshotEvery.
+	SnapshotEvery uint64
 
 	// Logger receives the node's logs. Nil discards them.
 	Logger *slog.Logger
@@ -170,8 +175,8 @@ type proposalResult struct {
 
 // Open starts a node: it opens the data directory, rebuilds the Raft node
 // from what was saved there, connects to the other nodes and starts the
-// node's loop. The key-value store is rebuilt by re-applying every
-// committed entry, which also rebuilds the exactly-once session table.
+// node's loop. The key-value store, exactly-once session table included,
+// is rebuilt from the latest snapshot plus the committed entries after it.
 func Open(cfg Config) (*Server, error) {
 	cfg, err := cfg.withDefaults()
 	if err != nil {
@@ -194,6 +199,7 @@ func Open(cfg Config) (*Server, error) {
 		log.Warn("cut off damaged end of the Raft log", "bytes", rec.TruncatedBytes, "reason", rec.Reason)
 	}
 	hs, entries := store.InitialState()
+	snap := store.Snapshot()
 	rep, err := replica.New(replica.Config{
 		Raft: raft.Config{
 			ID:               cfg.ID,
@@ -202,10 +208,12 @@ func Open(cfg Config) (*Server, error) {
 			HeartbeatTick:    cfg.HeartbeatTick,
 			MaxEntriesPerMsg: cfg.MaxEntriesPerMsg,
 			Rand:             rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64())),
+			Snapshot:         snap,
 			HardState:        hs,
 			Entries:          entries,
 		},
-		Bugs: cfg.bugs,
+		Bugs:          cfg.bugs,
+		SnapshotEvery: cfg.SnapshotEvery,
 	})
 	if err != nil {
 		store.Close()
@@ -250,8 +258,8 @@ func Open(cfg Config) (*Server, error) {
 	st := rep.Status()
 	s.status.Store(&st)
 	s.lastLeadership = leadership{st.Role, st.Term, st.Lead}
-	log.Info("raft node started", "term", hs.Term, "vote", hs.Vote, "log_entries", len(entries),
-		"commit", hs.Commit, "cluster_size", len(cfg.Peers))
+	log.Info("raft node started", "term", st.Term, "vote", st.Vote, "snapshot", snap.Index,
+		"log_entries", len(entries), "commit", st.Commit, "cluster_size", len(cfg.Peers))
 
 	go s.run()
 	return s, nil
@@ -287,6 +295,9 @@ func (c Config) withDefaults() (Config, error) {
 	}
 	if c.RequestTimeout <= 0 {
 		c.RequestTimeout = DefaultRequestTimeout
+	}
+	if c.SnapshotEvery == 0 {
+		c.SnapshotEvery = DefaultSnapshotEvery
 	}
 	if c.Logger == nil {
 		c.Logger = slog.New(slog.DiscardHandler)

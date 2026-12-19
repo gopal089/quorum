@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/gopal089/quorum/checker"
+	"github.com/gopal089/quorum/kv"
 	"github.com/gopal089/quorum/raft"
 	"github.com/gopal089/quorum/replica"
 )
@@ -69,6 +70,7 @@ type Sim struct {
 	entries    map[entryKey]entryRecord // (index, term) -> history hash, for Log Matching
 	committed  map[uint64]commitRecord  // term -> furthest commit made in it, for Leader Completeness
 	appliedAt  map[uint64]appliedRecord // index -> what was applied there, for State Machine Safety
+	snapshots  map[uint64]snapRecord    // index -> the state snapshots of it hold, for State Machine Safety
 	lastReject map[uint64]rejectKey     // node -> its last recorded rejection, to skip repeats
 
 	stats Stats
@@ -90,13 +92,16 @@ type Stats struct {
 	OpsDone     int // ... answered
 	OpsUnknown  int // ... given up on (outcome unknown)
 	Retries     int // requests resent after a timeout
+	Snapshots   int // snapshots nodes took of their own state
+	Installs    int // snapshots nodes installed from a leader
 }
 
 type simNode struct {
 	id              uint64
 	rep             *replica.Replica // nil while crashed
 	disk            disk             // survives crashes
-	applied         []AppliedEntry   // the state machine's view; lost in a crash
+	applied         []AppliedEntry   // the state machine's view, after appliedBase; lost in a crash
+	appliedBase     uint64           // the snapshot the state machine started from
 	downUntil       int              // tick at which a crashed node restarts
 	tickets         map[replica.Ticket]ticketInfo
 	crashAfterReady bool // crash right after the next Ready (mid-write crash)
@@ -133,6 +138,7 @@ func New(cfg Config) (*Sim, error) {
 		entries:    make(map[entryKey]entryRecord),
 		committed:  make(map[uint64]commitRecord),
 		appliedAt:  make(map[uint64]appliedRecord),
+		snapshots:  make(map[uint64]snapRecord),
 		lastReject: make(map[uint64]rejectKey),
 	}
 	for i := range cfg.Nodes {
@@ -216,12 +222,25 @@ func (s *Sim) Status(id uint64) (raft.Status, bool) {
 	return sn.rep.Status(), true
 }
 
-// Log returns a copy of the log node id has saved to its disk.
+// Log returns a copy of the log node id has saved to its disk: the entries
+// after its snapshot.
 func (s *Sim) Log(id uint64) []raft.Entry { return slices.Clone(s.nodes[id-1].disk.entries) }
 
+// SnapshotIndex returns the last entry covered by node id's saved snapshot,
+// or 0 if it has none.
+func (s *Sim) SnapshotIndex(id uint64) uint64 { return s.nodes[id-1].disk.snap.Index }
+
 // Applied returns the entries node id's state machine has applied since it
-// last started.
+// last started from its snapshot (or from scratch).
 func (s *Sim) Applied(id uint64) []AppliedEntry { return slices.Clone(s.nodes[id-1].applied) }
+
+// Store returns node id's key-value store, or nil if the node is down.
+func (s *Sim) Store(id uint64) *kv.Store {
+	if sn := s.nodes[id-1]; sn.rep != nil {
+		return sn.rep.Store()
+	}
+	return nil
+}
 
 // StateHash returns the hash of node id's key-value store, or 0 if it is
 // down. Nodes that applied the same commands have the same hash.
@@ -242,14 +261,15 @@ func (s *Sim) Converged() bool {
 	}
 	hash := first.rep.Store().Hash()
 	for _, sn := range s.nodes {
-		if sn.rep == nil || len(sn.disk.entries) != len(first.disk.entries) {
+		if sn.rep == nil || sn.disk.lastIndex() != first.disk.lastIndex() {
 			return false
 		}
 		if n := len(sn.disk.hashes); n > 0 && sn.disk.hashes[n-1] != first.disk.hashes[n-1] {
 			return false
 		}
 		st := sn.rep.Status()
-		if st.Commit != st.LastIndex || uint64(len(sn.applied)) != st.Commit || sn.rep.Store().Hash() != hash {
+		applied := sn.appliedBase + uint64(len(sn.applied))
+		if st.Commit != st.LastIndex || applied != st.Commit || sn.rep.Store().Hash() != hash {
 			return false
 		}
 	}
@@ -349,7 +369,7 @@ func (s *Sim) crash(sn *simNode, downtime int, why string) {
 	if sn.rep == nil {
 		return
 	}
-	sn.rep, sn.applied, sn.tickets, sn.crashAfterReady = nil, nil, nil, false
+	sn.rep, sn.applied, sn.appliedBase, sn.tickets, sn.crashAfterReady = nil, nil, 0, nil, false
 	s.stats.Crashes++
 	sn.downUntil = forever
 	detail := why
@@ -369,13 +389,18 @@ func (s *Sim) restart(sn *simNode) error {
 	if hs.Vote != raft.None {
 		vote = fmt.Sprintf("voted for n%d", hs.Vote)
 	}
+	snap := ""
+	if i := sn.disk.snap.Index; i > 0 {
+		snap = fmt.Sprintf("a snapshot of entries 1-%d, ", i)
+	}
 	s.record(Event{Kind: EvRestart, Node: sn.id, Term: hs.Term,
-		Detail: fmt.Sprintf("term %d, %s, %d log entries, %d committed", hs.Term, vote, len(sn.disk.entries), hs.Commit)})
+		Detail: fmt.Sprintf("term %d, %s, %s%d log entries, %d committed", hs.Term, vote, snap, len(sn.disk.entries), hs.Commit)})
 	return nil
 }
 
 // boot creates a fresh replica from what sn has on disk. The key-value
-// store starts empty and is rebuilt by re-applying the committed log.
+// store starts from the snapshot and is rebuilt by re-applying the
+// committed log after it.
 func (s *Sim) boot(sn *simNode) error {
 	peers := make([]uint64, s.cfg.Nodes)
 	for i := range peers {
@@ -389,15 +414,17 @@ func (s *Sim) boot(sn *simNode) error {
 			HeartbeatTick:    s.cfg.HeartbeatTick,
 			MaxEntriesPerMsg: s.cfg.MaxEntriesPerMsg,
 			Rand:             rand.New(rand.NewPCG(s.rng.Uint64(), s.rng.Uint64())),
+			Snapshot:         sn.disk.snap,
 			HardState:        sn.disk.hardState,
 			Entries:          slices.Clone(sn.disk.entries),
 		},
-		Bugs: s.cfg.Bugs,
+		Bugs:          s.cfg.Bugs,
+		SnapshotEvery: s.cfg.SnapshotEvery,
 	})
 	if err != nil {
 		return fmt.Errorf("sim: boot n%d: %w", sn.id, err)
 	}
-	sn.rep, sn.applied, sn.downUntil = rep, nil, 0
+	sn.rep, sn.applied, sn.appliedBase, sn.downUntil = rep, nil, sn.disk.snap.Index, 0
 	sn.tickets = make(map[replica.Ticket]ticketInfo)
 	return nil
 }
@@ -416,8 +443,19 @@ func (s *Sim) afterStep(sn *simNode, before raft.Status, cause *raft.Message) {
 	for _, r := range out.Responses {
 		s.respond(sn, r)
 	}
+	if snap := out.Installed; !snap.IsEmpty() {
+		sn.applied, sn.appliedBase = nil, snap.Index
+		s.stats.Installs++
+		s.record(Event{Kind: EvInstall, Node: sn.id, Term: after.Term, Peer: after.Lead, Last: snap.Index,
+			Detail: fmt.Sprintf("%d bytes", len(snap.Data))})
+	}
 	for _, e := range out.Applied {
 		s.apply(sn, e)
+	}
+	if snap := out.Taken; !snap.IsEmpty() {
+		s.stats.Snapshots++
+		s.record(Event{Kind: EvSnapshot, Node: sn.id, Term: after.Term, Last: snap.Index,
+			Detail: fmt.Sprintf("%d bytes; %d log entries left", len(snap.Data), len(sn.disk.entries))})
 	}
 	if err != nil {
 		if errors.Is(err, errPowerCut) {
@@ -464,6 +502,22 @@ func (io *nodeIO) Save(hs raft.HardState, entries []raft.Entry) error {
 	return nil
 }
 
+// SaveSnapshot writes a snapshot to the node's simulated disk. A power cut
+// can hit before the snapshot is saved, or right after it is saved but
+// before the rest of the node's state (as when a real node crashes between
+// writing the snapshot file and the log): either way the node goes down.
+func (io *nodeIO) SaveSnapshot(snap raft.Snapshot) error {
+	s, sn := io.s, io.sn
+	if s.cfg.PowerCutRate > 0 && !s.calm() && s.rng.Float64() < s.cfg.PowerCutRate {
+		if s.rng.IntN(2) == 0 {
+			s.saveSnapshot(sn, snap)
+		}
+		return errPowerCut
+	}
+	s.saveSnapshot(sn, snap)
+	return nil
+}
+
 // Send hands the node's messages to the simulated network.
 func (io *nodeIO) Send(msgs []raft.Message) {
 	for _, m := range msgs {
@@ -480,7 +534,7 @@ func (io *nodeIO) Send(msgs []raft.Message) {
 // apply hands a committed entry to the node's state machine view and checks
 // State Machine Safety. (The replica has already applied it to its store.)
 func (s *Sim) apply(sn *simNode, e raft.Entry) {
-	if want := uint64(len(sn.applied) + 1); e.Index != want {
+	if want := sn.appliedBase + uint64(len(sn.applied)) + 1; e.Index != want {
 		s.violation(StateMachineSafety, fmt.Sprintf("n%d applied entry %d, but the next entry to apply was %d", sn.id, e.Index, want))
 	}
 	sn.applied = append(sn.applied, AppliedEntry{Index: e.Index, Term: e.Term, Data: string(e.Data)})

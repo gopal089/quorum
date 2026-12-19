@@ -454,6 +454,10 @@ func (f *failingPersister) Save(hs raft.HardState, entries []raft.Entry) error {
 	return f.inner.Save(hs, entries)
 }
 
+func (f *failingPersister) SaveSnapshot(snap raft.Snapshot) error {
+	return f.inner.SaveSnapshot(snap)
+}
+
 func TestFailedSaveStopsTheNode(t *testing.T) {
 	c := newCluster(t, 1, func(cfg *Config) {
 		// The first save (the election and the no-op) works; the next fails.

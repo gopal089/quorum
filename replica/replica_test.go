@@ -17,11 +17,21 @@ import (
 	"github.com/gopal089/quorum/raft"
 )
 
-// journal records the order of Save and Send calls.
+// journal records the order of Save, SaveSnapshot and Send calls.
 type journal struct {
-	calls   []string
-	failing bool
-	sent    []raft.Message
+	calls     []string
+	failing   bool
+	sent      []raft.Message
+	snapshots []raft.Snapshot
+}
+
+func (j *journal) SaveSnapshot(snap raft.Snapshot) error {
+	j.calls = append(j.calls, "snapshot")
+	if j.failing {
+		return errors.New("disk failed")
+	}
+	j.snapshots = append(j.snapshots, snap)
+	return nil
 }
 
 func (j *journal) Save(hs raft.HardState, entries []raft.Entry) error {
@@ -207,6 +217,82 @@ func TestDropAll(t *testing.T) {
 	out := r.DropAll(closed)
 	if len(out) != 2 || out[0].Ticket != 1 || !errors.Is(out[1].Err, closed) || r.Pending() != 0 {
 		t.Fatalf("DropAll = %+v", out)
+	}
+}
+
+func TestSnapshotsAreTakenAndRestored(t *testing.T) {
+	r, err := New(Config{Raft: raft.Config{ID: 1, Peers: []uint64{1}, ElectionTick: 10, HeartbeatTick: 1,
+		Rand: rand.New(rand.NewPCG(1, 2))}, SnapshotEvery: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	j := &journal{}
+	for r.Status().Role != raft.Leader {
+		r.Tick()
+		mustHandle(t, r, j)
+	}
+	var taken []uint64
+	for i := range 12 {
+		r.Submit(Ticket(i+1), kv.Command{Op: kv.OpPut, Key: "k", Value: []byte(strconv.Itoa(i)), ClientID: 9, Seq: uint64(i + 1)})
+		if out := mustHandle(t, r, j); !out.Taken.IsEmpty() {
+			taken = append(taken, out.Taken.Index)
+		}
+	}
+	// Entry 1 is the no-op; then one entry per PUT. A snapshot every 5.
+	if !slices.Equal(taken, []uint64{5, 10}) {
+		t.Fatalf("snapshots taken at %v, want [5 10]", taken)
+	}
+	st := r.Status()
+	if st.SnapshotIndex != 10 || st.LastIndex != 13 || len(j.snapshots) != 2 {
+		t.Fatalf("status %+v, %d snapshots saved", st, len(j.snapshots))
+	}
+
+	// A new replica restarts from the last snapshot plus the entries after it.
+	snap := j.snapshots[1]
+	r2, err := New(Config{Raft: raft.Config{ID: 1, Peers: []uint64{1}, ElectionTick: 10, HeartbeatTick: 1,
+		Rand: rand.New(rand.NewPCG(1, 2)), Snapshot: snap, HardState: raft.HardState{Term: st.Term, Vote: 1, Commit: 10},
+		Entries: []raft.Entry{}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r2.Status().Applied != 10 {
+		t.Fatalf("restarted replica has applied %d, want 10 (the snapshot)", r2.Status().Applied)
+	}
+	want := kv.NewStore()
+	for i := range 9 {
+		if _, err := want.Apply(kv.Command{Op: kv.OpPut, Key: "k", Value: []byte(strconv.Itoa(i)), ClientID: 9, Seq: uint64(i + 1)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if r2.Store().Hash() != want.Hash() {
+		t.Fatal("the store restored from the snapshot differs from one that applied entries 1-10")
+	}
+	if _, err := New(Config{Raft: raft.Config{ID: 1, Peers: []uint64{1}, ElectionTick: 10, HeartbeatTick: 1,
+		Rand: rand.New(rand.NewPCG(1, 2)), Snapshot: raft.Snapshot{Index: 3, Term: 1, Data: []byte("junk")}}}); err == nil {
+		t.Fatal("New accepted a snapshot whose data is not a store snapshot")
+	}
+}
+
+func TestSnapshotFromLeaderIsSavedFirstAndRestored(t *testing.T) {
+	leaderStore := kv.NewStore()
+	if _, err := leaderStore.Apply(kv.Command{Op: kv.OpPut, Key: "k", Value: []byte("from the leader")}); err != nil {
+		t.Fatal(err)
+	}
+	r := newReplica(t, []uint64{1, 2, 3}, 0)
+	j := &journal{}
+	snap := raft.Snapshot{Index: 20, Term: 2, Data: leaderStore.Snapshot()}
+	if err := r.Step(raft.Message{Type: raft.MsgSnap, From: 2, To: 1, Term: 2, Snapshot: snap}); err != nil {
+		t.Fatal(err)
+	}
+	out := mustHandle(t, r, j)
+	if !slices.Equal(j.calls, []string{"snapshot", "save", "send"}) {
+		t.Fatalf("calls %v, want the snapshot saved before the state, and both before sending", j.calls)
+	}
+	if out.Installed.Index != 20 || r.Store().Hash() != leaderStore.Hash() {
+		t.Fatalf("installed %+v; store matches the leader's: %v", out.Installed, r.Store().Hash() == leaderStore.Hash())
+	}
+	if r.Status().Applied != 20 {
+		t.Fatalf("applied = %d, want 20", r.Status().Applied)
 	}
 }
 

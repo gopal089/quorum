@@ -25,6 +25,7 @@ func ChaosConfig(seed int64) Config {
 		OpRate:           0.5,
 		ClientCrashRate:  0.02,
 		MaxEntriesPerMsg: 2,
+		SnapshotEvery:    4,
 	}
 }
 
@@ -70,6 +71,7 @@ func CheckConfig(seed int64) Config {
 		RequestTimeout:   15,
 		GiveUpAfter:      200,
 		MaxEntriesPerMsg: 4,
+		SnapshotEvery:    16,
 	}
 }
 

@@ -18,7 +18,7 @@
 //	go run ./cmd/quorum-sim -seed 42
 //	go run ./cmd/quorum-sim -seed 42 -ops 20
 //	go run ./cmd/quorum-sim -seed 7 -check
-//	go run ./cmd/quorum-sim -seed 14 -check -bugs stale-read
+//	go run ./cmd/quorum-sim -seed 47 -check -bugs stale-read
 //	go run ./cmd/quorum-sim -profile chaos -seed 3 -drop 0.3
 //
 // -profile picks named settings (story, chaos, leader-churn, check); any

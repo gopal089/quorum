@@ -52,10 +52,15 @@ type Response struct {
 	Err    error
 }
 
-// Persister saves Raft state durably: when Save returns nil, the state
-// survives a crash, even a power cut. *storage.RaftStorage implements it.
+// Persister saves Raft state durably: when a method returns nil, what it
+// saved survives a crash, even a power cut. *storage.RaftStorage implements
+// it.
 type Persister interface {
+	// Save saves the HardState (unless empty) and new log entries.
 	Save(hs raft.HardState, entries []raft.Entry) error
+	// SaveSnapshot saves a snapshot and may then discard the saved entries
+	// it covers.
+	SaveSnapshot(snap raft.Snapshot) error
 }
 
 // Sender hands messages to the network. It must not block.
@@ -70,14 +75,20 @@ type Config struct {
 	// Bugs switches on planted bugs, for tests only. They are passed on to
 	// the Raft node too.
 	Bugs bugs.Set
+	// SnapshotEvery makes the replica take a snapshot of its key-value store
+	// once that many entries have been applied since the last one, and
+	// discard the log entries it covers, in memory and on disk (Raft
+	// section 7). Zero means never: the log grows forever.
+	SnapshotEvery uint64
 }
 
 // Replica is one node's copy of the key-value store, kept in step with the
 // others through Raft. It is not safe for concurrent use.
 type Replica struct {
-	node  *raft.Node
-	store *kv.Store
-	bugs  bugs.Set
+	node          *raft.Node
+	store         *kv.Store
+	bugs          bugs.Set
+	snapshotEvery uint64
 
 	pending map[uint64]waiter // requests by the log index of their entry
 	role    raft.Role         // leadership when pending was last checked
@@ -89,25 +100,33 @@ type waiter struct {
 	term   uint64 // the term the entry was proposed in
 }
 
-// New creates a replica. Its key-value store starts empty and is rebuilt as
-// the Raft node hands out committed entries, which after a restart means
-// replaying the whole saved log; that also rebuilds the exactly-once session
-// table.
+// New creates a replica. Its key-value store starts from cfg.Raft.Snapshot
+// (empty if none) and is rebuilt as the Raft node hands out the committed
+// entries after it, which after a restart means replaying the saved log
+// after the snapshot. The snapshot holds the exactly-once session table
+// too, so that is rebuilt the same way.
 func New(cfg Config) (*Replica, error) {
 	rc := cfg.Raft
 	rc.Bugs |= cfg.Bugs
+	store := kv.NewStore()
+	if snap := rc.Snapshot; !snap.IsEmpty() {
+		if err := store.Restore(snap.Data); err != nil {
+			return nil, fmt.Errorf("replica: restore snapshot %d: %w", snap.Index, err)
+		}
+	}
 	node, err := raft.NewNode(rc)
 	if err != nil {
 		return nil, err
 	}
 	st := node.Status()
 	return &Replica{
-		node:    node,
-		store:   kv.NewStore(),
-		bugs:    rc.Bugs,
-		pending: make(map[uint64]waiter),
-		role:    st.Role,
-		term:    st.Term,
+		node:          node,
+		store:         store,
+		bugs:          rc.Bugs,
+		snapshotEvery: cfg.SnapshotEvery,
+		pending:       make(map[uint64]waiter),
+		role:          st.Role,
+		term:          st.Term,
 	}, nil
 }
 
@@ -168,18 +187,30 @@ type Output struct {
 	Responses []Response
 	// Applied lists the committed entries applied to the store, in order.
 	Applied []raft.Entry
+	// Installed is a snapshot from the leader that replaced the store's
+	// state (before Applied), or empty.
+	Installed raft.Snapshot
+	// Taken is a snapshot this replica took of its own store (after
+	// Applied), or empty.
+	Taken raft.Snapshot
 }
 
 // HandleReady does the work the Raft node asks for, in the order Raft's
 // safety depends on (CLAUDE.md, "Raft rules"):
 //
-//  1. Save the HardState and new entries with p, durably. A vote or an
-//     acknowledgment that is sent must never be forgotten in a crash, not
-//     even a power cut, so nothing leaves the node before this succeeds.
+//  1. Save a snapshot from the leader (if any), then the HardState and new
+//     entries, with p, durably. A vote, an acknowledgment or an accepted
+//     snapshot that is sent must never be forgotten in a crash, not even a
+//     power cut, so nothing leaves the node before this succeeds.
 //  2. Send the messages with s.
-//  3. Apply the committed entries to the key-value store, answering the
-//     requests that were waiting for them.
+//  3. Restore the key-value store from the leader's snapshot (if any), then
+//     apply the committed entries, answering the requests that were
+//     waiting for them.
 //  4. Tell Raft the work is done.
+//
+// Then, if SnapshotEvery entries have been applied since the last snapshot,
+// it takes a new one: the store's state goes to p, and the log entries it
+// covers are discarded.
 //
 // If saving fails, HandleReady stops and returns the error: the caller must
 // stop the node, because it can no longer know what is on disk. An error
@@ -192,11 +223,26 @@ func (r *Replica) HandleReady(p Persister, s Sender) (Output, error) {
 		if r.bugs.Has(bugs.SendBeforePersist) {
 			s.Send(rd.Messages) // planted bug (d): too early
 		}
+		if !rd.Snapshot.IsEmpty() {
+			if err := p.SaveSnapshot(rd.Snapshot); err != nil {
+				return out, fmt.Errorf("replica: save snapshot %d from the leader: %w", rd.Snapshot.Index, err)
+			}
+		}
 		if err := p.Save(rd.HardState, rd.Entries); err != nil {
 			return out, fmt.Errorf("replica: save raft state: %w", err)
 		}
 		if !r.bugs.Has(bugs.SendBeforePersist) {
 			s.Send(rd.Messages)
+		}
+		if !rd.Snapshot.IsEmpty() {
+			// Figure 13, receiver rule 8: "Reset state machine using
+			// snapshot contents." Requests waiting on entries the snapshot
+			// covers can no longer learn their results here.
+			if err := r.store.Restore(rd.Snapshot.Data); err != nil {
+				return out, fmt.Errorf("replica: restore snapshot %d from the leader: %w", rd.Snapshot.Index, err)
+			}
+			out.Installed = rd.Snapshot
+			out.Responses = append(out.Responses, r.dropUpTo(rd.Snapshot.Index)...)
 		}
 		for _, e := range rd.CommittedEntries {
 			resp, err := r.apply(e)
@@ -211,7 +257,41 @@ func (r *Replica) HandleReady(p Persister, s Sender) (Output, error) {
 		r.node.Advance()
 	}
 	out.Responses = append(out.Responses, r.dropStale()...)
+	if err := r.maybeSnapshot(p, &out); err != nil {
+		return out, err
+	}
 	return out, nil
+}
+
+// maybeSnapshot takes a snapshot once SnapshotEvery entries have been
+// applied since the last one. The snapshot covers exactly the applied
+// entries, so the store's state is exactly the snapshot's.
+func (r *Replica) maybeSnapshot(p Persister, out *Output) error {
+	st := r.node.Status()
+	if r.snapshotEvery == 0 || st.Applied < st.SnapshotIndex+r.snapshotEvery {
+		return nil
+	}
+	snap, err := r.node.Compact(st.Applied, r.store.Snapshot())
+	if err != nil {
+		return fmt.Errorf("replica: take a snapshot: %w", err)
+	}
+	if err := p.SaveSnapshot(snap); err != nil {
+		return fmt.Errorf("replica: save snapshot %d: %w", snap.Index, err)
+	}
+	out.Taken = snap
+	return nil
+}
+
+// dropUpTo fails the waiting requests whose entries are at or below index.
+func (r *Replica) dropUpTo(index uint64) []Response {
+	var out []Response
+	for _, idx := range slices.Sorted(maps.Keys(r.pending)) {
+		if idx <= index {
+			out = append(out, Response{Ticket: r.pending[idx].ticket, Err: ErrProposalDropped})
+			delete(r.pending, idx)
+		}
+	}
+	return out
 }
 
 // apply applies one committed entry and returns the answer for the request

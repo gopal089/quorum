@@ -149,6 +149,13 @@ func (s *Store) Len() int {
 	return len(s.data)
 }
 
+// Keys returns every key in the map, sorted.
+func (s *Store) Keys() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return slices.Sorted(maps.Keys(s.data))
+}
+
 // Sessions returns the number of clients in the session table.
 func (s *Store) Sessions() int {
 	s.mu.RLock()
