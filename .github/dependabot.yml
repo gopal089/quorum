@@ -1,0 +1,28 @@
+# Dependabot opens pull requests that update dependencies, once a week.
+# CI runs on each pull request; merge the ones that pass.
+version: 2
+updates:
+  # Go modules listed in go.mod (gRPC, protobuf, Porcupine, x/net, ...).
+  # Minor and patch updates come together in one pull request.
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    groups:
+      go-minor-and-patch:
+        update-types: [minor, patch]
+    commit-message:
+      prefix: "deps"
+
+  # Actions used in .github/workflows (checkout, setup-go, upload-artifact).
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: "ci"
