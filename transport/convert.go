@@ -24,6 +24,7 @@ func toPB(m raft.Message) *raftpb.Message {
 		Index:         m.Index,
 		ConflictTerm:  m.ConflictTerm,
 		ConflictIndex: m.ConflictIndex,
+		Context:       m.Context,
 	}
 	if !m.Snapshot.IsEmpty() {
 		pm.Snapshot = &raftpb.Snapshot{Index: m.Snapshot.Index, Term: m.Snapshot.Term, Data: m.Snapshot.Data}
@@ -61,6 +62,7 @@ func fromPB(pm *raftpb.Message) (raft.Message, error) {
 		Index:         pm.GetIndex(),
 		ConflictTerm:  pm.GetConflictTerm(),
 		ConflictIndex: pm.GetConflictIndex(),
+		Context:       pm.GetContext(),
 	}
 	if ps := pm.GetSnapshot(); ps != nil {
 		m.Snapshot = raft.Snapshot{Index: ps.GetIndex(), Term: ps.GetTerm(), Data: ps.GetData()}

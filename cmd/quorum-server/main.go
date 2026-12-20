@@ -53,6 +53,7 @@ func run(ctx context.Context, args []string, stderr io.Writer) error {
 	tick := flags.Duration("tick", server.DefaultTickInterval, "length of one Raft tick")
 	snapshotEvery := flags.Uint64("snapshot-every", server.DefaultSnapshotEvery,
 		"take a snapshot and discard the log it covers every this many applied entries")
+	logReads := flags.Bool("log-reads", false, "send reads through the Raft log instead of answering them with ReadIndex")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -88,6 +89,7 @@ func run(ctx context.Context, args []string, stderr io.Writer) error {
 	srv, err := server.Open(server.Config{
 		ID: *id, DataDir: *dataDir, Peers: peerMap, ClientURLs: urlMap,
 		RaftListener: raftLn, TickInterval: *tick, Logger: logger, SnapshotEvery: *snapshotEvery,
+		LogReads: *logReads,
 	})
 	if err != nil {
 		if raftLn != nil {

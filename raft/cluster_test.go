@@ -16,8 +16,9 @@ type cluster struct {
 	maxEntries int
 	nodes      map[uint64]*Node // nil while crashed
 	disks      map[uint64]*testDisk
-	applied    map[uint64][]Entry // what each node's state machine applied (lost on crash)
-	snapshots  map[uint64]Snapshot // the snapshot each node's state machine started from
+	applied    map[uint64][]Entry     // what each node's state machine applied (lost on crash)
+	snapshots  map[uint64]Snapshot    // the snapshot each node's state machine started from
+	reads      map[uint64][]ReadState // ReadIndex requests each node made ready
 	queue      []Message
 }
 
@@ -56,6 +57,7 @@ func newCluster(t *testing.T, size, maxEntries int) *cluster {
 		disks:      make(map[uint64]*testDisk),
 		applied:    make(map[uint64][]Entry),
 		snapshots:  make(map[uint64]Snapshot),
+		reads:      make(map[uint64][]ReadState),
 	}
 	for id := uint64(1); id <= uint64(size); id++ {
 		c.ids = append(c.ids, id)
@@ -107,6 +109,7 @@ func (c *cluster) process(id uint64) {
 		c.applied[id], c.snapshots[id] = nil, rd.Snapshot // the state machine restarts from the snapshot
 	}
 	c.applied[id] = append(c.applied[id], rd.CommittedEntries...)
+	c.reads[id] = append(c.reads[id], rd.ReadStates...)
 	n.Advance()
 }
 

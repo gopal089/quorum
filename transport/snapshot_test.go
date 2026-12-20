@@ -48,7 +48,9 @@ func TestSnapshotIsStreamedInChunks(t *testing.T) {
 		t.Fatalf("snapshot arrived as %d@%d term %d with %d bytes; want 500@2 term 3 with %d identical bytes",
 			gotSnap.Snapshot.Index, gotSnap.Snapshot.Term, gotSnap.Term, len(gotSnap.Snapshot.Data), len(snap.Snapshot.Data))
 	}
-	if st := t1.Stats()[2]; st.Snapshots != 1 {
+	// The sender counts the snapshot when its call returns, a moment after
+	// the receiver has it.
+	if st := waitStats(t1, 2, func(st PeerStats) bool { return st.Snapshots == 1 }); st.Snapshots != 1 {
 		t.Fatalf("stats %+v, want 1 snapshot sent", st)
 	}
 }

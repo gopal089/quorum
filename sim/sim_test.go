@@ -153,7 +153,8 @@ func TestCrashedNodeCatchesUp(t *testing.T) {
 			t.Fatalf("seed %d: n%d did not catch up within %d ticks: has %d entries\nreplay: %s",
 				seed, follower, bound, len(s.Log(follower)), replayHint(s.Config(), s.Now()))
 		}
-		if missed := len(s.Log(follower)) - missedFrom; missed < ops*3/4 {
+		// About 70% of the operations are writes; reads (ReadIndex) add no entries.
+		if missed := len(s.Log(follower)) - missedFrom; missed < ops/2 {
 			t.Fatalf("seed %d: n%d only missed %d entries; the test is not testing catch-up", seed, follower, missed)
 		}
 		if got := len(s.Applied(follower)); got != len(s.Log(follower)) {

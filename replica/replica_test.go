@@ -117,8 +117,9 @@ func TestRequestsAreAnsweredWhenApplied(t *testing.T) {
 	if got := out.Responses[1].Result; !got.Found || string(got.Value) != "v" {
 		t.Fatalf("GET result = %+v, want v", got)
 	}
-	if len(out.Applied) != 2 || r.Pending() != 0 {
-		t.Fatalf("applied %d entries, %d still pending", len(out.Applied), r.Pending())
+	// The GET was answered with ReadIndex: only the PUT went into the log.
+	if len(out.Applied) != 1 || r.Pending() != 0 {
+		t.Fatalf("applied %d entries, %d still pending; want 1 and 0", len(out.Applied), r.Pending())
 	}
 }
 
@@ -156,25 +157,83 @@ func TestFailedSaveSendsNothing(t *testing.T) {
 	}
 }
 
-func TestReadsGoThroughTheLog(t *testing.T) {
+func TestHowReadsAreAnswered(t *testing.T) {
 	for _, tc := range []struct {
+		name       string
 		bugs       bugs.Set
-		answeredAt string
+		logReads   bool
+		answeredAt string // "now" (from memory), "ready" (next HandleReady)
+		newEntry   bool   // the GET added a log entry
 	}{
-		{0, "apply"},
-		{bugs.StaleRead, "once"}, // planted bug (e)
+		{"ReadIndex", 0, false, "ready", false},
+		{"log reads", 0, true, "ready", true},
+		{"planted bug (e)", bugs.StaleRead, false, "now", false},
 	} {
-		r, j := leaderAlone(t, tc.bugs)
-		r.Submit(1, kv.Command{Op: kv.OpPut, Key: "k", Value: []byte("v")})
-		mustHandle(t, r, j)
-		resp := r.Submit(2, kv.Command{Op: kv.OpGet, Key: "k"})
-		got := "apply"
-		if resp != nil {
-			got = "once"
-		}
-		if got != tc.answeredAt {
-			t.Fatalf("bugs=%v: GET answered at %s, want %s", tc.bugs, got, tc.answeredAt)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			r, err := New(Config{Raft: raft.Config{ID: 1, Peers: []uint64{1}, ElectionTick: 10, HeartbeatTick: 1,
+				Rand: rand.New(rand.NewPCG(1, 2))}, Bugs: tc.bugs, LogReads: tc.logReads})
+			if err != nil {
+				t.Fatal(err)
+			}
+			j := &journal{}
+			for r.Status().Role != raft.Leader {
+				r.Tick()
+				mustHandle(t, r, j)
+			}
+			r.Submit(1, kv.Command{Op: kv.OpPut, Key: "k", Value: []byte("v")})
+			mustHandle(t, r, j)
+			last := r.Status().LastIndex
+			got := "ready"
+			resp := r.Submit(2, kv.Command{Op: kv.OpGet, Key: "k"})
+			if resp != nil {
+				got = "now"
+			} else {
+				out := mustHandle(t, r, j)
+				if len(out.Responses) != 1 {
+					t.Fatalf("responses %+v", out.Responses)
+				}
+				resp = &out.Responses[0]
+			}
+			if got != tc.answeredAt || resp.Err != nil || string(resp.Result.Value) != "v" {
+				t.Fatalf("GET answered %s with %+v, want %s with v", got, resp, tc.answeredAt)
+			}
+			if added := r.Status().LastIndex > last; added != tc.newEntry {
+				t.Fatalf("GET added a log entry: %v, want %v", added, tc.newEntry)
+			}
+		})
+	}
+}
+
+// TestUnconfirmedReadsAreDroppedWithLeadership: a leader that has not yet
+// confirmed a read's point when it loses leadership must not answer it.
+func TestUnconfirmedReadsAreDroppedWithLeadership(t *testing.T) {
+	r := newReplica(t, []uint64{1, 2, 3}, 0)
+	j := &journal{}
+	for r.Status().Role != raft.Candidate {
+		r.Tick()
+	}
+	mustHandle(t, r, j)
+	term := r.Status().Term
+	if err := r.Step(raft.Message{Type: raft.MsgVoteResp, From: 2, To: 1, Term: term, VoteGranted: true}); err != nil {
+		t.Fatal(err)
+	}
+	mustHandle(t, r, j)
+	if err := r.Step(raft.Message{Type: raft.MsgAppResp, From: 2, To: 1, Term: term, Success: true, Index: 1}); err != nil {
+		t.Fatal(err)
+	}
+	mustHandle(t, r, j) // the no-op commits
+	if resp := r.Submit(5, kv.Command{Op: kv.OpGet, Key: "k"}); resp != nil {
+		t.Fatalf("GET answered at once: %+v", resp)
+	}
+	if out := mustHandle(t, r, j); len(out.Responses) != 0 {
+		t.Fatalf("GET answered before a majority confirmed the read point: %+v", out.Responses)
+	}
+	if err := r.Step(raft.Message{Type: raft.MsgApp, From: 3, To: 1, Term: term + 1}); err != nil {
+		t.Fatal(err)
+	}
+	out := mustHandle(t, r, j)
+	if len(out.Responses) != 1 || out.Responses[0].Ticket != 5 || !errors.Is(out.Responses[0].Err, ErrProposalDropped) {
+		t.Fatalf("responses %+v, want the GET dropped", out.Responses)
 	}
 }
 

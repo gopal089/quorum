@@ -103,6 +103,9 @@ type Config struct {
 	// which the log entries it covers are discarded. Zero means
 	// DefaultSnapshotEvery.
 	SnapshotEvery uint64
+	// LogReads sends GETs through the Raft log like writes, instead of
+	// answering them with ReadIndex. For comparing the two.
+	LogReads bool
 
 	// Logger receives the node's logs. Nil discards them.
 	Logger *slog.Logger
@@ -214,6 +217,7 @@ func Open(cfg Config) (*Server, error) {
 		},
 		Bugs:          cfg.bugs,
 		SnapshotEvery: cfg.SnapshotEvery,
+		LogReads:      cfg.LogReads,
 	})
 	if err != nil {
 		store.Close()

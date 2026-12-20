@@ -94,4 +94,7 @@ message Message {
 
   // InstallSnapshot
   Snapshot snapshot = 16;
+
+  // ReadIndex round, echoed in responses
+  uint64 context = 17;
 }

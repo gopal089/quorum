@@ -420,6 +420,7 @@ func (s *Sim) boot(sn *simNode) error {
 		},
 		Bugs:          s.cfg.Bugs,
 		SnapshotEvery: s.cfg.SnapshotEvery,
+		LogReads:      s.cfg.LogReads,
 	})
 	if err != nil {
 		return fmt.Errorf("sim: boot n%d: %w", sn.id, err)

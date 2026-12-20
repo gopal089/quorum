@@ -92,6 +92,9 @@ type Config struct {
 	// the log entries it covers every that many applied entries. Zero means
 	// never.
 	SnapshotEvery uint64
+	// LogReads sends GETs through the log instead of answering them with
+	// ReadIndex.
+	LogReads bool
 
 	// Bugs switches on planted bugs in every node, for tests that check the
 	// suite catches them. Zero in normal runs.
@@ -227,6 +230,7 @@ func (c *Config) RegisterFlags(fs *flag.FlagSet) {
 	fs.Float64Var(&c.ClientCrashRate, "client-crash-rate", c.ClientCrashRate, "chance a leader crashes right after taking a client's write")
 	fs.IntVar(&c.CalmAt, "calm-at", c.CalmAt, "tick at which the chaos stops and crashed nodes restart (0 = never)")
 	fs.Uint64Var(&c.SnapshotEvery, "snapshot-every", c.SnapshotEvery, "each node snapshots its state every N applied entries (0 = never)")
+	fs.BoolVar(&c.LogReads, "log-reads", c.LogReads, "send reads through the log instead of using ReadIndex")
 	fs.Var(bugsFlag{&c.Bugs}, "bugs", "planted bugs to switch on, comma-separated (for testing the tests)")
 }
 
@@ -262,6 +266,9 @@ func (c Config) Args() []string {
 		"-client-crash-rate", f(c.ClientCrashRate),
 		"-calm-at", i(c.CalmAt),
 		"-snapshot-every", strconv.FormatUint(c.SnapshotEvery, 10),
+	}
+	if c.LogReads {
+		args = append(args, "-log-reads")
 	}
 	if c.Bugs != 0 {
 		args = append(args, "-bugs", c.Bugs.String())

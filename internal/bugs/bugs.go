@@ -33,8 +33,11 @@ const (
 	// HardState and entries.
 	SendBeforePersist
 	// StaleRead answers a GET on the leader straight from its memory,
-	// without going through the log.
+	// without going through the log or ReadIndex.
 	StaleRead
+	// ReadWithoutHeartbeat serves ReadIndex reads without the heartbeat
+	// round that confirms the node is still the leader.
+	ReadWithoutHeartbeat
 )
 
 var all = []struct {
@@ -46,6 +49,7 @@ var all = []struct {
 	{DoubleVote, "double-vote", "allow two votes in one term"},
 	{SendBeforePersist, "send-before-persist", "send messages before persisting state"},
 	{StaleRead, "stale-read", "serve GET from the leader's memory without the log"},
+	{ReadWithoutHeartbeat, "read-without-heartbeat", "serve ReadIndex reads without a heartbeat round confirming leadership"},
 }
 
 // Has reports whether every bug in b is in s.

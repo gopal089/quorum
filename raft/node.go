@@ -118,6 +118,25 @@ type Node struct {
 	msgs          []Message // outbox, emptied by Advance
 	prevHardState HardState // the HardState the caller last saved
 	pending       *readyMark
+
+	// ReadIndex (Ongaro's thesis, section 6.4). readSeq numbers the
+	// leader's read rounds; waitingReads wait for the leader's first commit
+	// in its term; pendingReads wait for a majority to answer their round;
+	// readStates are ready, to be handed out in Ready.
+	readSeq      uint64
+	waitingReads []uint64
+	pendingReads []pendingRead
+	readStates   []ReadState
+	// respContext is the Context of the message being handled, copied into
+	// AppendEntries responses.
+	respContext uint64
+}
+
+// pendingRead is a ReadIndex request waiting for a heartbeat round.
+type pendingRead struct {
+	id    uint64
+	index uint64 // the commit index when it arrived
+	seq   uint64 // the round that must reach a majority
 }
 
 // progress is what the leader knows about one follower's log.
@@ -132,6 +151,8 @@ type progress struct {
 	// to this follower again; while it is above zero a snapshot is on its
 	// way and the follower gets only heartbeats.
 	snapWait int
+	// readAck is the latest ReadIndex round the follower has answered.
+	readAck uint64
 }
 
 // readyMark remembers what the last Ready handed out, so Advance can mark
@@ -143,6 +164,7 @@ type readyMark struct {
 	msgs      int    // number of messages in Ready.Messages
 	applied   uint64 // index of the last entry in Ready.CommittedEntries
 	snapIndex uint64 // index of Ready.Snapshot, 0 if none
+	reads     int    // number of Ready.ReadStates
 }
 
 // NewNode creates a node from cfg. A new node starts as a follower in term
@@ -284,6 +306,7 @@ func (n *Node) Step(m Message) error {
 	if m.From == n.id || !slices.Contains(n.peers, m.From) {
 		return fmt.Errorf("raft: n%d received a message from unknown node n%d", n.id, m.From)
 	}
+	n.respContext = m.Context
 	switch m.Type {
 	case MsgVote, MsgVoteResp, MsgApp, MsgAppResp, MsgSnap:
 	default:
@@ -354,9 +377,76 @@ func (n *Node) Propose(data []byte) error {
 	return nil
 }
 
+// ReadIndex asks for a point from which the leader can answer a read
+// without adding it to the log, yet linearizably (Raft section 8; Ongaro's
+// thesis, section 6.4). id is the caller's name for the request. When the
+// request is ready it comes out of Ready.ReadStates with an Index: the
+// caller answers it from the state machine once it has applied that entry.
+//
+// The steps, from the thesis:
+//
+//  1. The leader must have committed an entry from its own term (its
+//     no-op); until then it does not know the latest commit index, and
+//     the request waits.
+//  2. It records its commit index as the request's read index.
+//  3. It sends a heartbeat round and waits for a majority to answer. That
+//     proves no other node had become leader when the request arrived, so
+//     no write newer than the read index can have committed yet.
+//  4. The caller waits until it has applied the read index, then reads.
+//
+// It returns ErrNotLeader on any other node. If the node stops being the
+// leader before step 3 finishes, the request is dropped without a
+// ReadState; the caller notices the change of leadership (Status) and
+// retries elsewhere.
+func (n *Node) ReadIndex(id uint64) error {
+	if n.role != Leader {
+		return ErrNotLeader
+	}
+	if n.log.term(n.commit) != n.term {
+		n.waitingReads = append(n.waitingReads, id) // step 1
+		return nil
+	}
+	n.startReads([]uint64{id})
+	return nil
+}
+
+// startReads does steps 2 and 3 of ReadIndex for requests ids.
+func (n *Node) startReads(ids []uint64) {
+	if len(n.peers) == 1 || n.bugs.Has(bugs.ReadWithoutHeartbeat) { // planted bug (f) skips step 3
+		for _, id := range ids {
+			n.readStates = append(n.readStates, ReadState{ID: id, Index: n.commit})
+		}
+		return
+	}
+	n.readSeq++
+	for _, id := range ids {
+		n.pendingReads = append(n.pendingReads, pendingRead{id: id, index: n.commit, seq: n.readSeq})
+	}
+	n.broadcastAppend() // carries Context = readSeq
+}
+
+// confirmReads moves pending reads whose heartbeat round a majority has
+// answered (counting the leader itself) to readStates.
+func (n *Node) confirmReads() {
+	for len(n.pendingReads) > 0 {
+		r := n.pendingReads[0]
+		acks := 1
+		for _, pr := range n.prs {
+			if pr.readAck >= r.seq {
+				acks++
+			}
+		}
+		if acks < n.quorum() {
+			return // later reads have later rounds: they are not confirmed either
+		}
+		n.readStates = append(n.readStates, ReadState{ID: r.id, Index: r.index})
+		n.pendingReads = n.pendingReads[1:]
+	}
+}
+
 // HasReady reports whether Ready would return any work.
 func (n *Node) HasReady() bool {
-	return !n.pendingSnap.IsEmpty() ||
+	return !n.pendingSnap.IsEmpty() || len(n.readStates) > 0 ||
 		n.hardState() != n.prevHardState ||
 		n.log.stable < n.log.lastIndex() ||
 		len(n.msgs) > 0 ||
@@ -369,9 +459,10 @@ func (n *Node) HasReady() bool {
 func (n *Node) Ready() Ready {
 	applied := n.applied
 	rd := Ready{
-		Snapshot: n.pendingSnap,
-		Entries:  n.log.unstableEntries(),
-		Messages: slices.Clone(n.msgs),
+		Snapshot:   n.pendingSnap,
+		Entries:    n.log.unstableEntries(),
+		Messages:   slices.Clone(n.msgs),
+		ReadStates: slices.Clone(n.readStates),
 	}
 	if !rd.Snapshot.IsEmpty() {
 		applied = max(applied, rd.Snapshot.Index) // the snapshot replaces the entries it covers
@@ -380,7 +471,8 @@ func (n *Node) Ready() Ready {
 	if hs := n.hardState(); hs != n.prevHardState {
 		rd.HardState = hs
 	}
-	mark := &readyMark{hardState: rd.HardState, msgs: len(rd.Messages), applied: applied, snapIndex: rd.Snapshot.Index}
+	mark := &readyMark{hardState: rd.HardState, msgs: len(rd.Messages), applied: applied,
+		snapIndex: rd.Snapshot.Index, reads: len(rd.ReadStates)}
 	if len(rd.Entries) > 0 {
 		last := rd.Entries[len(rd.Entries)-1]
 		mark.lastEntry, mark.lastTerm = last.Index, last.Term
@@ -409,6 +501,7 @@ func (n *Node) Advance() {
 	}
 	n.log.stableTo(p.lastEntry, p.lastTerm)
 	n.msgs = slices.Clone(n.msgs[p.msgs:])
+	n.readStates = slices.Clone(n.readStates[p.reads:])
 	// Figure 2, All Servers: "If commitIndex > lastApplied: increment
 	// lastApplied, apply log[lastApplied] to state machine."
 	n.applied = max(n.applied, p.applied)
@@ -561,6 +654,7 @@ func (n *Node) sendAppend(to uint64) {
 		PrevLogTerm:  n.log.term(prev),
 		Entries:      n.log.slice(prev, prev+uint64(n.maxMsgEntries)),
 		LeaderCommit: n.commit,
+		Context:      n.readSeq,
 	})
 }
 
@@ -576,12 +670,12 @@ func (n *Node) sendSnapshot(to uint64, pr *progress) {
 	if pr.snapWait > 0 {
 		n.send(Message{
 			Type: MsgApp, To: to, PrevLogIndex: n.log.snapIndex, PrevLogTerm: n.log.snapTerm,
-			LeaderCommit: n.commit,
+			LeaderCommit: n.commit, Context: n.readSeq,
 		})
 		return
 	}
 	pr.snapWait = n.electionTick
-	n.send(Message{Type: MsgSnap, To: to, Snapshot: n.snapshot})
+	n.send(Message{Type: MsgSnap, To: to, Snapshot: n.snapshot, Context: n.readSeq})
 }
 
 // handleSnapshot handles an InstallSnapshot from the leader of the current
@@ -690,6 +784,12 @@ func (n *Node) handleAppendResponse(m Message) {
 		return
 	}
 	pr := n.prs[m.From]
+	// Any answer in our term, success or not, shows the follower still
+	// takes us as leader as of the read round it echoes.
+	if m.Context > pr.readAck {
+		pr.readAck = m.Context
+		n.confirmReads()
+	}
 
 	if m.Success {
 		// Figure 2, Leaders: "If successful: update nextIndex and matchIndex
@@ -751,6 +851,12 @@ func (n *Node) maybeCommit() bool {
 	currentTerm := n.log.term(majority) == n.term || n.bugs.Has(bugs.CommitOldTerm) // planted bug (a)
 	if majority > n.commit && currentTerm {
 		n.commit = majority
+		if len(n.waitingReads) > 0 {
+			// ReadIndex step 1 is done: this term has a committed entry.
+			waiting := n.waitingReads
+			n.waitingReads = nil
+			n.startReads(waiting)
+		}
 		return true
 	}
 	return false
@@ -770,6 +876,14 @@ func (n *Node) becomeFollower(term, lead uint64) {
 	n.lead = lead
 	n.votes = nil
 	n.prs = nil
+	n.dropReads()
+}
+
+// dropReads forgets the ReadIndex requests that are not confirmed yet: a
+// node that is no longer the leader cannot confirm them. Ready ones stay;
+// their read points were confirmed.
+func (n *Node) dropReads() {
+	n.waitingReads, n.pendingReads = nil, nil
 }
 
 func (n *Node) becomeCandidate() {
@@ -782,6 +896,8 @@ func (n *Node) becomeCandidate() {
 	n.lead = None
 	n.votes = map[uint64]bool{n.id: true}
 	n.resetElectionTimer()
+	n.prs = nil
+	n.dropReads()
 }
 
 func (n *Node) becomeLeader() {
@@ -822,10 +938,14 @@ func (n *Node) resetElectionTimer() {
 
 // ---- helpers ----
 
-// send queues m with this node's ID and current term.
+// send queues m with this node's ID and current term. A response to
+// AppendEntries or InstallSnapshot echoes the request's Context.
 func (n *Node) send(m Message) {
 	m.From = n.id
 	m.Term = n.term
+	if m.Type == MsgAppResp {
+		m.Context = n.respContext
+	}
 	n.msgs = append(n.msgs, m)
 }
 

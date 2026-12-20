@@ -117,6 +117,12 @@ type Message struct {
 	// snapshot. Figure 13 sends it in chunks (offset, data, done); here raft
 	// sends it whole and the transport splits it into chunks on the wire.
 	Snapshot Snapshot
+
+	// Context numbers a leader's ReadIndex heartbeat rounds. A leader puts
+	// its latest round in every AppendEntries and InstallSnapshot, and the
+	// follower copies it into its response, so the leader knows which
+	// rounds a follower has answered.
+	Context uint64
 }
 
 // String returns a short human-readable description, for logs and tests.
@@ -200,12 +206,23 @@ type Ready struct {
 	Entries          []Entry   // new log entries to save
 	Messages         []Message // messages to send
 	CommittedEntries []Entry   // entries that are committed and not yet applied
+	// ReadStates are ReadIndex requests that are ready: answer each one
+	// from the state machine once it has applied entry Index.
+	ReadStates []ReadState
+}
+
+// ReadState is a ReadIndex request whose read point is known: the request
+// may be answered from the state machine once every entry up to Index has
+// been applied (Raft section 8; Ongaro's thesis, section 6.4).
+type ReadState struct {
+	ID    uint64 // the caller's ID for the request, from Node.ReadIndex
+	Index uint64 // the commit index when the request arrived
 }
 
 // containsUpdates reports whether rd holds any work.
 func (rd Ready) containsUpdates() bool {
 	return !rd.Snapshot.IsEmpty() || !rd.HardState.IsEmpty() || len(rd.Entries) > 0 ||
-		len(rd.Messages) > 0 || len(rd.CommittedEntries) > 0
+		len(rd.Messages) > 0 || len(rd.CommittedEntries) > 0 || len(rd.ReadStates) > 0
 }
 
 // Status is a snapshot of a node's volatile and persistent state, for tests,

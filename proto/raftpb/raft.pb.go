@@ -393,7 +393,9 @@ type Message struct {
 	ConflictTerm  uint64 `protobuf:"varint,14,opt,name=conflict_term,json=conflictTerm,proto3" json:"conflict_term,omitempty"`
 	ConflictIndex uint64 `protobuf:"varint,15,opt,name=conflict_index,json=conflictIndex,proto3" json:"conflict_index,omitempty"`
 	// InstallSnapshot
-	Snapshot      *Snapshot `protobuf:"bytes,16,opt,name=snapshot,proto3" json:"snapshot,omitempty"`
+	Snapshot *Snapshot `protobuf:"bytes,16,opt,name=snapshot,proto3" json:"snapshot,omitempty"`
+	// ReadIndex round, echoed in responses
+	Context       uint64 `protobuf:"varint,17,opt,name=context,proto3" json:"context,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -540,6 +542,13 @@ func (x *Message) GetSnapshot() *Snapshot {
 	return nil
 }
 
+func (x *Message) GetContext() uint64 {
+	if x != nil {
+		return x.Context
+	}
+	return 0
+}
+
 var File_proto_raft_proto protoreflect.FileDescriptor
 
 const file_proto_raft_proto_rawDesc = "" +
@@ -561,7 +570,7 @@ const file_proto_raft_proto_rawDesc = "" +
 	"\bSnapshot\x12\x14\n" +
 	"\x05index\x18\x01 \x01(\x04R\x05index\x12\x12\n" +
 	"\x04term\x18\x02 \x01(\x04R\x04term\x12\x12\n" +
-	"\x04data\x18\x03 \x01(\fR\x04data\"\xb1\x04\n" +
+	"\x04data\x18\x03 \x01(\fR\x04data\"\xcb\x04\n" +
 	"\aMessage\x12/\n" +
 	"\x04type\x18\x01 \x01(\x0e2\x1b.quorum.raft.v1.MessageTypeR\x04type\x12\x12\n" +
 	"\x04from\x18\x02 \x01(\x04R\x04from\x12\x0e\n" +
@@ -579,7 +588,8 @@ const file_proto_raft_proto_rawDesc = "" +
 	"\x05index\x18\r \x01(\x04R\x05index\x12#\n" +
 	"\rconflict_term\x18\x0e \x01(\x04R\fconflictTerm\x12%\n" +
 	"\x0econflict_index\x18\x0f \x01(\x04R\rconflictIndex\x124\n" +
-	"\bsnapshot\x18\x10 \x01(\v2\x18.quorum.raft.v1.SnapshotR\bsnapshot*\xb8\x01\n" +
+	"\bsnapshot\x18\x10 \x01(\v2\x18.quorum.raft.v1.SnapshotR\bsnapshot\x12\x18\n" +
+	"\acontext\x18\x11 \x01(\x04R\acontext*\xb8\x01\n" +
 	"\vMessageType\x12\x1c\n" +
 	"\x18MESSAGE_TYPE_UNSPECIFIED\x10\x00\x12\x15\n" +
 	"\x11MESSAGE_TYPE_VOTE\x10\x01\x12\x1e\n" +

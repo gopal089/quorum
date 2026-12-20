@@ -80,6 +80,10 @@ type Config struct {
 	// discard the log entries it covers, in memory and on disk (Raft
 	// section 7). Zero means never: the log grows forever.
 	SnapshotEvery uint64
+	// LogReads sends GETs through the log like writes, instead of
+	// answering them with ReadIndex. Both are linearizable; ReadIndex is
+	// cheaper. The switch is for comparing the two.
+	LogReads bool
 }
 
 // Replica is one node's copy of the key-value store, kept in step with the
@@ -89,10 +93,24 @@ type Replica struct {
 	store         *kv.Store
 	bugs          bugs.Set
 	snapshotEvery uint64
+	logReads      bool
 
 	pending map[uint64]waiter // requests by the log index of their entry
 	role    raft.Role         // leadership when pending was last checked
 	term    uint64
+
+	reads      map[uint64]readRequest // ReadIndex GETs waiting for their read point, by ticket
+	readyReads []readyRead            // GETs with a read point, waiting for it to be applied
+}
+
+type readRequest struct {
+	ticket Ticket
+	key    string
+}
+
+type readyRead struct {
+	readRequest
+	index uint64 // answer once this entry is applied
 }
 
 type waiter struct {
@@ -124,7 +142,9 @@ func New(cfg Config) (*Replica, error) {
 		store:         store,
 		bugs:          rc.Bugs,
 		snapshotEvery: cfg.SnapshotEvery,
+		logReads:      cfg.LogReads,
 		pending:       make(map[uint64]waiter),
+		reads:         make(map[uint64]readRequest),
 		role:          st.Role,
 		term:          st.Term,
 	}, nil
@@ -144,8 +164,8 @@ func (r *Replica) Status() raft.Status { return r.node.Status() }
 // concurrent use).
 func (r *Replica) Store() *kv.Store { return r.store }
 
-// Pending returns how many submitted requests are waiting for their entries.
-func (r *Replica) Pending() int { return len(r.pending) }
+// Pending returns how many submitted requests are waiting for an answer.
+func (r *Replica) Pending() int { return len(r.pending) + len(r.reads) + len(r.readyReads) }
 
 // Submit hands a client command to the replica. If it can be answered at
 // once (the command is invalid, or this node is not the leader), the
@@ -154,9 +174,16 @@ func (r *Replica) Pending() int { return len(r.pending) }
 // entry is committed and applied, or once it is clear that it will not be
 // (ErrProposalDropped).
 //
-// Every command goes through the log, reads included: that is what makes
-// reads linearizable. A leader cut off from the others does not know that
-// it has been replaced, so it cannot answer from its own memory.
+// Writes go through the log. A GET is answered with ReadIndex (raft's
+// Node.ReadIndex): the leader confirms with a heartbeat round that it is
+// still the leader, waits until it has applied everything committed when
+// the GET arrived, and then reads its own store. A leader cut off from
+// the others does not know that it has been replaced, so it may not simply
+// answer from its own memory. With Config.LogReads, GETs go through the log
+// instead.
+//
+// A GET answered with ReadIndex is not recorded in the client's session
+// (reads change nothing, so a retried GET can simply run again).
 func (r *Replica) Submit(t Ticket, cmd kv.Command) *Response {
 	data, err := cmd.MarshalBinary() // also validates
 	if err != nil {
@@ -172,6 +199,13 @@ func (r *Replica) Submit(t Ticket, cmd kv.Command) *Response {
 		// rest of the cluster, under a new leader, moves on.
 		res, err := r.store.Apply(kv.Command{Op: kv.OpGet, Key: cmd.Key})
 		return &Response{Ticket: t, Result: res, Err: err}
+	}
+	if cmd.Op == kv.OpGet && !r.logReads {
+		if err := r.node.ReadIndex(uint64(t)); err != nil {
+			return &Response{Ticket: t, Err: err}
+		}
+		r.reads[uint64(t)] = readRequest{ticket: t, key: cmd.Key}
+		return nil
 	}
 	if err := r.node.Propose(data); err != nil {
 		return &Response{Ticket: t, Err: err}
@@ -254,8 +288,15 @@ func (r *Replica) HandleReady(p Persister, s Sender) (Output, error) {
 				out.Responses = append(out.Responses, *resp)
 			}
 		}
+		for _, rs := range rd.ReadStates {
+			if req, ok := r.reads[rs.ID]; ok {
+				delete(r.reads, rs.ID)
+				r.readyReads = append(r.readyReads, readyRead{readRequest: req, index: rs.Index})
+			}
+		}
 		r.node.Advance()
 	}
+	out.Responses = append(out.Responses, r.serveReads()...)
 	out.Responses = append(out.Responses, r.dropStale()...)
 	if err := r.maybeSnapshot(p, &out); err != nil {
 		return out, err
@@ -280,6 +321,24 @@ func (r *Replica) maybeSnapshot(p Persister, out *Output) error {
 	}
 	out.Taken = snap
 	return nil
+}
+
+// serveReads answers the ReadIndex GETs whose read point has been applied,
+// from the store (ReadIndex step 4).
+func (r *Replica) serveReads() []Response {
+	applied := r.node.Status().Applied
+	var out []Response
+	kept := r.readyReads[:0]
+	for _, rr := range r.readyReads {
+		if rr.index > applied {
+			kept = append(kept, rr)
+			continue
+		}
+		res, err := r.store.Apply(kv.Command{Op: kv.OpGet, Key: rr.key})
+		out = append(out, Response{Ticket: rr.ticket, Result: res, Err: err})
+	}
+	r.readyReads = kept
+	return out
 }
 
 // dropUpTo fails the waiting requests whose entries are at or below index.
@@ -337,6 +396,12 @@ func (r *Replica) dropStale() []Response {
 			out = append(out, Response{Ticket: w.ticket, Err: ErrProposalDropped})
 		}
 	}
+	// Raft forgets unconfirmed reads when leadership changes. Reads with a
+	// confirmed read point stay: answering them later is still correct.
+	for _, id := range slices.Sorted(maps.Keys(r.reads)) {
+		out = append(out, Response{Ticket: r.reads[id].ticket, Err: ErrProposalDropped})
+		delete(r.reads, id)
+	}
 	return out
 }
 
@@ -348,5 +413,13 @@ func (r *Replica) DropAll(err error) []Response {
 		out = append(out, Response{Ticket: r.pending[idx].ticket, Err: err})
 		delete(r.pending, idx)
 	}
+	for _, id := range slices.Sorted(maps.Keys(r.reads)) {
+		out = append(out, Response{Ticket: r.reads[id].ticket, Err: err})
+		delete(r.reads, id)
+	}
+	for _, rr := range r.readyReads {
+		out = append(out, Response{Ticket: rr.ticket, Err: err})
+	}
+	r.readyReads = nil
 	return out
 }
