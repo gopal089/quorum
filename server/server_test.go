@@ -157,21 +157,56 @@ func (c *testCluster) leader() *testNode {
 // do runs cmd on whichever node is leader, retrying through elections.
 func (c *testCluster) do(cmd kv.Command) kv.Result {
 	c.t.Helper()
+	res, err := c.tryDo(cmd)
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	return res
+}
+
+// tryDo is do without failing the test, for use from other goroutines
+// (t.Fatal must only be called from the test's own goroutine).
+func (c *testCluster) tryDo(cmd kv.Command) (kv.Result, error) {
 	deadline := time.Now().Add(10 * time.Second)
 	for {
+		lead, err := c.waitLeader(time.Until(deadline))
+		if err != nil {
+			return kv.Result{}, fmt.Errorf("Do(%v %q): %w", cmd.Op, cmd.Key, err)
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		res, err := c.leader().srv.Do(ctx, cmd)
+		res, err := lead.srv.Do(ctx, cmd)
 		cancel()
 		if err == nil {
-			return res
+			return res, nil
 		}
 		var nl *NotLeaderError
 		if !errors.As(err, &nl) && !errors.Is(err, ErrProposalDropped) && !errors.Is(err, context.DeadlineExceeded) {
-			c.t.Fatalf("Do(%+v): %v", cmd, err)
+			return kv.Result{}, fmt.Errorf("Do(%v %q): %w", cmd.Op, cmd.Key, err)
 		}
 		if time.Now().After(deadline) {
-			c.t.Fatalf("Do(%+v) kept failing: %v", cmd, err)
+			return kv.Result{}, fmt.Errorf("Do(%v %q) kept failing for 10s: %w", cmd.Op, cmd.Key, err)
 		}
+	}
+}
+
+// waitLeader waits up to within for a running node to be leader.
+func (c *testCluster) waitLeader(within time.Duration) (*testNode, error) {
+	deadline := time.Now().Add(within)
+	for {
+		var lead *testNode
+		var best uint64
+		for _, n := range c.running() {
+			if st := n.srv.Status(); st.Role == raft.Leader.String() && st.Term > best {
+				lead, best = n, st.Term
+			}
+		}
+		if lead != nil {
+			return lead, nil
+		}
+		if time.Now().After(deadline) {
+			return nil, errors.New("no leader")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 

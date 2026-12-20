@@ -8,22 +8,44 @@ import (
 )
 
 // writeMany runs n PUTs from 64 concurrent writers, so many share an fsync.
+// It stops at the first write that keeps failing and fails the test.
 func (c *testCluster) writeMany(n int, prefix string) {
 	c.t.Helper()
-	var wg sync.WaitGroup
+	var (
+		wg       sync.WaitGroup
+		mu       sync.Mutex
+		firstErr error
+	)
 	next := make(chan int)
+	stop := make(chan struct{})
 	for range 64 {
 		wg.Go(func() {
 			for i := range next {
-				c.do(put(fmt.Sprintf("%s%d", prefix, i%500), fmt.Sprintf("value %d", i)))
+				if _, err := c.tryDo(put(fmt.Sprintf("%s%d", prefix, i%500), fmt.Sprintf("value %d", i))); err != nil {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = err
+						close(stop)
+					}
+					mu.Unlock()
+					return
+				}
 			}
 		})
 	}
+feed:
 	for i := range n {
-		next <- i
+		select {
+		case next <- i:
+		case <-stop:
+			break feed
+		}
 	}
 	close(next)
 	wg.Wait()
+	if firstErr != nil {
+		c.t.Fatalf("writing %d keys: %v", n, firstErr)
+	}
 }
 
 // TestLogStaysBounded writes nonstop to a real three-node cluster (gRPC,
