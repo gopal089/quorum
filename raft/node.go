@@ -172,6 +172,9 @@ type progress struct {
 	readAck uint64
 	// active records that the follower answered since the last CheckQuorum.
 	active bool
+	// inflight records that an AppendEntries carrying entries was sent and
+	// no answer has come yet.
+	inflight bool
 }
 
 // readyMark remembers what the last Ready handed out, so Advance can mark
@@ -414,7 +417,7 @@ func (n *Node) Propose(data []byte) error {
 		return ErrEmptyProposal
 	}
 	n.appendEntry(bytes.Clone(data))
-	n.broadcastAppend()
+	n.sendNewEntries()
 	return nil
 }
 
@@ -749,6 +752,21 @@ func (n *Node) broadcastAppend() {
 	}
 }
 
+// sendNewEntries sends a new entry to the followers that have no
+// AppendEntries with entries waiting for an answer. The others get it with
+// the next batch, sent when their answer arrives (handleAppendResponse), or
+// with the next heartbeat. Sending on every proposal instead would resend
+// a follower's whole unanswered window each time: under many concurrent
+// writes a follower then receives the same entries dozens of times, falls
+// behind, and answers too late.
+func (n *Node) sendNewEntries() {
+	for _, p := range n.peers {
+		if p != n.id && !n.prs[p].inflight {
+			n.sendAppend(p)
+		}
+	}
+}
+
 // sendAppend sends one AppendEntries to follower to: the entries from its
 // nextIndex on (at most maxMsgEntries of them), with the entry just before
 // them as the consistency check. With nothing to send it is a heartbeat.
@@ -759,12 +777,14 @@ func (n *Node) sendAppend(to uint64) {
 		n.sendSnapshot(to, pr)
 		return
 	}
+	entries := n.log.slice(prev, prev+uint64(n.maxMsgEntries))
+	pr.inflight = len(entries) > 0
 	n.send(Message{
 		Type:         MsgApp,
 		To:           to,
 		PrevLogIndex: prev,
 		PrevLogTerm:  n.log.term(prev),
-		Entries:      n.log.slice(prev, prev+uint64(n.maxMsgEntries)),
+		Entries:      entries,
 		LeaderCommit: n.commit,
 		Context:      n.readSeq,
 	})
@@ -897,6 +917,7 @@ func (n *Node) handleAppendResponse(m Message) {
 	}
 	pr := n.prs[m.From]
 	pr.active = true
+	pr.inflight = false // the follower answered; it may get the next batch
 	// Any answer in our term, success or not, shows the follower still
 	// takes us as leader as of the read round it echoes.
 	if m.Context > pr.readAck {

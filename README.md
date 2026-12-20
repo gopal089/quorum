@@ -101,7 +101,7 @@ docker compose -f deploy/docker-compose.yml down -v         # stop and delete th
 ```bash
 make race                                                # every test, with the race detector
 go run ./cmd/quorum-sim -seed 7 -check                   # one simulated run, fully checked: PASS
-go run ./cmd/quorum-sim -seed 83 -check -bugs stale-read # a planted bug that Porcupine catches: FAIL
+go run ./cmd/quorum-sim -seed 133 -check -bugs stale-read # a planted bug that Porcupine catches: FAIL
 go test -v -run PlantedBugs ./sim                        # each planted bug is caught
 make sim-seeds SEEDS=10000                               # 10,000 seeds per profile
 ```
@@ -139,7 +139,7 @@ make test    # run tests
 make race    # run tests with the race detector
 make bench   # run benchmarks
 make sim     # print the story of a simulated run
-make sim-check SEED=83 BUGS=stale-read  # check one simulated run (here with a planted bug)
+make sim-check SEED=133 BUGS=stale-read  # check one simulated run (here with a planted bug)
 make sim-seeds SEEDS=10000 FIRST=1     # run the simulator suites on more seeds
 make proto   # regenerate the gRPC code (needs protoc)
 ```

@@ -2042,7 +2042,7 @@ entries its log holds.
   Every node recovered, and every history was linearizable.
 - **Planted bugs:** all six are caught. (e) and the new (f) are caught by
   Porcupine; the seeds changed, since snapshots and ReadIndex change every
-  run. `go run ./cmd/quorum-sim -seed 83 -check -bugs stale-read` shows
+  run. `go run ./cmd/quorum-sim -seed 133 -check -bugs stale-read` shows
   (e) now.
 
 ### Try it
@@ -2073,6 +2073,6 @@ And in the simulator:
 ```bash
 go run ./cmd/quorum-sim -seed 42
 go run ./cmd/quorum-sim -seed 7 -check
-go run ./cmd/quorum-sim -seed 83 -check -bugs stale-read
+go run ./cmd/quorum-sim -seed 133 -check -bugs stale-read
 go test -v -run 'PlantedBugs|PowerCutsWhileSnapshotting|IsolatedFollower' ./sim
 ```

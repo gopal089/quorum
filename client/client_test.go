@@ -179,7 +179,18 @@ func TestStatusAndLeader(t *testing.T) {
 	if leaders != 1 {
 		t.Fatalf("%d nodes report being leader", leaders)
 	}
-	got, err := c.Leader(ctx)
+	// The leader can change between two looks (on a busy machine an
+	// election timeout can run out), so compare with the current leader,
+	// looking again a few times if they differ.
+	var got client.NodeStatus
+	var err error
+	for range 20 {
+		leader = cluster.Leader()
+		if got, err = c.Leader(ctx); err == nil && got.ID == leader {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 	if err != nil || got.ID != leader {
 		t.Fatalf("Leader() = n%d, %v; want n%d", got.ID, err, leader)
 	}

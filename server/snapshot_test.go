@@ -7,6 +7,18 @@ import (
 	"time"
 )
 
+// heavyLoad gives a test cluster the timeouts a heavily loaded cluster
+// needs: an election timeout must be longer than a busy node takes to
+// answer a vote, which here (thousands of writes, often under the race
+// detector, which slows everything down several times) is far more than
+// the 75-150 ms the other tests use. With too short a timeout, an
+// overloaded leader steps down (CheckQuorum) and elections keep timing out
+// before the votes arrive.
+func heavyLoad(cfg *Config) {
+	cfg.TickInterval = 10 * time.Millisecond
+	cfg.ElectionTick = 40 // 400-800 ms
+}
+
 // writeMany runs n PUTs from 64 concurrent writers, so many share an fsync.
 // It stops at the first write that keeps failing and fails the test.
 func (c *testCluster) writeMany(n int, prefix string) {
@@ -53,7 +65,10 @@ feed:
 // log, in memory or on disk, grows past a few snapshots' worth.
 func TestLogStaysBounded(t *testing.T) {
 	const every = 100
-	c := newCluster(t, 3, func(cfg *Config) { cfg.SnapshotEvery = every })
+	c := newCluster(t, 3, func(cfg *Config) {
+		heavyLoad(cfg)
+		cfg.SnapshotEvery = every
+	})
 	var maxEntries, maxBytes float64
 	for round := range 10 {
 		c.writeMany(300, fmt.Sprintf("r%d-", round))
@@ -94,7 +109,10 @@ func TestFollowerCatchesUpFromSnapshot(t *testing.T) {
 	if testing.Short() {
 		t.Skip("writes 10,000 entries")
 	}
-	c := newCluster(t, 3, func(cfg *Config) { cfg.SnapshotEvery = 1000 })
+	c := newCluster(t, 3, func(cfg *Config) {
+		heavyLoad(cfg)
+		cfg.SnapshotEvery = 1000
+	})
 	c.do(put("before", "1"))
 	c.waitConverged()
 	lead := c.leader()
