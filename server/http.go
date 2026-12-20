@@ -37,11 +37,12 @@ const (
 //	DELETE /kv/{key}   remove the key                          -> 204
 //	GET    /kv/{key}   read the value                          -> 200 or 404
 //	GET    /status     this node's Raft status, as JSON        -> 200
+//	GET    /metrics    metrics in the Prometheus text format   -> 200
 //	GET    /healthz    liveness check                          -> 200
 //
-// Every /kv request (reads too, for now) goes through the Raft log and is
-// answered once its entry is committed and applied, so answers are
-// linearizable. A follower answers 307 with a Location on the leader (and
+// Every write goes through the Raft log and is answered once its entry is
+// committed and applied; reads are answered with ReadIndex (or through the
+// log, with Config.LogReads). Either way answers are linearizable. A follower answers 307 with a Location on the leader (and
 // the leader's ID in Quorum-Leader); with no leader known it answers 503.
 // 503 also means "retry": the request timed out or leadership changed
 // before it committed, so it may or may not have been applied, and
@@ -53,6 +54,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /kv/{key...}", s.handleWrite(kv.OpDelete))
 	mux.HandleFunc("GET /kv/{key...}", s.handleGet)
 	mux.HandleFunc("GET /status", s.handleStatus)
+	mux.HandleFunc("GET /metrics", s.handleMetrics)
 	mux.HandleFunc("GET /healthz", handleHealth)
 	return mux
 }

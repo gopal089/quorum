@@ -42,6 +42,15 @@ func (s *Server) run() {
 		s.drain()
 		out, err := s.rep.HandleReady(s.persister, s.sender)
 		s.answer(out.Responses)
+		if !out.Taken.IsEmpty() {
+			s.metrics.snapshotsTaken.Add(1)
+			s.log.Info("took a snapshot", "index", out.Taken.Index, "bytes", len(out.Taken.Data))
+		}
+		if !out.Installed.IsEmpty() {
+			s.metrics.snapshotsInstalled.Add(1)
+			s.log.Info("installed a snapshot from the leader", "index", out.Installed.Index, "bytes", len(out.Installed.Data))
+		}
+		s.metrics.walBytes.Store(s.storage.WALSize())
 		if err != nil {
 			s.log.Error("raft node stopped: it is not safe to continue", "err", err)
 			s.err = err
@@ -110,6 +119,11 @@ func (s *Server) afterReady() {
 	now := leadership{st.Role, st.Term, st.Lead}
 	if now == s.lastLeadership {
 		return
+	}
+	if st.Term > s.lastLeadership.term && st.Vote == s.cfg.ID {
+		// A node votes for itself in a newer term only when it starts an
+		// election (a one-node cluster wins it in the same step).
+		s.metrics.elections.Add(1)
 	}
 	prev := s.lastLeadership
 	s.lastLeadership = now

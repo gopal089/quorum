@@ -146,7 +146,8 @@ type Server struct {
 	nextTicket     replica.Ticket
 	lastLeadership leadership
 
-	status atomic.Pointer[raft.Status] // published by the loop for readers
+	status  atomic.Pointer[raft.Status] // published by the loop for readers
+	metrics metrics
 
 	closeOnce sync.Once
 	closeErr  error
@@ -267,6 +268,7 @@ func Open(cfg Config) (*Server, error) {
 	}
 	st := rep.Status()
 	s.status.Store(&st)
+	s.metrics.walBytes.Store(store.WALSize())
 	s.lastLeadership = leadership{st.Role, st.Term, st.Lead}
 	log.Info("raft node started", "term", st.Term, "vote", st.Vote, "snapshot", snap.Index,
 		"log_entries", len(entries), "commit", st.Commit, "cluster_size", len(cfg.Peers))
@@ -329,6 +331,7 @@ func (s *Server) Do(ctx context.Context, cmd kv.Command) (kv.Result, error) {
 	if err := cmd.Validate(); err != nil {
 		return kv.Result{}, err
 	}
+	start := time.Now()
 	p := &proposal{cmd: cmd, done: make(chan proposalResult, 1)}
 	select {
 	case s.propc <- p:
@@ -339,6 +342,13 @@ func (s *Server) Do(ctx context.Context, cmd kv.Command) (kv.Result, error) {
 	}
 	select {
 	case r := <-p.done:
+		if r.err == nil {
+			if cmd.Op == kv.OpGet {
+				s.metrics.reads.observe(time.Since(start))
+			} else {
+				s.metrics.proposals.observe(time.Since(start))
+			}
+		}
 		return r.res, r.err
 	case <-ctx.Done():
 		return kv.Result{}, fmt.Errorf("server: waiting for the request to commit: %w", ctx.Err())
