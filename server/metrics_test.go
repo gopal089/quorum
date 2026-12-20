@@ -75,7 +75,7 @@ func TestMetrics(t *testing.T) {
 		"quorum_applied_index":                              13,
 		"quorum_apply_lag":                                  0,
 		"quorum_snapshot_index":                             10,
-		"quorum_log_entries":                                3,
+		"quorum_log_entries":                                8, // 6-13: the 5 kept before the snapshot, and 11-13
 		`quorum_snapshots_total{source="taken"}`:            2,
 		"quorum_elections_total":                            1,
 		`quorum_snapshots_total{source="installed"}`:        0,

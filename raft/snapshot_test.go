@@ -49,8 +49,8 @@ func TestLogWithSnapshot(t *testing.T) {
 	}
 
 	l.compact(7)
-	if l.snapIndex != 7 || l.snapTerm != 3 || len(l.entries) != 1 || l.entries[0].Index != 8 {
-		t.Fatalf("after compact(7): snapshot %d@%d, entries %v", l.snapIndex, l.snapTerm, l.entries)
+	if l.offset != 7 || l.offsetTerm != 3 || len(l.entries) != 1 || l.entries[0].Index != 8 {
+		t.Fatalf("after compact(7): offset %d@%d, entries %v", l.offset, l.offsetTerm, l.entries)
 	}
 
 	for _, bad := range [][]Entry{entriesFrom(5, 2), entriesFrom(7, 2), entriesFrom(6, 1)} {
@@ -278,5 +278,51 @@ func TestRestartFromSnapshot(t *testing.T) {
 	if _, err := NewNode(Config{ID: 1, Peers: fivePeers, ElectionTick: 10, HeartbeatTick: 1, Rand: fixedRand{0},
 		Snapshot: snap, Entries: entriesFrom(12, 4)}); err == nil {
 		t.Error("NewNode accepted entries that do not follow the snapshot")
+	}
+}
+
+// TestKeepEntries: with KeepEntries, Compact keeps some entries the
+// snapshot covers, and a follower only that far behind catches up from the
+// log, without a snapshot.
+func TestKeepEntries(t *testing.T) {
+	c := newCluster(t, 3, 0)
+	for _, id := range c.ids {
+		n, err := NewNode(Config{ID: id, Peers: c.ids, ElectionTick: 10, HeartbeatTick: 1,
+			Rand: fixedRand{0}, KeepEntries: 5})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.nodes[id] = n
+	}
+	c.elect(1, all)
+	c.deliver(all)
+	cut := func(m Message) bool { return m.To != 3 && m.From != 3 }
+	for i := range 4 { // n3 misses 4 entries
+		c.propose(1, fmt.Sprintf("cmd-%d", i))
+	}
+	c.deliver(cut)
+	snap := c.compact(1)
+	if st := c.nodes[1].Status(); st.SnapshotIndex != 5 || st.FirstIndex != 1 {
+		t.Fatalf("after compacting with KeepEntries 5: %+v; want snapshot 5, log still from 1", st)
+	}
+	var snaps int
+	for range 5 {
+		c.tick(1, func(m Message) bool {
+			if m.Type == MsgSnap {
+				snaps++
+			}
+			return true
+		})
+	}
+	if snaps != 0 || c.nodes[3].Status().Commit != snap.Index {
+		t.Fatalf("n3 got %d snapshots and is at %+v; want it caught up from the kept log", snaps, c.nodes[3].Status())
+	}
+	for i := range 10 {
+		c.propose(1, fmt.Sprintf("more-%d", i))
+	}
+	c.deliver(all)
+	c.compact(1)
+	if st := c.nodes[1].Status(); st.SnapshotIndex != 15 || st.FirstIndex != 11 {
+		t.Fatalf("after another compaction: %+v; want snapshot 15, log from 11", st)
 	}
 }

@@ -253,8 +253,11 @@ type Status struct {
 	Applied   uint64 // lastApplied: highest entry handed out for applying
 	LastIndex uint64
 	LastTerm  uint64
-	// SnapshotIndex and SnapshotTerm describe the node's latest snapshot:
-	// the log holds only the entries after SnapshotIndex.
+	// SnapshotIndex and SnapshotTerm describe the node's latest snapshot.
 	SnapshotIndex uint64
 	SnapshotTerm  uint64
+	// FirstIndex is the first entry still in the in-memory log: entries
+	// before it have been discarded. It is at most SnapshotIndex+1 (see
+	// Config.KeepEntries).
+	FirstIndex uint64
 }

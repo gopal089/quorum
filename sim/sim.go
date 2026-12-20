@@ -94,6 +94,9 @@ type Stats struct {
 	Retries     int // requests resent after a timeout
 	Snapshots   int // snapshots nodes took of their own state
 	Installs    int // snapshots nodes installed from a leader
+	// SnapshotPowerCuts counts power cuts that hit while a node was saving
+	// a snapshot, its own or the leader's.
+	SnapshotPowerCuts int
 }
 
 type simNode struct {
@@ -414,6 +417,7 @@ func (s *Sim) boot(sn *simNode) error {
 			HeartbeatTick:    s.cfg.HeartbeatTick,
 			MaxEntriesPerMsg: s.cfg.MaxEntriesPerMsg,
 			Rand:             rand.New(rand.NewPCG(s.rng.Uint64(), s.rng.Uint64())),
+			KeepEntries:      s.cfg.KeepEntries,
 			PreVote:          !s.cfg.NoPreVote,
 			CheckQuorum:      !s.cfg.NoCheckQuorum,
 			Snapshot:         sn.disk.snap,
@@ -512,6 +516,7 @@ func (io *nodeIO) Save(hs raft.HardState, entries []raft.Entry) error {
 func (io *nodeIO) SaveSnapshot(snap raft.Snapshot) error {
 	s, sn := io.s, io.sn
 	if s.cfg.PowerCutRate > 0 && !s.calm() && s.rng.Float64() < s.cfg.PowerCutRate {
+		s.stats.SnapshotPowerCuts++
 		if s.rng.IntN(2) == 0 {
 			s.saveSnapshot(sn, snap)
 		}

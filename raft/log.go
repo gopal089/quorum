@@ -2,21 +2,23 @@ package raft
 
 import "fmt"
 
-// raftLog is a node's in-memory copy of the replicated log. Once the node
-// has a snapshot, the entries it covers (1..snapIndex) are gone: the log
-// holds only the entries after it. Entry i lives at entries[i-snapIndex-1].
+// raftLog is a node's in-memory copy of the replicated log. Entries up to
+// offset have been discarded (they are covered by a snapshot): the log
+// holds only the entries after it. Entry i lives at entries[i-offset-1].
+// The node's latest snapshot may cover more than offset: a node can keep
+// some entries its snapshot covers, for followers that are a little behind.
 //
 // It also remembers how much of the log has been handed to the caller for
 // saving, so Ready can return only the new entries.
 type raftLog struct {
-	// snapIndex and snapTerm are the last index and term covered by the
-	// node's snapshot (Raft section 7), or 0 and 0 with no snapshot.
-	snapIndex uint64
-	snapTerm  uint64
-	entries   []Entry
+	// offset and offsetTerm are the index and term of the last discarded
+	// entry (Raft section 7), or 0 and 0 if none has been.
+	offset     uint64
+	offsetTerm uint64
+	entries    []Entry
 	// stable is the highest index the caller has saved (via Ready and
 	// Advance). Entries after it are "unstable": not yet on disk. It is
-	// never below snapIndex.
+	// never below offset.
 	stable uint64
 }
 
@@ -35,14 +37,14 @@ func newRaftLog(snap Snapshot, saved []Entry) (*raftLog, error) {
 		}
 		prevTerm = e.Term
 	}
-	l := &raftLog{snapIndex: snap.Index, snapTerm: snap.Term, entries: append([]Entry(nil), saved...)}
+	l := &raftLog{offset: snap.Index, offsetTerm: snap.Term, entries: append([]Entry(nil), saved...)}
 	l.stable = l.lastIndex()
 	return l, nil
 }
 
 // lastIndex is the index of the last entry: the snapshot's last index if no
 // entries follow it, or 0 for an empty log with no snapshot.
-func (l *raftLog) lastIndex() uint64 { return l.snapIndex + uint64(len(l.entries)) }
+func (l *raftLog) lastIndex() uint64 { return l.offset + uint64(len(l.entries)) }
 
 // lastTerm is the term of the last entry (or of the snapshot), 0 if none.
 func (l *raftLog) lastTerm() uint64 { return l.term(l.lastIndex()) }
@@ -50,7 +52,7 @@ func (l *raftLog) lastTerm() uint64 { return l.term(l.lastIndex()) }
 // compacted reports whether entry i has been discarded into the snapshot,
 // so its term is no longer known. The snapshot's own last index is not
 // compacted in this sense: its term is kept.
-func (l *raftLog) compacted(i uint64) bool { return i < l.snapIndex }
+func (l *raftLog) compacted(i uint64) bool { return i < l.offset }
 
 // term returns the term of the entry at index i. Index 0 (before the first
 // entry) has term 0, and the snapshot's last index has the snapshot's term.
@@ -58,19 +60,19 @@ func (l *raftLog) compacted(i uint64) bool { return i < l.snapIndex }
 // callers check compacted first where that matters.
 func (l *raftLog) term(i uint64) uint64 {
 	switch {
-	case i == l.snapIndex:
-		return l.snapTerm
-	case i < l.snapIndex, i > l.lastIndex():
+	case i == l.offset:
+		return l.offsetTerm
+	case i < l.offset, i > l.lastIndex():
 		return 0
 	}
-	return l.entries[i-l.snapIndex-1].Term
+	return l.entries[i-l.offset-1].Term
 }
 
 // matchTerm reports whether the log has an entry at index i with term t.
 // Every log matches at index 0, the empty position before the first entry,
 // and at its snapshot's last index and term.
 func (l *raftLog) matchTerm(i, t uint64) bool {
-	return i >= l.snapIndex && i <= l.lastIndex() && l.term(i) == t
+	return i >= l.offset && i <= l.lastIndex() && l.term(i) == t
 }
 
 // isUpToDate reports whether a log ending at (lastIndex, lastTerm) is at
@@ -116,14 +118,14 @@ func (l *raftLog) maybeAppend(prev uint64, entries []Entry) uint64 {
 // truncateFrom deletes the entry at index i and every entry after it. i is
 // after the snapshot: snapshotted entries are committed and never conflict.
 func (l *raftLog) truncateFrom(i uint64) {
-	l.entries = l.entries[:i-l.snapIndex-1]
+	l.entries = l.entries[:i-l.offset-1]
 	l.stable = min(l.stable, i-1)
 }
 
 // firstIndexOfTerm returns the first index of the run of entries with term t
 // that ends at index i, not looking past the snapshot.
 func (l *raftLog) firstIndexOfTerm(i, t uint64) uint64 {
-	for i > l.snapIndex+1 && l.term(i-1) == t {
+	for i > l.offset+1 && l.term(i-1) == t {
 		i--
 	}
 	return i
@@ -132,7 +134,7 @@ func (l *raftLog) firstIndexOfTerm(i, t uint64) uint64 {
 // lastIndexOfTerm returns the highest index whose entry has term t, or 0 if
 // the log has no entry from term t (as far as it still knows).
 func (l *raftLog) lastIndexOfTerm(t uint64) uint64 {
-	for i := l.lastIndex(); i > 0 && i >= l.snapIndex; i-- {
+	for i := l.lastIndex(); i > 0 && i >= l.offset; i-- {
 		switch et := l.term(i); {
 		case et == t:
 			return i
@@ -148,18 +150,18 @@ func (l *raftLog) unstableEntries() []Entry {
 	if l.stable >= l.lastIndex() {
 		return nil
 	}
-	return append([]Entry(nil), l.entries[l.stable-l.snapIndex:]...)
+	return append([]Entry(nil), l.entries[l.stable-l.offset:]...)
 }
 
 // slice returns a copy of the entries with indexes in (lo, hi]. lo must not
 // be below the snapshot's last index.
 func (l *raftLog) slice(lo, hi uint64) []Entry {
-	lo = max(lo, l.snapIndex)
+	lo = max(lo, l.offset)
 	hi = min(hi, l.lastIndex())
 	if lo >= hi {
 		return nil
 	}
-	return append([]Entry(nil), l.entries[lo-l.snapIndex:hi-l.snapIndex]...)
+	return append([]Entry(nil), l.entries[lo-l.offset:hi-l.offset]...)
 }
 
 // stableTo records that the caller has saved every entry up to index i,
@@ -176,8 +178,8 @@ func (l *raftLog) stableTo(i, t uint64) {
 func (l *raftLog) compact(i uint64) {
 	t := l.term(i)
 	// Copy what remains, so the discarded entries' memory can be freed.
-	l.entries = append([]Entry(nil), l.entries[i-l.snapIndex:]...)
-	l.snapIndex, l.snapTerm = i, t
+	l.entries = append([]Entry(nil), l.entries[i-l.offset:]...)
+	l.offset, l.offsetTerm = i, t
 	l.stable = max(l.stable, i)
 }
 
@@ -194,6 +196,6 @@ func (l *raftLog) restore(snap Snapshot) {
 	}
 	// Rule 7: "Discard the entire log."
 	l.entries = nil
-	l.snapIndex, l.snapTerm = snap.Index, snap.Term
+	l.offset, l.offsetTerm = snap.Index, snap.Term
 	l.stable = snap.Index
 }

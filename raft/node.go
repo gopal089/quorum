@@ -32,6 +32,10 @@ type Config struct {
 	// starting an election (Raft section 5.2). Must be greater than
 	// HeartbeatTick.
 	ElectionTick int
+	// KeepEntries is how many entries before a snapshot Compact keeps in
+	// memory. A follower that is only that far behind then catches up from
+	// the log instead of needing the whole snapshot. Zero keeps none.
+	KeepEntries uint64
 	// HeartbeatTick is how many ticks a leader waits between AppendEntries
 	// rounds (heartbeats, which also carry any entries a follower is missing).
 	HeartbeatTick int
@@ -96,6 +100,7 @@ type Node struct {
 	electionTick  int
 	heartbeatTick int
 	maxMsgEntries int
+	keepEntries   uint64
 	preVote       bool
 	checkQuorum   bool
 	bugs          bugs.Set // planted bugs; zero in correct code
@@ -227,6 +232,7 @@ func NewNode(cfg Config) (*Node, error) {
 		electionTick:  cfg.ElectionTick,
 		heartbeatTick: cfg.HeartbeatTick,
 		maxMsgEntries: maxEntries,
+		keepEntries:   cfg.KeepEntries,
 		preVote:       cfg.PreVote,
 		checkQuorum:   cfg.CheckQuorum,
 		bugs:          cfg.Bugs,
@@ -555,8 +561,9 @@ func (n *Node) Status() Status {
 		LastIndex: n.log.lastIndex(),
 		LastTerm:  n.log.lastTerm(),
 
-		SnapshotIndex: n.log.snapIndex,
-		SnapshotTerm:  n.log.snapTerm,
+		SnapshotIndex: n.snapshot.Index,
+		SnapshotTerm:  n.snapshot.Term,
+		FirstIndex:    n.log.offset + 1,
 	}
 }
 
@@ -566,20 +573,23 @@ var ErrCompacted = errors.New("raft: index is already covered by the snapshot")
 
 // Compact records that data is the state machine's state after applying
 // every entry up to index, and discards those entries from the log (Raft
-// section 7). index must already be applied. It returns the new snapshot,
-// which the caller must save durably; raft keeps it too, to send to
-// followers that fall too far behind. Raft does not copy data, so the
-// caller must not change it afterwards.
+// section 7), except the last Config.KeepEntries of them. index must
+// already be applied. It returns the new snapshot, which the caller must
+// save durably; raft keeps it too, to send to followers that fall too far
+// behind. Raft does not copy data, so the caller must not change it
+// afterwards.
 func (n *Node) Compact(index uint64, data []byte) (Snapshot, error) {
-	if index <= n.log.snapIndex {
-		return Snapshot{}, fmt.Errorf("%w: compact to %d, snapshot is at %d", ErrCompacted, index, n.log.snapIndex)
+	if index <= n.snapshot.Index {
+		return Snapshot{}, fmt.Errorf("%w: compact to %d, snapshot is at %d", ErrCompacted, index, n.snapshot.Index)
 	}
 	if index > n.applied {
 		return Snapshot{}, fmt.Errorf("raft: cannot compact to %d: only %d entries are applied", index, n.applied)
 	}
 	snap := Snapshot{Index: index, Term: n.log.term(index), Data: data}
-	n.log.compact(index)
 	n.snapshot = snap
+	if keepFrom := index - min(index, n.keepEntries); keepFrom > n.log.offset {
+		n.log.compact(keepFrom)
+	}
 	return snap, nil
 }
 
@@ -771,7 +781,7 @@ func (n *Node) sendAppend(to uint64) {
 func (n *Node) sendSnapshot(to uint64, pr *progress) {
 	if pr.snapWait > 0 {
 		n.send(Message{
-			Type: MsgApp, To: to, PrevLogIndex: n.log.snapIndex, PrevLogTerm: n.log.snapTerm,
+			Type: MsgApp, To: to, PrevLogIndex: n.snapshot.Index, PrevLogTerm: n.snapshot.Term,
 			LeaderCommit: n.commit, Context: n.readSeq,
 		})
 		return

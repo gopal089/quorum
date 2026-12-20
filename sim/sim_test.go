@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/gopal089/quorum/checker"
 	"github.com/gopal089/quorum/internal/bugs"
 	"github.com/gopal089/quorum/raft"
 )
@@ -475,4 +477,70 @@ func TestIsolatedLeaderStepsDown(t *testing.T) {
 			}
 		}
 	}
+}
+
+// TestLogStaysBoundedInSim writes nonstop for thousands of ticks while
+// messages are lost and nodes crash, and checks on every tick that no
+// node's log, saved or in memory, grows past what snapshots allow.
+func TestLogStaysBoundedInSim(t *testing.T) {
+	const every, keep = 20, 10
+	for seed := int64(1); seed <= 5; seed++ {
+		s := mustNew(t, Config{Seed: seed, Clients: 5, OpRate: 1, DropRate: 0.05, CrashRate: 0.005,
+			SnapshotEvery: every, KeepEntries: keep})
+		var most uint64
+		for range 6000 {
+			s.Step()
+			for id := uint64(1); id <= 5; id++ {
+				onDisk := uint64(len(s.Log(id)))
+				inMemory := uint64(0)
+				if st, up := s.Status(id); up {
+					inMemory = st.LastIndex + 1 - st.FirstIndex
+				}
+				most = max(most, onDisk, inMemory)
+			}
+		}
+		last := uint64(0)
+		for id := uint64(1); id <= 5; id++ {
+			if st, up := s.Status(id); up {
+				last = max(last, st.LastIndex)
+			}
+		}
+		// A snapshot follows once every entries are applied; until then a
+		// node also holds the entries it kept and the ones not yet applied.
+		if bound := uint64(3*every + keep); most > bound || last < 10*bound {
+			t.Fatalf("seed %d: a log held %d entries (bound %d) while the cluster wrote %d", seed, most, bound, last)
+		}
+		if v := s.Violations(); len(v) > 0 {
+			t.Fatalf("seed %d: %v", seed, v[0])
+		}
+	}
+}
+
+// TestPowerCutsWhileSnapshotting snapshots after almost every entry while
+// power cuts are frequent, so many hit a node in the middle of saving a
+// snapshot, its own or one from the leader, either before the snapshot is
+// written or right after, before the rest of its state. Every node must
+// come back to a consistent state: no safety violation, the cluster
+// converges, and the clients' history is linearizable.
+func TestPowerCutsWhileSnapshotting(t *testing.T) {
+	cuts := 0
+	for seed := int64(1); seed <= 100; seed++ {
+		s := mustNew(t, Config{Seed: seed, Clients: 3, OpRate: 1, DropRate: 0.05, CrashRate: 0.01,
+			PowerCutRate: 0.1, SnapshotEvery: 3, KeepEntries: 1, CalmAt: 800})
+		s.Run(800)
+		if !s.RunUntil(s.Converged, 600) {
+			t.Fatalf("seed %d: did not converge after the chaos stopped\nreplay: %s", seed, replayHint(s.Config(), s.Now()))
+		}
+		if v := s.Violations(); len(v) > 0 {
+			t.Fatalf("seed %d: %v\nreplay: %s", seed, v[0], replayHint(s.Config(), s.Now()))
+		}
+		if r := checker.Check(s.History(), time.Minute); !r.Linearizable {
+			t.Fatalf("seed %d: history not linearizable on keys %v", seed, r.BadKeys)
+		}
+		cuts += s.Stats().SnapshotPowerCuts
+	}
+	if cuts < 100 {
+		t.Fatalf("only %d power cuts hit a snapshot being saved; the test shows little", cuts)
+	}
+	t.Logf("%d power cuts hit nodes while they saved a snapshot; every node recovered", cuts)
 }

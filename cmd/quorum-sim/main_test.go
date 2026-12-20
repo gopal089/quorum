@@ -82,12 +82,12 @@ func TestCheckPasses(t *testing.T) {
 // checks still pass, but Porcupine catches the stale read.
 func TestCheckCatchesStaleReads(t *testing.T) {
 	viz := filepath.Join(t.TempDir(), "viz.html")
-	out, err := runSim(t, "-seed", "47", "-check", "-bugs", "stale-read", "-viz", viz)
+	out, err := runSim(t, "-seed", "83", "-check", "-bugs", "stale-read", "-viz", viz)
 	if !errors.Is(err, errFail) {
 		t.Fatalf("-check with a planted stale-read bug = %v, want a failure\n%s", err, out)
 	}
 	for _, want := range []string{"Planted bug: stale-read", "Linearizability (Porcupine): FAIL", "on key", viz,
-		"RESULT: FAIL (seed 47)", "-bugs stale-read"} {
+		"RESULT: FAIL (seed 83)", "-bugs stale-read"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output has no %q:\n%s", want, out)
 		}

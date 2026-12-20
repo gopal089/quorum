@@ -72,7 +72,7 @@ func (s *Server) writeMetrics(w io.Writer) {
 	gauge("quorum_applied_index", "Highest log index applied to the key-value store.", float64(st.Applied))
 	gauge("quorum_apply_lag", "Committed entries not yet applied (commit index minus applied index).",
 		float64(st.Commit-min(st.Applied, st.Commit)))
-	gauge("quorum_log_entries", "Entries in the Raft log after the latest snapshot.", float64(st.LastIndex-st.SnapshotIndex))
+	gauge("quorum_log_entries", "Entries in the in-memory Raft log (some may also be in the snapshot).", float64(st.LastIndex+1-st.FirstIndex))
 	gauge("quorum_log_bytes", "Size of the write-ahead log file in bytes.", float64(m.walBytes.Load()))
 	gauge("quorum_snapshot_index", "Last log index covered by the latest snapshot.", float64(st.SnapshotIndex))
 	fmt.Fprintf(w, "# HELP quorum_snapshots_total Snapshots this node took of its own state, or installed from the leader.\n")

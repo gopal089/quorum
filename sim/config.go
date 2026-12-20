@@ -92,6 +92,9 @@ type Config struct {
 	// the log entries it covers every that many applied entries. Zero means
 	// never.
 	SnapshotEvery uint64
+	// KeepEntries is how many entries before a snapshot a node keeps in
+	// memory (raft.Config.KeepEntries).
+	KeepEntries uint64
 	// LogReads sends GETs through the log instead of answering them with
 	// ReadIndex.
 	LogReads bool
@@ -234,6 +237,7 @@ func (c *Config) RegisterFlags(fs *flag.FlagSet) {
 	fs.Float64Var(&c.ClientCrashRate, "client-crash-rate", c.ClientCrashRate, "chance a leader crashes right after taking a client's write")
 	fs.IntVar(&c.CalmAt, "calm-at", c.CalmAt, "tick at which the chaos stops and crashed nodes restart (0 = never)")
 	fs.Uint64Var(&c.SnapshotEvery, "snapshot-every", c.SnapshotEvery, "each node snapshots its state every N applied entries (0 = never)")
+	fs.Uint64Var(&c.KeepEntries, "keep-entries", c.KeepEntries, "entries before a snapshot each node keeps in memory")
 	fs.BoolVar(&c.LogReads, "log-reads", c.LogReads, "send reads through the log instead of using ReadIndex")
 	fs.BoolVar(&c.NoPreVote, "no-prevote", c.NoPreVote, "turn off PreVote")
 	fs.BoolVar(&c.NoCheckQuorum, "no-check-quorum", c.NoCheckQuorum, "turn off CheckQuorum")
@@ -272,6 +276,7 @@ func (c Config) Args() []string {
 		"-client-crash-rate", f(c.ClientCrashRate),
 		"-calm-at", i(c.CalmAt),
 		"-snapshot-every", strconv.FormatUint(c.SnapshotEvery, 10),
+		"-keep-entries", strconv.FormatUint(c.KeepEntries, 10),
 	}
 	for _, b := range []struct {
 		on   bool

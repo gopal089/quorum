@@ -103,6 +103,10 @@ type Config struct {
 	// which the log entries it covers are discarded. Zero means
 	// DefaultSnapshotEvery.
 	SnapshotEvery uint64
+	// SnapshotKeep is how many entries before a snapshot stay in memory,
+	// so a follower a little behind catches up from the log rather than
+	// needing the whole snapshot. Zero means SnapshotEvery.
+	SnapshotKeep uint64
 	// LogReads sends GETs through the Raft log like writes, instead of
 	// answering them with ReadIndex. For comparing the two.
 	LogReads bool
@@ -216,6 +220,7 @@ func Open(cfg Config) (*Server, error) {
 			HeartbeatTick:    cfg.HeartbeatTick,
 			MaxEntriesPerMsg: cfg.MaxEntriesPerMsg,
 			Rand:             rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64())),
+			KeepEntries:      cfg.SnapshotKeep,
 			PreVote:          !cfg.DisablePreVote,
 			CheckQuorum:      !cfg.DisableCheckQuorum,
 			Snapshot:         snap,
@@ -310,6 +315,9 @@ func (c Config) withDefaults() (Config, error) {
 	}
 	if c.SnapshotEvery == 0 {
 		c.SnapshotEvery = DefaultSnapshotEvery
+	}
+	if c.SnapshotKeep == 0 {
+		c.SnapshotKeep = c.SnapshotEvery
 	}
 	if c.Logger == nil {
 		c.Logger = slog.New(slog.DiscardHandler)
