@@ -20,6 +20,9 @@ type cluster struct {
 	snapshots  map[uint64]Snapshot    // the snapshot each node's state machine started from
 	reads      map[uint64][]ReadState // ReadIndex requests each node made ready
 	queue      []Message
+	// preVote and checkQuorum switch those features on for nodes booted
+	// from now on.
+	preVote, checkQuorum bool
 }
 
 type testDisk struct {
@@ -75,7 +78,7 @@ func (c *cluster) boot(id uint64) {
 	d := c.disks[id]
 	n, err := NewNode(Config{
 		ID: id, Peers: c.ids, ElectionTick: 10, HeartbeatTick: 1,
-		MaxEntriesPerMsg: c.maxEntries, Rand: fixedRand{0},
+		MaxEntriesPerMsg: c.maxEntries, Rand: fixedRand{0}, PreVote: c.preVote, CheckQuorum: c.checkQuorum,
 		Snapshot: d.snap, HardState: d.hs, Entries: slices.Clone(d.entries),
 	})
 	if err != nil {

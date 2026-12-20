@@ -74,6 +74,9 @@ func (c *checkingSender) Send(msgs []raft.Message) {
 	for _, m := range msgs {
 		kind, problem := m.Type.String(), ""
 		switch {
+		case m.Type == raft.MsgPreVote || m.Type == raft.MsgPreVoteResp:
+			// A pre-vote promises nothing: it speaks of the next term
+			// without moving to it, and changes no saved state.
 		case m.Term > hs.Term:
 			problem = fmt.Sprintf("it carries term %d, but the saved term is %d", m.Term, hs.Term)
 		case m.Type == raft.MsgVote && (hs.Vote != m.From || hs.Term != m.Term):

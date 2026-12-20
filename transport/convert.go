@@ -43,7 +43,7 @@ func toPB(m raft.Message) *raftpb.Message {
 func fromPB(pm *raftpb.Message) (raft.Message, error) {
 	t := raft.MessageType(pm.GetType())
 	switch t {
-	case raft.MsgVote, raft.MsgVoteResp, raft.MsgApp, raft.MsgAppResp, raft.MsgSnap:
+	case raft.MsgVote, raft.MsgVoteResp, raft.MsgApp, raft.MsgAppResp, raft.MsgSnap, raft.MsgPreVote, raft.MsgPreVoteResp:
 	default:
 		return raft.Message{}, fmt.Errorf("transport: unknown message type %d", pm.GetType())
 	}

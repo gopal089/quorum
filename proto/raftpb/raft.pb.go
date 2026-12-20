@@ -31,12 +31,14 @@ const (
 type MessageType int32
 
 const (
-	MessageType_MESSAGE_TYPE_UNSPECIFIED     MessageType = 0
-	MessageType_MESSAGE_TYPE_VOTE            MessageType = 1 // RequestVote
-	MessageType_MESSAGE_TYPE_VOTE_RESPONSE   MessageType = 2 // RequestVote response
-	MessageType_MESSAGE_TYPE_APPEND          MessageType = 3 // AppendEntries (also the heartbeat)
-	MessageType_MESSAGE_TYPE_APPEND_RESPONSE MessageType = 4 // AppendEntries response
-	MessageType_MESSAGE_TYPE_SNAPSHOT        MessageType = 5 // InstallSnapshot
+	MessageType_MESSAGE_TYPE_UNSPECIFIED       MessageType = 0
+	MessageType_MESSAGE_TYPE_VOTE              MessageType = 1 // RequestVote
+	MessageType_MESSAGE_TYPE_VOTE_RESPONSE     MessageType = 2 // RequestVote response
+	MessageType_MESSAGE_TYPE_APPEND            MessageType = 3 // AppendEntries (also the heartbeat)
+	MessageType_MESSAGE_TYPE_APPEND_RESPONSE   MessageType = 4 // AppendEntries response
+	MessageType_MESSAGE_TYPE_SNAPSHOT          MessageType = 5 // InstallSnapshot
+	MessageType_MESSAGE_TYPE_PRE_VOTE          MessageType = 6 // PreVote
+	MessageType_MESSAGE_TYPE_PRE_VOTE_RESPONSE MessageType = 7 // PreVote response
 )
 
 // Enum value maps for MessageType.
@@ -48,14 +50,18 @@ var (
 		3: "MESSAGE_TYPE_APPEND",
 		4: "MESSAGE_TYPE_APPEND_RESPONSE",
 		5: "MESSAGE_TYPE_SNAPSHOT",
+		6: "MESSAGE_TYPE_PRE_VOTE",
+		7: "MESSAGE_TYPE_PRE_VOTE_RESPONSE",
 	}
 	MessageType_value = map[string]int32{
-		"MESSAGE_TYPE_UNSPECIFIED":     0,
-		"MESSAGE_TYPE_VOTE":            1,
-		"MESSAGE_TYPE_VOTE_RESPONSE":   2,
-		"MESSAGE_TYPE_APPEND":          3,
-		"MESSAGE_TYPE_APPEND_RESPONSE": 4,
-		"MESSAGE_TYPE_SNAPSHOT":        5,
+		"MESSAGE_TYPE_UNSPECIFIED":       0,
+		"MESSAGE_TYPE_VOTE":              1,
+		"MESSAGE_TYPE_VOTE_RESPONSE":     2,
+		"MESSAGE_TYPE_APPEND":            3,
+		"MESSAGE_TYPE_APPEND_RESPONSE":   4,
+		"MESSAGE_TYPE_SNAPSHOT":          5,
+		"MESSAGE_TYPE_PRE_VOTE":          6,
+		"MESSAGE_TYPE_PRE_VOTE_RESPONSE": 7,
 	}
 )
 
@@ -589,14 +595,16 @@ const file_proto_raft_proto_rawDesc = "" +
 	"\rconflict_term\x18\x0e \x01(\x04R\fconflictTerm\x12%\n" +
 	"\x0econflict_index\x18\x0f \x01(\x04R\rconflictIndex\x124\n" +
 	"\bsnapshot\x18\x10 \x01(\v2\x18.quorum.raft.v1.SnapshotR\bsnapshot\x12\x18\n" +
-	"\acontext\x18\x11 \x01(\x04R\acontext*\xb8\x01\n" +
+	"\acontext\x18\x11 \x01(\x04R\acontext*\xf7\x01\n" +
 	"\vMessageType\x12\x1c\n" +
 	"\x18MESSAGE_TYPE_UNSPECIFIED\x10\x00\x12\x15\n" +
 	"\x11MESSAGE_TYPE_VOTE\x10\x01\x12\x1e\n" +
 	"\x1aMESSAGE_TYPE_VOTE_RESPONSE\x10\x02\x12\x17\n" +
 	"\x13MESSAGE_TYPE_APPEND\x10\x03\x12 \n" +
 	"\x1cMESSAGE_TYPE_APPEND_RESPONSE\x10\x04\x12\x19\n" +
-	"\x15MESSAGE_TYPE_SNAPSHOT\x10\x052\x80\x01\n" +
+	"\x15MESSAGE_TYPE_SNAPSHOT\x10\x05\x12\x19\n" +
+	"\x15MESSAGE_TYPE_PRE_VOTE\x10\x06\x12\"\n" +
+	"\x1eMESSAGE_TYPE_PRE_VOTE_RESPONSE\x10\a2\x80\x01\n" +
 	"\x04Raft\x122\n" +
 	"\x04Send\x12\x15.quorum.raft.v1.Batch\x1a\x13.quorum.raft.v1.Ack\x12D\n" +
 	"\fSendSnapshot\x12\x1d.quorum.raft.v1.SnapshotChunk\x1a\x13.quorum.raft.v1.Ack(\x01B0Z.github.com/gopal089/quorum/proto/raftpb;raftpbb\x06proto3"

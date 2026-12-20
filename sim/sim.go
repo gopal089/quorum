@@ -414,6 +414,8 @@ func (s *Sim) boot(sn *simNode) error {
 			HeartbeatTick:    s.cfg.HeartbeatTick,
 			MaxEntriesPerMsg: s.cfg.MaxEntriesPerMsg,
 			Rand:             rand.New(rand.NewPCG(s.rng.Uint64(), s.rng.Uint64())),
+			PreVote:          !s.cfg.NoPreVote,
+			CheckQuorum:      !s.cfg.NoCheckQuorum,
 			Snapshot:         sn.disk.snap,
 			HardState:        sn.disk.hardState,
 			Entries:          slices.Clone(sn.disk.entries),

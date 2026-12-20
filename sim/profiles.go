@@ -11,6 +11,8 @@ package sim
 func ChaosConfig(seed int64) Config {
 	return Config{
 		Seed:             seed,
+		NoPreVote:        classic(seed),
+		NoCheckQuorum:    classic(seed),
 		DropRate:         0.2,
 		MinDelay:         1,
 		MaxDelay:         6,
@@ -54,6 +56,8 @@ func LeaderChurnConfig(seed int64) Config {
 func CheckConfig(seed int64) Config {
 	return Config{
 		Seed:             seed,
+		NoPreVote:        classic(seed),
+		NoCheckQuorum:    classic(seed),
 		DropRate:         0.05,
 		MinDelay:         1,
 		MaxDelay:         4,
@@ -74,6 +78,13 @@ func CheckConfig(seed int64) Config {
 		SnapshotEvery:    16,
 	}
 }
+
+// classic reports whether a profile runs seed with PreVote and CheckQuorum
+// switched off. Half the seeds run each way, so both are tested: with
+// them, the setup the server uses; without them, more elections, more
+// conflicting logs to repair and longer-lived cut-off leaders, the
+// situations that hidden bugs need.
+func classic(seed int64) bool { return seed%2 == 1 }
 
 // CheckTicks is how long a CheckConfig run lasts.
 const CheckTicks = 600

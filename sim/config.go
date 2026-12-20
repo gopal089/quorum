@@ -95,6 +95,10 @@ type Config struct {
 	// LogReads sends GETs through the log instead of answering them with
 	// ReadIndex.
 	LogReads bool
+	// NoPreVote and NoCheckQuorum turn off those Raft features, which are
+	// on by default.
+	NoPreVote     bool
+	NoCheckQuorum bool
 
 	// Bugs switches on planted bugs in every node, for tests that check the
 	// suite catches them. Zero in normal runs.
@@ -231,6 +235,8 @@ func (c *Config) RegisterFlags(fs *flag.FlagSet) {
 	fs.IntVar(&c.CalmAt, "calm-at", c.CalmAt, "tick at which the chaos stops and crashed nodes restart (0 = never)")
 	fs.Uint64Var(&c.SnapshotEvery, "snapshot-every", c.SnapshotEvery, "each node snapshots its state every N applied entries (0 = never)")
 	fs.BoolVar(&c.LogReads, "log-reads", c.LogReads, "send reads through the log instead of using ReadIndex")
+	fs.BoolVar(&c.NoPreVote, "no-prevote", c.NoPreVote, "turn off PreVote")
+	fs.BoolVar(&c.NoCheckQuorum, "no-check-quorum", c.NoCheckQuorum, "turn off CheckQuorum")
 	fs.Var(bugsFlag{&c.Bugs}, "bugs", "planted bugs to switch on, comma-separated (for testing the tests)")
 }
 
@@ -267,8 +273,13 @@ func (c Config) Args() []string {
 		"-calm-at", i(c.CalmAt),
 		"-snapshot-every", strconv.FormatUint(c.SnapshotEvery, 10),
 	}
-	if c.LogReads {
-		args = append(args, "-log-reads")
+	for _, b := range []struct {
+		on   bool
+		flag string
+	}{{c.LogReads, "-log-reads"}, {c.NoPreVote, "-no-prevote"}, {c.NoCheckQuorum, "-no-check-quorum"}} {
+		if b.on {
+			args = append(args, b.flag)
+		}
 	}
 	if c.Bugs != 0 {
 		args = append(args, "-bugs", c.Bugs.String())

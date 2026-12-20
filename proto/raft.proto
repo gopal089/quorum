@@ -52,6 +52,8 @@ enum MessageType {
   MESSAGE_TYPE_APPEND = 3;           // AppendEntries (also the heartbeat)
   MESSAGE_TYPE_APPEND_RESPONSE = 4;  // AppendEntries response
   MESSAGE_TYPE_SNAPSHOT = 5;         // InstallSnapshot
+  MESSAGE_TYPE_PRE_VOTE = 6;         // PreVote
+  MESSAGE_TYPE_PRE_VOTE_RESPONSE = 7; // PreVote response
 }
 
 // Entry matches raft.Entry.

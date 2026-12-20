@@ -106,6 +106,10 @@ type Config struct {
 	// LogReads sends GETs through the Raft log like writes, instead of
 	// answering them with ReadIndex. For comparing the two.
 	LogReads bool
+	// DisablePreVote and DisableCheckQuorum turn off those Raft features,
+	// which are on by default (see raft.Config).
+	DisablePreVote     bool
+	DisableCheckQuorum bool
 
 	// Logger receives the node's logs. Nil discards them.
 	Logger *slog.Logger
@@ -211,6 +215,8 @@ func Open(cfg Config) (*Server, error) {
 			HeartbeatTick:    cfg.HeartbeatTick,
 			MaxEntriesPerMsg: cfg.MaxEntriesPerMsg,
 			Rand:             rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64())),
+			PreVote:          !cfg.DisablePreVote,
+			CheckQuorum:      !cfg.DisableCheckQuorum,
 			Snapshot:         snap,
 			HardState:        hs,
 			Entries:          entries,

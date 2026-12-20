@@ -56,7 +56,7 @@ func TestProtoMatchesRaftTypes(t *testing.T) {
 	if pbFields, goFields := (&raftpb.Snapshot{}).ProtoReflect().Descriptor().Fields().Len(), reflect.TypeFor[raft.Snapshot]().NumField(); pbFields != goFields {
 		t.Fatalf("raftpb.Snapshot has %d fields, raft.Snapshot has %d", pbFields, goFields)
 	}
-	for _, typ := range []raft.MessageType{raft.MsgVote, raft.MsgVoteResp, raft.MsgApp, raft.MsgAppResp, raft.MsgSnap} {
+	for _, typ := range []raft.MessageType{raft.MsgVote, raft.MsgVoteResp, raft.MsgApp, raft.MsgAppResp, raft.MsgSnap, raft.MsgPreVote, raft.MsgPreVoteResp} {
 		if got := raftpb.MessageType(typ).String(); got == "" || got == raftpb.MessageType_MESSAGE_TYPE_UNSPECIFIED.String() {
 			t.Fatalf("raft message type %v has no protobuf counterpart", typ)
 		}

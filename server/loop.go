@@ -120,6 +120,10 @@ func (s *Server) afterReady() {
 		// Logged once per run of failed elections, not on every retry, so
 		// a node cut off from the majority does not flood the log.
 		s.log.Info("heard from no leader in time; starting an election", "term", st.Term)
+	case st.Role == raft.PreCandidate && prev.role == raft.Follower:
+		s.log.Info("heard from no leader in time; asking whether an election could be won (pre-vote)", "term", st.Term)
+	case prev.role == raft.Leader && st.Term == prev.term:
+		s.log.Warn("stepping down: no word from a majority of the cluster for an election timeout", "term", st.Term)
 	case st.Lead != raft.None && st.Lead != prev.lead:
 		s.log.Info("following", "leader", fmt.Sprintf("n%d", st.Lead), "term", st.Term)
 	}

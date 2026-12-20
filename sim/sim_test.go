@@ -189,36 +189,63 @@ func TestSameSeedSameRun(t *testing.T) {
 	}
 }
 
+// TestNoLeaderWithoutMajority crashes three of five nodes. The two
+// survivors keep trying but never elect anyone. Without PreVote each try is
+// an election in a new term; with PreVote they only ever ask, find no
+// majority willing, and stay in their term.
 func TestNoLeaderWithoutMajority(t *testing.T) {
-	s := mustNew(t, Config{Seed: 7})
-	if !s.RunUntil(func() bool { _, _, ok := s.Leader(); return ok }, electionBound) {
-		t.Fatal("no first leader")
-	}
-	leader, _, _ := s.Leader()
-	s.Crash(leader)
-	crashed := 1
-	for id := uint64(1); crashed < 3; id++ {
-		if id != leader {
-			s.Crash(id)
-			crashed++
+	for _, noPreVote := range []bool{true, false} {
+		s := mustNew(t, Config{Seed: 7, NoPreVote: noPreVote})
+		if !s.RunUntil(func() bool { _, _, ok := s.Leader(); return ok }, electionBound) {
+			t.Fatal("no first leader")
 		}
-	}
-	mark := len(s.Events())
-	s.Run(500)
-	if _, _, ok := s.Leader(); ok {
-		t.Fatal("a leader was elected with only 2 of 5 nodes running")
-	}
-	campaigns := 0
-	for _, e := range s.Events()[mark:] {
-		if e.Kind == EvLeader {
-			t.Fatalf("leader elected without a majority: %v", e)
+		leader, term, _ := s.Leader()
+		s.Crash(leader)
+		var survivors []uint64
+		crashed := 1
+		for id := uint64(1); id <= 5; id++ {
+			if id != leader && crashed < 3 {
+				s.Crash(id)
+				crashed++
+			} else if id != leader {
+				survivors = append(survivors, id)
+			}
 		}
-		if e.Kind == EvCampaign {
-			campaigns++
+		mark := len(s.Events())
+		preCandidates := 0
+		for range 500 {
+			s.Step()
+			for _, id := range survivors {
+				if st, _ := s.Status(id); st.Role == raft.PreCandidate {
+					preCandidates++
+				}
+			}
 		}
-	}
-	if campaigns == 0 {
-		t.Fatal("the two survivors never even tried to elect a leader")
+		if _, _, ok := s.Leader(); ok {
+			t.Fatal("a leader was elected with only 2 of 5 nodes running")
+		}
+		campaigns := 0
+		for _, e := range s.Events()[mark:] {
+			if e.Kind == EvLeader {
+				t.Fatalf("leader elected without a majority: %v", e)
+			}
+			if e.Kind == EvCampaign {
+				campaigns++
+			}
+		}
+		if noPreVote && campaigns == 0 {
+			t.Fatal("without PreVote, the two survivors never even tried to elect a leader")
+		}
+		if !noPreVote {
+			for _, id := range survivors {
+				if st, _ := s.Status(id); st.Term != term {
+					t.Fatalf("with PreVote, n%d moved from term %d to %d without a majority", id, term, st.Term)
+				}
+			}
+			if campaigns != 0 || preCandidates == 0 {
+				t.Fatalf("with PreVote: %d elections, %d pre-candidate ticks; want only pre-votes", campaigns, preCandidates)
+			}
+		}
 	}
 }
 
@@ -385,5 +412,67 @@ func TestTimeoutIsUnknownOutcome(t *testing.T) {
 	}
 	if len(gaveUp) == 0 || s.Stats().OpsUnknown != len(gaveUp) {
 		t.Fatalf("gave up on %q, stats say %d", gaveUp, s.Stats().OpsUnknown)
+	}
+}
+
+// TestIsolatedFollowerRejoinsQuietly: with PreVote, a follower cut off for a
+// long time does not raise its term, so when it comes back the leader keeps
+// its job and the cluster's term does not move. Without PreVote, it comes
+// back with a higher term and forces a new election.
+func TestIsolatedFollowerRejoinsQuietly(t *testing.T) {
+	for _, noPreVote := range []bool{false, true} {
+		disrupted := 0
+		for seed := int64(1); seed <= 20; seed++ {
+			s := mustNew(t, Config{Seed: seed, NoPreVote: noPreVote, NoCheckQuorum: noPreVote})
+			if !s.RunUntil(func() bool { _, _, ok := s.Leader(); return ok }, electionBound) {
+				t.Fatalf("seed %d: no leader", seed)
+			}
+			s.Run(20)
+			leader, term, _ := s.Leader()
+			follower := leader%5 + 1
+			s.Isolate(follower, 200) // twenty election timeouts
+			s.Run(200)
+			st, _ := s.Status(follower)
+			if !noPreVote && st.Term != term {
+				t.Fatalf("seed %d: with PreVote the isolated n%d moved from term %d to %d", seed, follower, term, st.Term)
+			}
+			s.Run(50) // healed
+			now, nowTerm, ok := s.Leader()
+			if !ok {
+				t.Fatalf("seed %d: no leader after healing", seed)
+			}
+			if now != leader || nowTerm != term {
+				disrupted++
+				if !noPreVote {
+					t.Fatalf("seed %d: with PreVote, healing changed the leader from n%d (term %d) to n%d (term %d)",
+						seed, leader, term, now, nowTerm)
+				}
+			}
+		}
+		if noPreVote && disrupted < 15 {
+			t.Fatalf("without PreVote only %d of 20 rejoins disrupted the leader; the test shows nothing", disrupted)
+		}
+	}
+}
+
+// TestIsolatedLeaderStepsDown: with CheckQuorum, a leader cut off from
+// everyone steps down within two election timeouts, while the others elect
+// a new leader. Without it, it believes it leads until it hears otherwise.
+func TestIsolatedLeaderStepsDown(t *testing.T) {
+	for seed := int64(1); seed <= 20; seed++ {
+		for _, noCheck := range []bool{false, true} {
+			s := mustNew(t, Config{Seed: seed, NoCheckQuorum: noCheck})
+			if !s.RunUntil(func() bool { _, _, ok := s.Leader(); return ok }, electionBound) {
+				t.Fatalf("seed %d: no leader", seed)
+			}
+			leader, _, _ := s.Leader()
+			s.Isolate(leader, 100)
+			s.Run(2 * s.Config().ElectionTick)
+			st, _ := s.Status(leader)
+			if stillLeads := st.Role == raft.Leader; stillLeads != noCheck {
+				t.Fatalf("seed %d, CheckQuorum %v: two election timeouts after being cut off, n%d is %v",
+					seed, !noCheck, leader, st.Role)
+			}
+		}
 	}
 }

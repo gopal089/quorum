@@ -163,6 +163,20 @@ func (s *Sim) updatePartition() {
 	s.record(Event{Kind: EvPartition, Detail: fmt.Sprintf("%s (for %d ticks)", desc, d)})
 }
 
+// Isolate cuts node id off from every other node for the given number of
+// ticks, replacing any partition in effect. Clients can still reach it.
+func (s *Sim) Isolate(id uint64, ticks int) {
+	blocked := make(map[link]bool)
+	for other := uint64(1); other <= uint64(s.cfg.Nodes); other++ {
+		if other != id {
+			blocked[link{id, other}], blocked[link{other, id}] = true, true
+		}
+	}
+	s.part = &partition{until: s.now + ticks, blocked: blocked}
+	s.stats.Partitions++
+	s.record(Event{Kind: EvPartition, Detail: fmt.Sprintf("n%d is cut off from every other node (for %d ticks)", id, ticks)})
+}
+
 // Partitioned reports whether a network partition is in effect.
 func (s *Sim) Partitioned() bool { return s.part != nil }
 

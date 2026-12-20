@@ -363,11 +363,13 @@ func TestSafetyUnderChaos(t *testing.T) {
 			reportByProperty(t, failures, seeds)
 			t.Logf("%d seeds (%d to %d): %s", seeds, first, first+int64(seeds)-1, totals)
 			// Make sure the runs were actually hard: competing candidates,
-			// conflicting entries to repair, and clients at work. (These
-			// profiles are so harsh that clients finish only about ten
-			// operations a run; the check profile is the one that stresses
-			// linearizability.)
-			if totals.contested < seeds/2 || totals.Truncated < seeds/2 || totals.Ops < seeds*5 || totals.Installs < seeds/2 {
+			// conflicting entries to repair, snapshots to install, and
+			// clients at work. (These profiles are so harsh that clients
+			// finish only about ten operations a run; the check profile is
+			// the one that stresses linearizability. Conflicting entries
+			// are rarer since reads stopped going into the log and PreVote
+			// stopped needless elections.)
+			if totals.contested < seeds/2 || totals.Truncated < seeds/4 || totals.Ops < seeds*5 || totals.Installs < seeds/2 {
 				t.Fatalf("the %s settings are too gentle to prove anything: %s", name, totals)
 			}
 		})

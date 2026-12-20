@@ -242,9 +242,11 @@ func (s *Sim) recordRoleChange(sn *simNode, before, after raft.Status, cause *ra
 		s.checkLeaderCompleteness(sn, after.Term)
 	}
 
-	if before.Role != raft.Follower && after.Role == raft.Follower {
+	if (before.Role == raft.Leader || before.Role == raft.Candidate) && after.Role == raft.Follower {
 		var why string
 		switch {
+		case before.Role == raft.Leader && after.Term == before.Term && after.Lead == raft.None:
+			why = "it has not heard from a majority of the cluster for an election timeout (CheckQuorum)"
 		case after.Term > before.Term && cause != nil:
 			why = fmt.Sprintf("n%d is already in term %d (it was in term %d)", cause.From, after.Term, before.Term)
 		case after.Term > before.Term:

@@ -18,6 +18,10 @@ const (
 	// Leader handles client requests and sends heartbeats to keep its
 	// followers from starting elections.
 	Leader
+	// PreCandidate is a node asking whether it could win an election
+	// before it starts one (PreVote, Ongaro's thesis section 9.6). Its term
+	// has not changed yet.
+	PreCandidate
 )
 
 // String returns "follower", "candidate" or "leader".
@@ -29,6 +33,8 @@ func (r Role) String() string {
 		return "candidate"
 	case Leader:
 		return "leader"
+	case PreCandidate:
+		return "pre-candidate"
 	default:
 		return fmt.Sprintf("Role(%d)", uint8(r))
 	}
@@ -52,6 +58,12 @@ const (
 	// leader has already discarded. The follower answers with a MsgAppResp
 	// whose Index is the snapshot's last included index.
 	MsgSnap
+	// MsgPreVote asks "would you vote for me?" before an election (PreVote,
+	// Ongaro's thesis section 9.6). Its Term is the term the sender would
+	// campaign in; neither side changes its own term or vote.
+	MsgPreVote
+	// MsgPreVoteResp answers a MsgPreVote.
+	MsgPreVoteResp
 )
 
 // String returns the RPC name, such as "RequestVote".
@@ -67,6 +79,10 @@ func (t MessageType) String() string {
 		return "AppendEntriesResponse"
 	case MsgSnap:
 		return "InstallSnapshot"
+	case MsgPreVote:
+		return "PreVote"
+	case MsgPreVoteResp:
+		return "PreVoteResponse"
 	default:
 		return fmt.Sprintf("MessageType(%d)", uint8(t))
 	}
@@ -129,9 +145,9 @@ type Message struct {
 func (m Message) String() string {
 	s := fmt.Sprintf("%s n%d->n%d term=%d", m.Type, m.From, m.To, m.Term)
 	switch m.Type {
-	case MsgVote:
+	case MsgVote, MsgPreVote:
 		s += fmt.Sprintf(" lastLog=%d@%d", m.LastLogIndex, m.LastLogTerm)
-	case MsgVoteResp:
+	case MsgVoteResp, MsgPreVoteResp:
 		s += fmt.Sprintf(" granted=%v", m.VoteGranted)
 	case MsgApp:
 		s += fmt.Sprintf(" prev=%d@%d entries=%d commit=%d",
