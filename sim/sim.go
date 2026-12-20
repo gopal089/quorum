@@ -462,7 +462,7 @@ func (s *Sim) afterStep(sn *simNode, before raft.Status, cause *raft.Message) {
 	if snap := out.Taken; !snap.IsEmpty() {
 		s.stats.Snapshots++
 		s.record(Event{Kind: EvSnapshot, Node: sn.id, Term: after.Term, Last: snap.Index,
-			Detail: fmt.Sprintf("%d bytes; %d log entries left", len(snap.Data), len(sn.disk.entries))})
+			Detail: fmt.Sprintf("%d bytes; %d entries left in its saved log", len(snap.Data), len(sn.disk.entries))})
 	}
 	if err != nil {
 		if errors.Is(err, errPowerCut) {

@@ -94,7 +94,8 @@ const CheckTicks = 600
 // StoryConfig is a gentle run for reading: little message loss, the leader
 // crashed every 100 ticks, and two clients doing ten operations.
 func StoryConfig(seed int64) Config {
-	return Config{Seed: seed, DropRate: 0.05, LeaderCrashEvery: 100, Clients: 2, OpRate: 0.06, MaxOps: 10}
+	return Config{Seed: seed, DropRate: 0.05, LeaderCrashEvery: 100, Clients: 2, OpRate: 0.06, MaxOps: 10,
+		SnapshotEvery: 5, KeepEntries: 1}
 }
 
 // Profile is a named configuration with a run length.

@@ -184,18 +184,22 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 
 // NodeStatus is what GET /status returns.
 type NodeStatus struct {
-	ID        uint64                `json:"id"`
-	Role      string                `json:"role"`
-	Term      uint64                `json:"term"`
-	Leader    uint64                `json:"leader"`
-	LeaderURL string                `json:"leader_url,omitempty"`
-	Commit    uint64                `json:"commit"`
-	Applied   uint64                `json:"applied"`
-	LastIndex uint64                `json:"last_index"`
-	Keys      int                   `json:"keys"`
-	Sessions  int                   `json:"sessions"`
-	StateHash string                `json:"state_hash"`
-	Peers     map[string]PeerStatus `json:"peers,omitempty"`
+	ID        uint64 `json:"id"`
+	Role      string `json:"role"`
+	Term      uint64 `json:"term"`
+	Leader    uint64 `json:"leader"`
+	LeaderURL string `json:"leader_url,omitempty"`
+	Commit    uint64 `json:"commit"`
+	Applied   uint64 `json:"applied"`
+	LastIndex uint64 `json:"last_index"`
+	// SnapshotIndex is the last entry the latest snapshot covers, and
+	// LogEntries how many entries the in-memory log still holds.
+	SnapshotIndex uint64                `json:"snapshot_index"`
+	LogEntries    uint64                `json:"log_entries"`
+	Keys          int                   `json:"keys"`
+	Sessions      int                   `json:"sessions"`
+	StateHash     string                `json:"state_hash"`
+	Peers         map[string]PeerStatus `json:"peers,omitempty"`
 }
 
 // PeerStatus is this node's view of one other node.
@@ -213,7 +217,8 @@ func (s *Server) Status() NodeStatus {
 	ns := NodeStatus{
 		ID: s.cfg.ID, Role: st.Role.String(), Term: st.Term, Leader: st.Lead,
 		LeaderURL: s.cfg.ClientURLs[st.Lead], Commit: st.Commit, Applied: st.Applied,
-		LastIndex: st.LastIndex, Keys: s.kv.Len(), Sessions: s.kv.Sessions(),
+		LastIndex: st.LastIndex, SnapshotIndex: st.SnapshotIndex, LogEntries: st.LastIndex + 1 - st.FirstIndex,
+		Keys: s.kv.Len(), Sessions: s.kv.Sessions(),
 		StateHash: fmt.Sprintf("%016x", s.kv.Hash()),
 	}
 	if s.transport != nil {

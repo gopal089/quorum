@@ -276,10 +276,28 @@ func printHeader(w io.Writer, cfg sim.Config, p sim.Profile, ticks int) {
 	default:
 		fmt.Fprintf(w, "  Clients:  %d clients, each starting a new operation with a %s chance per tick.\n", cfg.Clients, percent(cfg.OpRate))
 	}
+	var raft []string
+	if cfg.SnapshotEvery > 0 {
+		raft = append(raft, fmt.Sprintf("each node snapshots its data every %d applied entries and keeps the last %d before it in memory",
+			cfg.SnapshotEvery, cfg.KeepEntries))
+	}
+	reads := "reads use ReadIndex (no log entry)"
+	if cfg.LogReads {
+		reads = "reads go through the log"
+	}
+	raft = append(raft, reads, fmt.Sprintf("PreVote %s, CheckQuorum %s", onOff(!cfg.NoPreVote), onOff(!cfg.NoCheckQuorum)))
+	fmt.Fprintf(w, "  Raft:     %s.\n", strings.Join(raft, "; "))
 	if cfg.Bugs != 0 {
 		fmt.Fprintf(w, "  BUG:      planted bug %s (%s).\n", cfg.Bugs, cfg.Bugs.Describe())
 	}
 	fmt.Fprintln(w)
+}
+
+func onOff(on bool) string {
+	if on {
+		return "on"
+	}
+	return "off"
 }
 
 func printSummary(w io.Writer, s *sim.Sim, cfg sim.Config) {
@@ -298,6 +316,9 @@ func printSummary(w io.Writer, s *sim.Sim, cfg sim.Config) {
 	st := s.Stats()
 	fmt.Fprintf(w, "  Elections: %d started, %d crashes (%d power cuts), %d partitions\n",
 		st.Elections, st.Crashes, st.PowerCuts, st.Partitions)
+	if st.Snapshots+st.Installs > 0 {
+		fmt.Fprintf(w, "  Snapshots: %d taken, %d installed from a leader\n", st.Snapshots, st.Installs)
+	}
 	fmt.Fprintf(w, "  Messages:  %d sent, %d lost by the network, %d cut by partitions, %d arrived at a crashed node\n",
 		st.Sent, st.Dropped, st.Partitioned, st.LostToCrash)
 	if st.Ops > 0 {

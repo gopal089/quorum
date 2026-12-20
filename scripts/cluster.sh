@@ -7,12 +7,15 @@
 #   scripts/cluster.sh kill N         SIGKILL node N
 #   scripts/cluster.sh start-node N   start (or restart) node N
 #   scripts/cluster.sh logs N         follow node N's log
+#   scripts/cluster.sh fill N         write N keys (k1 ... kN), 8 at a time
 #   scripts/cluster.sh stop           stop every node cleanly (SIGTERM)
 #   scripts/cluster.sh clean          stop, then delete all data and logs
 #
 # Node N serves clients on http://127.0.0.1:808N and talks Raft to the
 # others on 127.0.0.1:908N. Data and logs live in .cluster/ in the
-# repository. bin/quorum-cli talks to these ports by default.
+# repository. bin/quorum-cli talks to these ports by default. Extra
+# quorum-server flags for every node go in QUORUM_FLAGS, for example
+# QUORUM_FLAGS="-snapshot-every 100" scripts/cluster.sh start.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -71,7 +74,7 @@ start_node() {
 	mkdir -p "$DIR"
 	nohup "$BIN/quorum-server" -id "$id" -data-dir "$DIR/data$id" \
 		-addr "127.0.0.1:$(http_port "$id")" -raft-addr "127.0.0.1:$(raft_port "$id")" \
-		-peers "$(peers)" -client-urls "$(client_urls)" >>"$DIR/n$id.log" 2>&1 &
+		-peers "$(peers)" -client-urls "$(client_urls)" ${QUORUM_FLAGS:-} >>"$DIR/n$id.log" 2>&1 &
 	echo $! >"$DIR/n$id.pid"
 	echo "started n$id (pid $!) on http://127.0.0.1:$(http_port "$id"), log in $DIR/n$id.log"
 }
@@ -114,7 +117,19 @@ wait_for_leader() {
 }
 
 usage() {
-	sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
+	awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"
+}
+
+# fill writes keys k1..kN through the first running node, 8 at a time.
+# Followers redirect to the leader; curl -L follows, keeping the body.
+fill() {
+	local n=${1:?usage: $0 fill N} id url=""
+	for id in $(seq 1 "$NODES"); do
+		if running "$id"; then url="http://127.0.0.1:$(http_port "$id")"; break; fi
+	done
+	[[ -n $url ]] || { echo "no node is running" >&2; exit 1; }
+	seq 1 "$n" | xargs -P 8 -I{} curl -sf -L -o /dev/null -X PUT --data-binary "value {}" "$url/kv/k{}"
+	echo "wrote $n keys through $url"
 }
 
 case "${1:-}" in
@@ -146,6 +161,9 @@ status)
 logs)
 	check_id "${2:-}"
 	tail -f "$DIR/n$2.log"
+	;;
+fill)
+	fill "${2:-}"
 	;;
 stop)
 	stop_all

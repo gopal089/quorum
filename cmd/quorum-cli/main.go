@@ -126,10 +126,10 @@ func ok(w io.Writer, err error) error {
 // printStatus prints one line per node.
 func printStatus(w io.Writer, statuses []client.NodeStatus) {
 	tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "NODE\tROLE\tTERM\tLEADER\tCOMMIT\tAPPLIED\tLOG\tKEYS\tURL")
+	fmt.Fprintln(tw, "NODE\tROLE\tTERM\tLEADER\tCOMMIT\tAPPLIED\tSNAPSHOT\tLOG\tKEYS\tURL")
 	for _, st := range statuses {
 		if st.Err != nil {
-			fmt.Fprintf(tw, "?\tDOWN\t-\t-\t-\t-\t-\t-\t%s\n", st.URL)
+			fmt.Fprintf(tw, "?\tDOWN\t-\t-\t-\t-\t-\t-\t-\t%s\n", st.URL)
 			continue
 		}
 		role, leader := st.Role, "-"
@@ -139,8 +139,8 @@ func printStatus(w io.Writer, statuses []client.NodeStatus) {
 		if st.Leader != 0 {
 			leader = fmt.Sprintf("n%d", st.Leader)
 		}
-		fmt.Fprintf(tw, "n%d\t%s\t%d\t%s\t%d\t%d\t%d\t%d\t%s\n",
-			st.ID, role, st.Term, leader, st.Commit, st.Applied, st.LastIndex, st.Keys, st.URL)
+		fmt.Fprintf(tw, "n%d\t%s\t%d\t%s\t%d\t%d\t%d\t%d\t%d\t%s\n",
+			st.ID, role, st.Term, leader, st.Commit, st.Applied, st.SnapshotIndex, st.LogEntries, st.Keys, st.URL)
 	}
 	tw.Flush()
 }

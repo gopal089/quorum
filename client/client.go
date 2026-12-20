@@ -265,18 +265,22 @@ type NodeStatus struct {
 	URL string `json:"-"` // the node asked
 	Err error  `json:"-"` // why it could not be asked, if it could not
 
-	ID        uint64                `json:"id"`
-	Role      string                `json:"role"`
-	Term      uint64                `json:"term"`
-	Leader    uint64                `json:"leader"`
-	LeaderURL string                `json:"leader_url"`
-	Commit    uint64                `json:"commit"`
-	Applied   uint64                `json:"applied"`
-	LastIndex uint64                `json:"last_index"`
-	Keys      int                   `json:"keys"`
-	Sessions  int                   `json:"sessions"`
-	StateHash string                `json:"state_hash"`
-	Peers     map[string]PeerStatus `json:"peers"`
+	ID        uint64 `json:"id"`
+	Role      string `json:"role"`
+	Term      uint64 `json:"term"`
+	Leader    uint64 `json:"leader"`
+	LeaderURL string `json:"leader_url"`
+	Commit    uint64 `json:"commit"`
+	Applied   uint64 `json:"applied"`
+	LastIndex uint64 `json:"last_index"`
+	// SnapshotIndex is the last entry the node's latest snapshot covers;
+	// LogEntries is how many entries its log still holds.
+	SnapshotIndex uint64                `json:"snapshot_index"`
+	LogEntries    uint64                `json:"log_entries"`
+	Keys          int                   `json:"keys"`
+	Sessions      int                   `json:"sessions"`
+	StateHash     string                `json:"state_hash"`
+	Peers         map[string]PeerStatus `json:"peers"`
 }
 
 // PeerStatus is one node's view of another.
