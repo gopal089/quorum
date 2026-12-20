@@ -1908,7 +1908,7 @@ The flag `-log-reads` switches back to reads through the log, for
 comparison.
 
 **Planted bug (f)** skips step 3. With PreVote and CheckQuorum switched
-off, Porcupine catches it on 27 of 1,000 seeds of the check profile. With
+off, Porcupine catches it on 23 of 1,000 seeds of the check profile. With
 them on, on **none**. Why? Without the heartbeat round, ReadIndex becomes
 what the thesis calls a *leader lease*. A leader that stops hearing from a
 majority steps down (CheckQuorum) within an election timeout, before
@@ -1959,6 +1959,35 @@ timeout.
 
 Both are on by default (`DisablePreVote` and `DisableCheckQuorum` in the
 server config, `-no-prevote` and `-no-check-quorum` in the simulator).
+
+### A slow leader that CheckQuorum gave away
+
+The first CI run of this work failed in an unexpected way. In the test
+that writes 10,000 keys while one of three nodes is down, the cluster went
+10 seconds with **no leader at all**. The node logs told the story: the
+leader stepped down ("no word from a majority of the cluster for an
+election timeout"), and then elections kept failing for 10 seconds.
+
+Why didn't its follower answer in time? Every time a client write
+arrived, the leader sent each follower *all* the entries it had not yet
+confirmed. That's not wrong, just wasteful, and with 64 writers at once a
+follower got the same 16 entries dozens of times over. Working through
+that pile, it answered later and later, until CheckQuorum (rightly)
+decided the leader had lost its majority. Before CheckQuorum the same
+waste had only made writes slow, so nobody noticed.
+
+The fix: a new entry goes only to followers that have no AppendEntries
+waiting for an answer. The others get it in the next batch, sent as soon
+as they answer (or with the next heartbeat, if a message was lost). The
+10,000 writes went from 26 seconds to 9.6.
+
+Two lessons. A feature that makes a system *react* to slowness (here
+CheckQuorum) turns a hidden performance problem into an outage, so test
+under load. And **timeouts must fit the machine**: an election timeout has
+to be longer than a busy node takes to answer a vote. The heavy-write
+tests now use 400-800 ms, as a loaded production cluster would, instead of
+the 75-150 ms the other tests use. The race detector, which CI always
+runs, makes every node several times slower.
 
 ### Metrics
 
@@ -2035,9 +2064,9 @@ entries its log holds.
   10,000 writes caught up with exactly one InstallSnapshot.
 - **Simulator:** every profile now snapshots (the check profile every 16
   entries), and half the seeds run with PreVote and CheckQuorum. In 1,000
-  seeds per profile there were 42,000 snapshots taken, 4,600 installed
-  from a leader, and 138,000 client operations checked by Porcupine, with
-  zero violations. Power cuts hit 532 times *while a node was saving a
+  seeds per profile there were 42,000 snapshots taken, 4,500 installed
+  from a leader, and 137,000 client operations checked by Porcupine, with
+  zero violations. Power cuts hit 476 times *while a node was saving a
   snapshot*, its own or the leader's, before or right after it was written.
   Every node recovered, and every history was linearizable.
 - **Planted bugs:** all six are caught. (e) and the new (f) are caught by
