@@ -122,13 +122,15 @@ usage() {
 
 # fill writes keys k1..kN through the first running node, 8 at a time.
 # Followers redirect to the leader; curl -L follows, keeping the body.
+# During an election nodes answer 503 ("retry"); curl retries those.
 fill() {
 	local n=${1:?usage: $0 fill N} id url=""
 	for id in $(seq 1 "$NODES"); do
 		if running "$id"; then url="http://127.0.0.1:$(http_port "$id")"; break; fi
 	done
 	[[ -n $url ]] || { echo "no node is running" >&2; exit 1; }
-	seq 1 "$n" | xargs -P 8 -I{} curl -sf -L -o /dev/null -X PUT --data-binary "value {}" "$url/kv/k{}"
+	seq 1 "$n" | xargs -P 8 -I{} curl -sf -L -o /dev/null --retry 20 --retry-delay 1 \
+		-X PUT --data-binary "value {}" "$url/kv/k{}"
 	echo "wrote $n keys through $url"
 }
 

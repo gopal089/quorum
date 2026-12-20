@@ -5,11 +5,12 @@ A fault-tolerant distributed key-value store written in Go, built on the
 scratch (no Raft libraries).
 
 > Status: a working five-node cluster. Leader election, log replication,
-> crash-safe storage, gRPC between nodes, and exactly-once client requests
-> all run on real servers. A deterministic simulator runs the same code
-> through partitions, crashes and power cuts, and Porcupine checks every
-> simulated client history for linearizability. Next: snapshots, then
-> faster reads.
+> crash-safe storage, snapshots and log compaction, InstallSnapshot,
+> ReadIndex reads, PreVote, CheckQuorum, gRPC between nodes, exactly-once
+> client requests and Prometheus metrics all run on real servers. A
+> deterministic simulator runs the same code through partitions, crashes
+> and power cuts, and Porcupine checks every simulated client history for
+> linearizability.
 
 ## Quick start
 
@@ -43,6 +44,20 @@ use `-L`:
 curl -L -X PUT -d blue localhost:8081/kv/color
 curl -L localhost:8082/kv/color
 curl localhost:8083/status
+curl localhost:8083/metrics       # Prometheus metrics: term, commit index, log size, latencies...
+```
+
+Watch snapshots keep the log small, and a node catch up from one:
+
+```bash
+QUORUM_FLAGS="-snapshot-every 200" scripts/cluster.sh start
+scripts/cluster.sh fill 2000      # write 2,000 keys
+bin/quorum-cli status             # SNAPSHOT and LOG columns: the log stays small
+scripts/cluster.sh kill 4
+scripts/cluster.sh fill 2000
+scripts/cluster.sh start-node 4   # n4 installs the leader's snapshot
+curl -s localhost:8084/metrics | grep snapshots_total
+scripts/cluster.sh clean
 ```
 
 ### With Docker
@@ -57,8 +72,17 @@ docker compose -f deploy/docker-compose.yml down -v         # stop and delete th
 
 ## How it works
 
-- Every request becomes an entry in the Raft log. It is answered once a
+- Every write becomes an entry in the Raft log. It is answered once a
   majority of the nodes has saved it (with fsync) and it has been applied.
+- Reads use ReadIndex: the leader confirms with one round of heartbeats
+  that it is still the leader, then answers from memory. Linearizable, and
+  no disk write.
+- Each node snapshots its data every 1,000 entries (`-snapshot-every`) and
+  discards the log the snapshot covers, so memory, disk and restart time
+  stay bounded. A follower too far behind gets the leader's snapshot,
+  streamed in chunks.
+- PreVote keeps a node that was cut off from disrupting the cluster when
+  it returns; CheckQuorum makes a cut-off leader step down.
 - A node always saves its state before it sends any message, so a crash,
   even a power cut, never makes it break a promise.
 - Clients tag requests with a client ID and sequence number. A retried

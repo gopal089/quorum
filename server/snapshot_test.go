@@ -49,15 +49,12 @@ func TestLogStaysBounded(t *testing.T) {
 		if m[`quorum_snapshots_total{source="taken"}`] < 10 {
 			t.Errorf("n%d took %v snapshots during 3,000 writes, want at least 10", n.id, m[`quorum_snapshots_total{source="taken"}`])
 		}
-		// Followers mostly keep up from the kept log entries. Without them
-		// each follower installed 10 to 12 snapshots in this test, about
-		// 0.7 per snapshot taken; now one is needed only when a follower
-		// falls a big batch behind (more often on a busy machine).
-		taken, installed := m[`quorum_snapshots_total{source="taken"}`], m[`quorum_snapshots_total{source="installed"}`]
-		t.Logf("n%d took %v snapshots and installed %v", n.id, taken, installed)
-		if installed >= taken/2 {
-			t.Errorf("n%d installed %v snapshots against %v taken; kept log entries should spare most of them", n.id, installed, taken)
-		}
+		// How many snapshots a follower installs depends on how far it falls
+		// behind, which depends on the machine's speed: logged, not checked.
+		// (raft's TestKeepEntries checks that kept entries spare a follower
+		// the snapshot.)
+		t.Logf("n%d took %v snapshots and installed %v", n.id,
+			m[`quorum_snapshots_total{source="taken"}`], m[`quorum_snapshots_total{source="installed"}`])
 	}
 	// Each node snapshots once 100 entries are applied and keeps the 100
 	// before it (SnapshotKeep defaults to SnapshotEvery), so its log holds

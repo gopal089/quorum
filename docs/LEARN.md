@@ -1736,3 +1736,343 @@ Snapshots and faster reads are still the next big pieces.
 Code that isn't touched still ages: Go, libraries and CI tools all
 publish fixes. And a test that passes every week isn't necessarily
 testing anything. Check that it still explores something new.
+
+---
+
+## 7. Snapshots, fast reads, PreVote, CheckQuorum and metrics
+
+### What we built
+
+- **Snapshots and log compaction.** Every node regularly saves a copy of
+  its whole key-value store (a *snapshot*) and throws away the log entries
+  the snapshot replaces, in memory and on disk. The log stays small however
+  long the cluster runs.
+- **InstallSnapshot.** A follower that is so far behind that the leader has
+  already thrown away the entries it needs gets the leader's snapshot
+  instead, streamed in chunks.
+- **ReadIndex.** Reads no longer go into the log. The leader answers them
+  from memory, but only after checking it is still the leader.
+- **PreVote and CheckQuorum.** A node cut off by a partition can no longer
+  unseat a healthy leader when it comes back, and a leader cut off from the
+  others steps down by itself.
+- **Metrics.** Every node serves `/metrics` for Prometheus.
+
+### Why the log must shrink
+
+Until now every node kept every entry ever written, forever. Write
+`color=red` and then `color=blue` a million times, and the store holds one
+key while the log holds a million entries, in RAM and in the write-ahead
+log. Two things got worse every day:
+
+- **memory and disk** grew with *history*, not with the data;
+- **restarts** replayed the whole history, entry 1 first.
+
+The fix (Raft paper, section 7) is to notice that once entries 1 to 1000
+are applied, the store *is* their result. Save the store, and entries 1 to
+1000 are no longer needed:
+
+```
+before:  log = [1 2 3 ... 1000 1001 1002]            store = {color: blue}
+after:   snapshot = "store as of entry 1000"  log = [1001 1002]
+```
+
+### Taking a snapshot
+
+Each node does this on its own, every `SnapshotEvery` applied entries
+(1,000 by default, flag `-snapshot-every`):
+
+1. **Serialize the store.** `kv.Store.Snapshot` writes every key and value
+   *and* the exactly-once session table (each client's last sequence
+   number and answer). The session table must be in there: without it, a
+   client's retry after a restart could be applied twice. Keys are written
+   in sorted order, so two nodes with the same data produce the very same
+   bytes.
+2. **Tell Raft.** `Node.Compact(index, data)` remembers the snapshot and
+   drops the entries it covers from memory.
+3. **Save it, crash-safely.** `storage.RaftStorage.SaveSnapshot` writes
+   `raft.snap` the careful way:
+
+   ```
+   write raft.snap.tmp → fsync it → rename it to raft.snap → fsync the folder
+   ```
+
+   A rename replaces a file in one step: after a crash you find either the
+   old snapshot or the new one, never half of each. The file ends with a
+   CRC-32C checksum, so a damaged snapshot is refused at startup instead of
+   silently loading wrong data.
+4. **Shrink the WAL.** The write-ahead log is rewritten the same way, with
+   only a marker ("the log starts after entry 1000"), the latest
+   HardState, and the entries after the snapshot.
+
+**What if the power goes out in between?** We tested every point. Before
+the rename: the old snapshot and old WAL are still there, as if nothing
+happened. After the snapshot's rename but before the WAL's: the new
+snapshot and the old, long WAL. Opening skips the WAL entries the snapshot
+already covers. Leftover `.tmp` files are deleted at startup.
+
+**Keeping a few entries.** Our first version threw away *every* entry the
+snapshot covered. In a busy three-node cluster that backfired: a follower
+just one batch of writes behind had to download a whole snapshot, because
+the entries it needed were gone. Each follower installed 10 to 12
+snapshots during 3,000 writes. So now a node keeps the last
+`SnapshotKeep` entries before the snapshot in memory (by default as many
+as `SnapshotEvery`). A follower a little behind catches up from those, and
+only one that is far behind needs the snapshot. That brought it down to
+0 to 5 snapshots per follower, mostly 0 (a little more on a busy machine,
+where a follower falls further behind).
+
+### InstallSnapshot
+
+Picture a follower that was down while 10,000 writes happened. When it
+comes back, the leader looks up the entries the follower needs, and finds
+that it threw them away long ago. So it sends its snapshot instead
+(Figure 13 of the paper):
+
+```
+leader → n4:  InstallSnapshot(term 1, snapshot of entries 1-3829, 31,793 bytes)
+n4:           saves it, replaces its store with it, answers "I have up to 3829"
+leader → n4:  AppendEntries(entries 3830-3845) ... and on as usual
+```
+
+The receiver follows Figure 13's last rules. If its log already has the
+snapshot's last entry (same index *and* term), it keeps the entries after
+it (rule 6). Otherwise its log disagrees with the leader's, and it throws
+the whole log away (rule 7).
+
+The order matters, as always. The snapshot is saved to disk *before* the
+"I have up to 3829" answer goes out. If the node crashed after answering
+but before saving, the leader would count on entries the node no longer
+has.
+
+**Big snapshots travel in chunks.** A snapshot can be far bigger than
+gRPC's 64 MiB limit per message, so it goes through its own streaming call,
+`SendSnapshot`, in chunks of 1 MiB. Each chunk says where its data goes
+(its *offset*), and the last one says "done" and carries a checksum of the
+whole snapshot. The receiver checks every offset and the checksum before
+it hands the snapshot to Raft. Because snapshots have their own call,
+heartbeats keep flowing while a big snapshot is on its way.
+
+**Lost snapshots.** The leader does not resend a big snapshot on every
+heartbeat. It sends plain heartbeats (which keep the follower from starting
+an election) and resends the snapshot only if no answer came within an
+election timeout.
+
+### Restarting from a snapshot
+
+A restarting node now loads `raft.snap` into its store, then replays only
+the log entries after it. Our test node came back holding entry 1820 in
+its snapshot and 181 log entries, instead of replaying 2,001 entries.
+
+### ReadIndex: fast reads that are still correct
+
+Until now a GET went into the log like a write: a disk write on every
+node, a round trip, and an entry stored forever (until snapshots, anyway).
+Reads are usually most of the traffic, so this made them as slow as
+writes.
+
+Why not just read the leader's memory? Section 6 showed why not: planted
+bug (e) does exactly that, and Porcupine catches it. A leader cut off by a
+partition doesn't know that the others have elected someone new, and keeps
+answering with old data.
+
+ReadIndex (Ongaro's thesis, section 6.4) is the fix. When a read arrives,
+the leader:
+
+1. **Makes sure it has committed an entry in its own term.** A brand-new
+   leader may not know the latest commit index yet. Its no-op entry
+   (section 4) fixes that. Reads that arrive before it commits wait.
+2. **Writes down its current commit index** as the read's *read index*.
+3. **Sends a round of heartbeats and waits for a majority to answer.** If a
+   majority still accepts it as leader, no other leader existed when the
+   read arrived, so no newer write can have committed.
+4. **Waits until it has applied the read index**, then reads its own
+   store.
+
+Here is how that stops the stale read from section 6:
+
+```
+n2 is cut off; n4 becomes the new leader and commits put(k1, "3.11;")
+client → n2:  get(k1)
+n2:           read index = 33; heartbeats to n1, n3, n4, n5 ... no answers
+              (no majority, so no answer for the client)
+client:       times out, retries at n4, reads "3.11;"   ✓
+```
+
+Every heartbeat carries a round number (`Context`), and followers send it
+back, so the leader knows which round each follower has answered. A read
+uses no disk write and no log entry, just one heartbeat round. An answer
+to a later round confirms every earlier one too, so busy readers share
+rounds.
+
+The flag `-log-reads` switches back to reads through the log, for
+comparison.
+
+**Planted bug (f)** skips step 3. With PreVote and CheckQuorum switched
+off, Porcupine catches it on 27 of 1,000 seeds of the check profile. With
+them on, on **none**. Why? Without the heartbeat round, ReadIndex becomes
+what the thesis calls a *leader lease*. A leader that stops hearing from a
+majority steps down (CheckQuorum) within an election timeout, before
+anyone can replace it, because the others first wait an election timeout
+(PreVote). That works only if every node's clock runs at the same speed.
+In the simulator they do: every node ticks in lockstep. On real machines
+clocks drift. A leader whose clock runs slow can keep "leading" after it
+has been replaced, so leases are a bet on clocks, and the heartbeat round
+is not. We kept it, and we run half the simulator's seeds without PreVote
+and CheckQuorum, so bugs like (f) still show.
+
+### PreVote: no more disruption by a returning node
+
+Picture a five-node cluster where n3's network cable gets loose. n3 hears
+nothing, so it starts an election: term 2. Nobody answers, so term 3,
+term 4 ... After a minute it is at term 40. When the cable is fixed, n3's
+messages carry term 40. Raft's rule is that any higher term makes a node
+step down, so the healthy leader, still in term 2, steps down. The cluster
+stops for an election that n3 usually can't even win (its log is behind).
+
+With **PreVote** (thesis, section 9.6), a node whose timer runs out first
+asks: "would you vote for me in the next term?" This is a `PreVote`
+message. Neither side changes its term or its vote. The others say yes
+only if they too haven't heard from a leader for an election timeout, and
+if the asker's log is up to date. Only with a majority of yeses does the
+node start a real election.
+
+A cut-off node never gets a majority, so its term never moves:
+
+```
+without PreVote:  n3 cut off, term 2 → 3 → 4 ... → 21; rejoins; leader steps down
+with PreVote:     n3 cut off, asks, nobody answers, asks again ... still term 2;
+                  rejoins as a follower, nothing happens
+```
+
+The simulator checks it: without PreVote, a follower cut off for 200 ticks
+unseated the leader when it came back in at least 15 of 20 seeds; with
+PreVote, in none.
+
+### CheckQuorum: a cut-off leader steps down
+
+The opposite case: the *leader* gets cut off. Before, it kept thinking it
+was leader until it heard a higher term, accepting client requests that
+could never commit. With **CheckQuorum** (thesis, section 6.2), a leader
+that hasn't heard from a majority within an election timeout steps down by
+itself. Clients get "no leader, retry" at once instead of waiting for a
+timeout.
+
+Both are on by default (`DisablePreVote` and `DisableCheckQuorum` in the
+server config, `-no-prevote` and `-no-check-quorum` in the simulator).
+
+### Metrics
+
+`curl localhost:8081/metrics` returns plain text in the Prometheus format,
+which monitoring tools understand. Here is node 4 from the Try-it demo
+below, right after it caught up from a snapshot:
+
+```
+quorum_term 2
+quorum_is_leader 0
+quorum_commit_index 5893
+quorum_applied_index 5893
+quorum_apply_lag 0
+quorum_log_entries 51
+quorum_log_bytes 1671
+quorum_snapshot_index 5842
+quorum_snapshots_total{source="taken"} 0
+quorum_snapshots_total{source="installed"} 1
+quorum_elections_total 0
+```
+
+So n4 holds 51 log entries (1,671 bytes of WAL) after 5,893 writes, and it
+installed one snapshot. Its latency counters were zero because clients
+talked to the leader. The leader, n5, showed:
+
+```
+quorum_proposal_latency_seconds_bucket{le="0.01"} 0
+quorum_proposal_latency_seconds_bucket{le="0.025"} 879
+quorum_proposal_latency_seconds_bucket{le="+Inf"} 3891
+quorum_proposal_latency_seconds_sum 129.649014019
+quorum_proposal_latency_seconds_count 3891
+```
+
+3,891 writes took 129.6 seconds in all: 33 ms on average, and none under
+10 ms. That is the price of durability on a Mac, where Go's fsync makes the
+disk itself confirm the write, and every write waits for an fsync on the
+leader and then on a follower. Snapshots make no difference here; they
+only keep the log small.
+
+- **apply lag**: entries committed but not yet applied. It should stay near
+  0; if it grows, the node can't keep up.
+- **log entries / log bytes**: should stay near `SnapshotEvery` plus
+  `SnapshotKeep`, however long the cluster runs.
+- **elections**: should stay low. A climbing count means an unstable
+  network or overloaded nodes.
+- **latency histograms**: how many writes (or reads) finished within 0.5 ms,
+  1 ms, 2.5 ms, and so on. From those buckets Prometheus can compute, say,
+  "99% of writes take under 8 ms".
+
+A *histogram* is a row of counters, one per time limit. A write that took
+3 ms adds 1 to the "5 ms" counter and to every bigger one. We wrote the
+format by hand (about 100 lines) rather than adding a library.
+
+`quorum-cli status` now shows each node's snapshot index and how many
+entries its log holds.
+
+### How it's tested
+
+- **Snapshots in Raft:** compaction, a follower catching up from a
+  snapshot then from the log, Figure 13's rules 6 and 7, a lost snapshot
+  resent only after an election timeout, restarts from a snapshot, kept
+  entries sparing a follower the snapshot.
+- **Storage:** the WAL shrinks; a crash at each step of saving a snapshot
+  (half-written temp file, snapshot renamed but WAL not rewritten,
+  half-written temp WAL) reopens consistently; a damaged snapshot is
+  refused.
+- **Store snapshots:** a restored store answers every later command
+  (retries and stale requests included) exactly like the original, and a
+  fuzz test fed it about 10 million random inputs.
+- **Transport:** a 3 MiB snapshot arrives intact in 49 chunks; damaged,
+  out-of-order, oversized and unfinished streams are refused.
+- **Real cluster:** under nonstop writes (3,000, from 64 writers) no node's
+  log grew past about 210 entries or 4 KB of WAL. A follower offline for
+  10,000 writes caught up with exactly one InstallSnapshot.
+- **Simulator:** every profile now snapshots (the check profile every 16
+  entries), and half the seeds run with PreVote and CheckQuorum. In 1,000
+  seeds per profile there were 42,000 snapshots taken, 4,600 installed
+  from a leader, and 138,000 client operations checked by Porcupine, with
+  zero violations. Power cuts hit 532 times *while a node was saving a
+  snapshot*, its own or the leader's, before or right after it was written.
+  Every node recovered, and every history was linearizable.
+- **Planted bugs:** all six are caught. (e) and the new (f) are caught by
+  Porcupine; the seeds changed, since snapshots and ReadIndex change every
+  run. `go run ./cmd/quorum-sim -seed 83 -check -bugs stale-read` shows
+  (e) now.
+
+### Try it
+
+Start a cluster that snapshots every 200 entries, write 2,000 keys, and
+watch the log stay small:
+
+```bash
+QUORUM_FLAGS="-snapshot-every 200" scripts/cluster.sh start
+scripts/cluster.sh fill 2000
+bin/quorum-cli status
+curl -s localhost:8081/metrics | grep -E 'log_entries|log_bytes|snapshot'
+```
+
+Then kill a node, write more, and watch it catch up from a snapshot:
+
+```bash
+scripts/cluster.sh kill 4
+scripts/cluster.sh fill 2000
+scripts/cluster.sh start-node 4
+curl -s localhost:8084/metrics | grep snapshots_total
+grep snapshot .cluster/n4.log
+scripts/cluster.sh clean
+```
+
+And in the simulator:
+
+```bash
+go run ./cmd/quorum-sim -seed 42
+go run ./cmd/quorum-sim -seed 7 -check
+go run ./cmd/quorum-sim -seed 83 -check -bugs stale-read
+go test -v -run 'PlantedBugs|PowerCutsWhileSnapshotting|IsolatedFollower' ./sim
+```
