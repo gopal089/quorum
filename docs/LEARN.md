@@ -2105,3 +2105,118 @@ go run ./cmd/quorum-sim -seed 7 -check
 go run ./cmd/quorum-sim -seed 133 -check -bugs stale-read
 go test -v -run 'PlantedBugs|PowerCutsWhileSnapshotting|IsolatedFollower' ./sim
 ```
+
+## 7.1 The browser demo: Go running in a web page
+
+`demo/` is a web page that shows a five-node cluster. You can kill the
+leader, cut the network and store a key. Nothing on it is a cartoon of Raft:
+it runs the same `raft/`, `replica/` and `kv/` code as the real server. Only
+the network, the disks and the clock are simulated, by the simulator from
+sections 3 and 6.
+
+### What is WebAssembly?
+
+A browser normally runs JavaScript only. **WebAssembly (WASM)** is a second
+kind of program browsers can run: a compact file of low-level instructions,
+like the program files on your computer, but for an imaginary machine that
+every browser knows how to imitate. Go can produce such a file:
+
+```bash
+GOOS=js GOARCH=wasm go build -o demo/quorum.wasm ./cmd/quorum-wasm
+```
+
+`GOOS` and `GOARCH` normally say things like "Linux on Intel". Here they say
+"a JavaScript host, on the WebAssembly machine". No Raft code had to change
+for this, and that is the reward for a rule from section 3: `raft/` never
+touches the network, the disk or the clock. A browser gives a program no
+sockets and no disk, so a Raft that needed them could not run there.
+
+### The JavaScript bridge
+
+A WASM program is sealed in a box: it cannot see the page. JavaScript can see
+the page, but not inside the box. The **bridge** is a small counter window
+between them.
+
+- `wasm_exec.js` comes with Go. It starts the program and translates basic
+  things such as numbers and strings.
+- `cmd/quorum-wasm/main.go` opens the window. It puts an object named
+  `quorum` on the page whose functions are really Go functions:
+
+```go
+"killLeader": action(func([]js.Value) error { return s.KillLeader() }),
+```
+
+- `demo/app.js` calls them. Twenty times a second it does this:
+
+```js
+quorum.step();                          // Go: move the cluster on by one tick
+state = JSON.parse(quorum.state());     // Go: describe everything, as text
+drawState();                            // JavaScript: draw it
+```
+
+So Go does all the thinking and JavaScript does all the drawing. The state
+crosses the window as JSON (plain text), which both sides understand. A
+button is the same in the other direction: a click calls
+`quorum.killLeader()`, Go crashes that node, and the next picture shows it.
+
+### Following one click on "Kill leader"
+
+1. `app.js` calls `quorum.killLeader()`.
+2. The simulator throws away the leader's memory and keeps its disk.
+3. `app.js` keeps calling `quorum.step()`. The other nodes hear no
+   heartbeats, and after 45 to 89 ticks one asks for votes.
+4. The votes appear in `quorum.state()` as messages with "sent at tick 214,
+   arrives at tick 219". JavaScript only slides a dot between two circles.
+5. A node wins the next term. Each term has its own colour, so the new
+   colour spreads over the nodes, the messages and the log entries.
+
+### What had to be added
+
+The simulator could run by itself but had no steering wheel.
+`sim/interactive.go` adds one:
+
+- `Split` and `Heal` cut and repair the network by hand.
+- `AddClient` and `StartOp` add a client that does only what it is told. It
+  is a normal client otherwise: it follows redirects, retries, and its
+  operations go into the history that gets checked.
+- `InFlight` lists the messages on their way, for the animation.
+
+None of them uses the run's random numbers unless called, so every old seed
+still gives exactly the same run.
+
+`internal/demo` holds the page's logic in ordinary Go. That matters for
+testing: code in the bridge can only run in a browser, so the bridge has no
+logic, and everything worth testing is tested by `go test`.
+
+### Is the PASS real?
+
+Yes. After client requests finish, the page gives the history of *all*
+requests so far, yours included, to Porcupine, the same checker the tests
+use. A green light that can never turn red proves nothing, so
+`TestCheckCatchesStaleReads` plants bug (e) in the demo's cluster, cuts off
+the leader, reads an old value from it, and requires the check to fail.
+
+Checking stays cheap because only three clients exist, so at most three
+operations ever overlap. An hour of traffic is checked in about a
+millisecond (natively; WASM is slower).
+
+### What is simulated, honestly
+
+- One browser tab plays all five nodes. There is no real network.
+- Messages take 4 to 7 ticks, 0.2 to 0.35 seconds, so you can see them. A
+  real local network is hundreds of times faster, and the timeouts are
+  stretched to match.
+- "Disks" are memory in the tab. Reloading the page starts over, with the
+  same seed: the same clicks at the same ticks give the same run.
+
+### Try it
+
+```bash
+make demo-serve      # then open http://localhost:8090
+```
+
+1. Put a key, kill the leader, and get the key after the election.
+2. Cut the network. The two cut-off nodes keep outlined (uncommitted)
+   squares. Heal it, and watch the majority's entries replace them.
+3. Kill three nodes and put a key: the request waits. Restart one node, and
+   it goes through.

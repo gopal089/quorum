@@ -12,6 +12,19 @@ scratch (no Raft libraries).
 > and power cuts, and Porcupine checks every simulated client history for
 > linearizability.
 
+## Browser demo
+
+Kill the leader, cut the network, and watch the cluster recover, in a web
+page. It is the real Quorum Raft code, compiled to WebAssembly and running in
+your browser with a simulated network:
+
+```bash
+make demo-serve                   # then open http://localhost:8090
+```
+
+`make demo` leaves a folder of static files in `demo/` that any web host can
+serve; there is no backend. (Needs python3 only for the local web server.)
+
 ## Quick start
 
 Requires Go 1.27 or newer.
@@ -121,11 +134,14 @@ A failing run prints its seed and the command that replays it exactly.
 | `client/` | Go client library |
 | `sim/` | Deterministic simulator (fake network, disks, clock and clients; one seed) |
 | `checker/` | Linearizability checks with Porcupine |
-| `web/` | Browser demo |
+| `demo/` | Browser demo: a static page around the simulator, compiled to WebAssembly |
+| `web/` | Placeholder |
 | `proto/` | Protobuf definitions and generated gRPC code |
 | `cmd/quorum-server/` | Server binary |
 | `cmd/quorum-cli/` | Command-line client |
 | `cmd/quorum-bench/` | Benchmark tool |
+| `internal/demo/` | The browser demo's cluster and controls, in plain Go |
+| `cmd/quorum-wasm/` | The bridge between that Go code and JavaScript |
 | `cmd/quorum-sim/` | Runs a simulated cluster: prints its story, or checks it (`-check`) |
 | `scripts/` | `cluster.sh`: a local five-node cluster |
 | `deploy/` | Dockerfile and docker-compose |
@@ -141,6 +157,7 @@ make bench   # run benchmarks
 make sim     # print the story of a simulated run
 make sim-check SEED=133 BUGS=stale-read  # check one simulated run (here with a planted bug)
 make sim-seeds SEEDS=10000 FIRST=1     # run the simulator suites on more seeds
+make demo    # build the browser demo into ./demo
 make proto   # regenerate the gRPC code (needs protoc)
 ```
 
