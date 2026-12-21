@@ -12,6 +12,7 @@ import (
 // envelope is a message in flight: a Raft message between nodes, or a
 // client's request or a node's answer to it.
 type envelope struct {
+	sent int    // tick at which the message was sent
 	at   int    // tick at which the message arrives
 	seq  uint64 // send order
 	raft *raft.Message
@@ -27,6 +28,7 @@ func (s *Sim) send(e envelope) {
 		return
 	}
 	s.seq++
+	e.sent = s.now
 	e.at = s.now + s.cfg.MinDelay + s.rng.IntN(s.cfg.MaxDelay-s.cfg.MinDelay+1)
 	e.seq = s.seq
 	s.queue = append(s.queue, e)

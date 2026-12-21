@@ -20,6 +20,7 @@ type simClient struct {
 	leader uint64 // the node it believes leads, or 0
 	next   int    // round-robin position when it does not know the leader
 	op     *clientOp
+	manual bool // it only runs the operations given to StartOp
 }
 
 // clientOp is the operation a client is working on.
@@ -63,7 +64,7 @@ func (s *Sim) runClients() {
 			}
 			continue
 		}
-		if s.calm() || (s.cfg.MaxOps > 0 && s.opsStarted >= s.cfg.MaxOps) {
+		if c.manual || s.calm() || (s.cfg.MaxOps > 0 && s.opsStarted >= s.cfg.MaxOps) {
 			continue
 		}
 		if s.cfg.OpRate > 0 && s.rng.Float64() < s.cfg.OpRate {
@@ -76,10 +77,9 @@ func (s *Sim) runClients() {
 func (s *Sim) startOp(c *simClient) {
 	roll := s.rng.IntN(10)
 	key := fmt.Sprintf("k%d", s.rng.IntN(s.cfg.Keys))
-	c.seq++
-	cmd := kv.Command{Key: key, ClientID: uint64(c.idx + 1), Seq: c.seq}
+	cmd := kv.Command{Key: key, ClientID: uint64(c.idx + 1), Seq: c.seq + 1}
 	// Every written value is unique, so the checker can tell writes apart.
-	token := []byte(fmt.Sprintf("%d.%d;", c.idx+1, c.seq))
+	token := []byte(fmt.Sprintf("%d.%d;", c.idx+1, cmd.Seq))
 	var kind checker.Kind
 	switch {
 	case roll < 3:
@@ -91,10 +91,17 @@ func (s *Sim) startOp(c *simClient) {
 	default:
 		cmd.Op, kind = kv.OpDelete, checker.Delete
 	}
+	s.beginOp(c, cmd, kind)
+}
+
+// beginOp records cmd, the client's next request, in the history and sends
+// it.
+func (s *Sim) beginOp(c *simClient, cmd kv.Command, kind checker.Kind) {
+	c.seq = cmd.Seq
 	s.opsStarted++
 	s.stats.Ops++
 	s.history = append(s.history, checker.Operation{
-		Client: c.idx, Kind: kind, Key: key, Value: string(cmd.Value), Call: s.stamp(),
+		Client: c.idx, Kind: kind, Key: cmd.Key, Value: string(cmd.Value), Call: s.stamp(),
 		Note: fmt.Sprintf("c%d request #%d, sent at tick %d", c.idx+1, c.seq, s.now),
 	})
 	c.op = &clientOp{cmd: cmd, hist: len(s.history) - 1, started: s.now, giveUpAt: s.now + s.cfg.GiveUpAfter}

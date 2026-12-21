@@ -94,7 +94,10 @@ type Event struct {
 }
 
 // String describes the event in plain English, prefixed with its tick.
-func (e Event) String() string {
+func (e Event) String() string { return fmt.Sprintf("tick %4d  %s", e.Tick, e.Text()) }
+
+// Text describes the event in plain English.
+func (e Event) Text() string {
 	var s string
 	switch e.Kind {
 	case EvCrash:
@@ -153,7 +156,7 @@ func (e Event) String() string {
 	default:
 		s = fmt.Sprintf("event %d on n%d", e.Kind, e.Node)
 	}
-	return fmt.Sprintf("tick %4d  %s", e.Tick, s)
+	return s
 }
 
 // entryRange formats "entry 5" or "entries 5-7".
@@ -193,9 +196,9 @@ func pick(cond bool, a, b string) string {
 	return b
 }
 
-// describeEntry names a log entry's command for the story, such as
+// DescribeEntry names a log entry's command for the story, such as
 // `c2's put(k1, "2.5;")`, or "a no-op".
-func describeEntry(data []byte) string {
+func DescribeEntry(data []byte) string {
 	if len(data) == 0 {
 		return "a no-op"
 	}

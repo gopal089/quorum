@@ -554,7 +554,7 @@ func (s *Sim) apply(sn *simNode, e raft.Entry) {
 	}
 	if rec.term != e.Term || rec.data != string(e.Data) {
 		s.violation(StateMachineSafety, fmt.Sprintf("n%d applied %s (term %d) at index %d, but n%d applied %s (term %d) there",
-			sn.id, describeEntry(e.Data), e.Term, e.Index, rec.node, describeEntry([]byte(rec.data)), rec.term))
+			sn.id, DescribeEntry(e.Data), e.Term, e.Index, rec.node, DescribeEntry([]byte(rec.data)), rec.term))
 	}
 }
 
