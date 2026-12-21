@@ -20,6 +20,13 @@ jobs:
           go-version-file: go.mod
       - name: go vet
         run: go vet ./...
+      - name: Browser demo compiles to WebAssembly
+        env:
+          GOOS: js
+          GOARCH: wasm
+        run: |
+          go vet ./cmd/quorum-wasm
+          go build -o /dev/null ./cmd/quorum-wasm
       - name: go test -race (the simulator runs 1,000 seeds per profile)
         env:
           QUORUM_SIM_SEEDS: "1000"

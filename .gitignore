@@ -28,3 +28,7 @@ coverage.*
 
 # Local cluster from scripts/cluster.sh
 /.cluster/
+
+# Browser demo build output (make demo)
+/demo/quorum.wasm
+/demo/wasm_exec.js

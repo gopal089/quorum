@@ -4,7 +4,7 @@ GO      ?= go
 BIN_DIR := bin
 PKGS    := ./...
 
-.PHONY: all build test race bench sim sim-check sim-seeds proto vet fmt clean help
+.PHONY: all build test race bench sim sim-check sim-seeds demo demo-serve proto vet fmt clean help
 
 all: vet test
 
@@ -41,6 +41,15 @@ SEEDS ?= 10000
 FIRST ?= 1
 sim-seeds:
 	QUORUM_SIM_SEEDS=$(SEEDS) QUORUM_SIM_FIRST_SEED=$(FIRST) $(GO) test -count=1 -timeout 3h -run '^(TestSafetyUnderChaos|TestLinearizable)$$' ./sim
+
+## demo: build the browser demo into ./demo (static files, ready for any web host)
+demo:
+	GOOS=js GOARCH=wasm $(GO) build -trimpath -ldflags='-s -w' -o demo/quorum.wasm ./cmd/quorum-wasm
+	install -m 0644 "$$($(GO) env GOROOT)/lib/wasm/wasm_exec.js" demo/wasm_exec.js
+
+## demo-serve: build the demo and serve it on http://localhost:8090 (needs python3)
+demo-serve: demo
+	python3 -m http.server --bind 127.0.0.1 --directory demo 8090
 
 ## proto: regenerate the gRPC code in proto/raftpb from proto/raft.proto (needs protoc)
 proto:
