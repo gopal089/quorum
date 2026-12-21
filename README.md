@@ -4,6 +4,9 @@ A fault-tolerant distributed key-value store written in Go, built on the
 [Raft consensus algorithm](https://raft.github.io/raft.pdf) implemented from
 scratch (no Raft libraries).
 
+**[Try the live demo](https://gopal089.github.io/quorum/)**: kill the leader of a
+five-node cluster in your browser and watch it recover.
+
 > Status: a working five-node cluster. Leader election, log replication,
 > crash-safe storage, snapshots and log compaction, InstallSnapshot,
 > ReadIndex reads, PreVote, CheckQuorum, gRPC between nodes, exactly-once
@@ -16,14 +19,15 @@ scratch (no Raft libraries).
 
 Kill the leader, cut the network, and watch the cluster recover, in a web
 page. It is the real Quorum Raft code, compiled to WebAssembly and running in
-your browser with a simulated network:
+your browser with a simulated network. It is live at
+<https://gopal089.github.io/quorum/>, or run it locally:
 
 ```bash
 make demo-serve                   # then open http://localhost:8090
 ```
 
 `make demo` leaves a folder of static files in `demo/` that any web host can
-serve; there is no backend. (Needs python3 only for the local web server.)
+serve; there is no backend. Every push to `main` publishes it to GitHub Pages. (Needs python3 only for the local web server.)
 
 ## Quick start
 
