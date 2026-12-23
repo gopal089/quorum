@@ -1,9 +1,13 @@
-// Package replica is one node's copy of the replicated key-value store: a
-// Raft node plus the kv.Store it applies committed commands to. It turns
-// client commands into log entries and answers each one once its entry has
-// been committed and applied.
+// Package replica is one node's copy of a replicated state machine: a Raft
+// node plus the state it applies committed commands to. It turns client
+// commands into log entries and answers each one once its entry has been
+// committed and applied.
 //
-// Like raft.Node, a Replica does no I/O, reads no clock and starts no
+// A Machine replicates any StateMachine. There are two: the key-value store
+// (kv.Store), whose Machine is called Replica, and the shard controller
+// (shard.Controller).
+//
+// Like raft.Node, a Machine does no I/O, reads no clock and starts no
 // goroutines. Its caller supplies time (Tick), messages (Step), requests
 // (Submit), and the disk and network (HandleReady). server/ drives it with
 // real time, a real disk and gRPC; sim/ drives it with simulated ones. Both
@@ -18,7 +22,6 @@ import (
 	"slices"
 
 	"github.com/gopal089/quorum/internal/bugs"
-	"github.com/gopal089/quorum/kv"
 	"github.com/gopal089/quorum/raft"
 )
 
@@ -45,11 +48,37 @@ func (e *NotLeaderError) Error() string {
 // it; a Response carries it back.
 type Ticket uint64
 
-// Response is the answer to one submitted request.
-type Response struct {
+// ResponseOf is the answer to one submitted request, with a result of
+// type R.
+type ResponseOf[R any] struct {
 	Ticket Ticket
-	Result kv.Result
+	Result R
 	Err    error
+}
+
+// StateMachine is the state that a Machine replicates, changed by commands
+// of type C that have results of type R. It must be deterministic: applying
+// the same commands in the same order has to lead to the same state and the
+// same results on every node. So it must not look at the clock, use random
+// numbers, or depend on the order in which Go walks a map.
+type StateMachine[C, R any] interface {
+	// Encode checks a command and returns it as the log stores it.
+	Encode(cmd C) ([]byte, error)
+	// Decode reads back what Encode wrote.
+	Decode(data []byte) (C, error)
+	// Apply carries out a committed command. An error is part of the
+	// outcome: it goes back to whoever submitted the command.
+	Apply(cmd C) (R, error)
+	// ReadOnly reports whether a command changes nothing, so that Read can
+	// answer it without the log.
+	ReadOnly(cmd C) bool
+	// Read answers a read-only command from the state as it is now, and
+	// changes nothing.
+	Read(cmd C) (R, error)
+	// Snapshot returns the whole state, encoded so that Restore can replace
+	// another node's state with it.
+	Snapshot() []byte
+	Restore(snapshot []byte) error
 }
 
 // Persister saves Raft state durably: when a method returns nil, what it
@@ -68,29 +97,30 @@ type Sender interface {
 	Send(msgs []raft.Message)
 }
 
-// Config configures a Replica.
+// Config configures a Machine.
 type Config struct {
 	// Raft configures the Raft node, including any state restored from disk.
 	Raft raft.Config
 	// Bugs switches on planted bugs, for tests only. They are passed on to
 	// the Raft node too.
 	Bugs bugs.Set
-	// SnapshotEvery makes the replica take a snapshot of its key-value store
-	// once that many entries have been applied since the last one, and
-	// discard the log entries it covers, in memory and on disk (Raft
-	// section 7). Zero means never: the log grows forever.
+	// SnapshotEvery makes the machine take a snapshot of its state once that
+	// many entries have been applied since the last one, and discard the log
+	// entries it covers, in memory and on disk (Raft section 7). Zero means
+	// never: the log grows forever.
 	SnapshotEvery uint64
-	// LogReads sends GETs through the log like writes, instead of
-	// answering them with ReadIndex. Both are linearizable; ReadIndex is
-	// cheaper. The switch is for comparing the two.
+	// LogReads sends read-only commands through the log like all others,
+	// instead of answering them with ReadIndex. Both are linearizable;
+	// ReadIndex is cheaper. The switch is for comparing the two.
 	LogReads bool
 }
 
-// Replica is one node's copy of the key-value store, kept in step with the
-// others through Raft. It is not safe for concurrent use.
-type Replica struct {
+// Machine is one node's copy of a replicated state machine, kept in step
+// with the others through Raft. Its commands are of type C and their results
+// of type R. It is not safe for concurrent use.
+type Machine[C, R any] struct {
 	node          *raft.Node
-	store         *kv.Store
+	state         StateMachine[C, R]
 	bugs          bugs.Set
 	snapshotEvery uint64
 	logReads      bool
@@ -99,17 +129,17 @@ type Replica struct {
 	role    raft.Role         // leadership when pending was last checked
 	term    uint64
 
-	reads      map[uint64]readRequest // ReadIndex GETs waiting for their read point, by ticket
-	readyReads []readyRead            // GETs with a read point, waiting for it to be applied
+	reads      map[uint64]readRequest[C] // ReadIndex reads waiting for their read point, by ticket
+	readyReads []readyRead[C]            // reads with a read point, waiting for it to be applied
 }
 
-type readRequest struct {
+type readRequest[C any] struct {
 	ticket Ticket
-	key    string
+	cmd    C
 }
 
-type readyRead struct {
-	readRequest
+type readyRead[C any] struct {
+	readRequest[C]
 	index uint64 // answer once this entry is applied
 }
 
@@ -118,17 +148,17 @@ type waiter struct {
 	term   uint64 // the term the entry was proposed in
 }
 
-// New creates a replica. Its key-value store starts from cfg.Raft.Snapshot
-// (empty if none) and is rebuilt as the Raft node hands out the committed
-// entries after it, which after a restart means replaying the saved log
-// after the snapshot. The snapshot holds the exactly-once session table
-// too, so that is rebuilt the same way.
-func New(cfg Config) (*Replica, error) {
+// NewMachine creates a machine that replicates state, which must be new and
+// from now on belongs to the machine. It starts from cfg.Raft.Snapshot (if
+// any) and is rebuilt as the Raft node hands out the committed entries after
+// it, which after a restart means replaying the saved log after the
+// snapshot. What a state machine keeps to recognise retried requests is part
+// of its state, so that is rebuilt the same way.
+func NewMachine[C, R any](cfg Config, state StateMachine[C, R]) (*Machine[C, R], error) {
 	rc := cfg.Raft
 	rc.Bugs |= cfg.Bugs
-	store := kv.NewStore()
 	if snap := rc.Snapshot; !snap.IsEmpty() {
-		if err := store.Restore(snap.Data); err != nil {
+		if err := state.Restore(snap.Data); err != nil {
 			return nil, fmt.Errorf("replica: restore snapshot %d: %w", snap.Index, err)
 		}
 	}
@@ -137,94 +167,88 @@ func New(cfg Config) (*Replica, error) {
 		return nil, err
 	}
 	st := node.Status()
-	return &Replica{
+	return &Machine[C, R]{
 		node:          node,
-		store:         store,
+		state:         state,
 		bugs:          rc.Bugs,
 		snapshotEvery: cfg.SnapshotEvery,
 		logReads:      cfg.LogReads,
 		pending:       make(map[uint64]waiter),
-		reads:         make(map[uint64]readRequest),
+		reads:         make(map[uint64]readRequest[C]),
 		role:          st.Role,
 		term:          st.Term,
 	}, nil
 }
 
 // Tick advances the Raft node's clock by one tick.
-func (r *Replica) Tick() { r.node.Tick() }
+func (r *Machine[C, R]) Tick() { r.node.Tick() }
 
 // Step delivers a message from another node.
-func (r *Replica) Step(m raft.Message) error { return r.node.Step(m) }
+func (r *Machine[C, R]) Step(m raft.Message) error { return r.node.Step(m) }
 
 // Status returns the Raft node's status.
-func (r *Replica) Status() raft.Status { return r.node.Status() }
-
-// Store returns the key-value store. Read it only from the goroutine that
-// drives the replica, or through its own locking (kv.Store is safe for
-// concurrent use).
-func (r *Replica) Store() *kv.Store { return r.store }
+func (r *Machine[C, R]) Status() raft.Status { return r.node.Status() }
 
 // Pending returns how many submitted requests are waiting for an answer.
-func (r *Replica) Pending() int { return len(r.pending) + len(r.reads) + len(r.readyReads) }
+func (r *Machine[C, R]) Pending() int { return len(r.pending) + len(r.reads) + len(r.readyReads) }
 
-// Submit hands a client command to the replica. If it can be answered at
+// Submit hands a client command to the machine. If it can be answered at
 // once (the command is invalid, or this node is not the leader), the
 // answer is returned. Otherwise the command becomes a new log entry, Submit
 // returns nil, and the answer comes out of a later HandleReady once the
 // entry is committed and applied, or once it is clear that it will not be
 // (ErrProposalDropped).
 //
-// Writes go through the log. A GET is answered with ReadIndex (raft's
-// Node.ReadIndex): the leader confirms with a heartbeat round that it is
-// still the leader, waits until it has applied everything committed when
-// the GET arrived, and then reads its own store. A leader cut off from
-// the others does not know that it has been replaced, so it may not simply
-// answer from its own memory. With Config.LogReads, GETs go through the log
-// instead.
-//
-// A GET answered with ReadIndex is not recorded in the client's session
-// (reads change nothing, so a retried GET can simply run again).
-func (r *Replica) Submit(t Ticket, cmd kv.Command) *Response {
-	data, err := cmd.MarshalBinary() // also validates
+// Commands that change something go through the log. A read-only one is
+// answered with ReadIndex (raft's Node.ReadIndex): the leader confirms with
+// a heartbeat round that it is still the leader, waits until it has applied
+// everything committed when the command arrived, and then reads its own
+// state. A leader cut off from the others does not know that it has been
+// replaced, so it may not simply answer from its own memory. With
+// Config.LogReads, read-only commands go through the log instead.
+func (r *Machine[C, R]) Submit(t Ticket, cmd C) *ResponseOf[R] {
+	data, err := r.state.Encode(cmd) // also validates
 	if err != nil {
-		return &Response{Ticket: t, Err: err}
+		return &ResponseOf[R]{Ticket: t, Err: err}
 	}
 	st := r.node.Status()
 	if st.Role != raft.Leader {
-		return &Response{Ticket: t, Err: &NotLeaderError{Leader: st.Lead}}
+		return &ResponseOf[R]{Ticket: t, Err: &NotLeaderError{Leader: st.Lead}}
 	}
-	if cmd.Op == kv.OpGet && r.bugs.Has(bugs.StaleRead) {
+	readOnly := r.state.ReadOnly(cmd)
+	if readOnly && r.bugs.Has(bugs.StaleRead) {
 		// Planted bug (e): answer a read from this node's memory. A leader
 		// that has been cut off keeps answering with old data while the
 		// rest of the cluster, under a new leader, moves on.
-		res, err := r.store.Apply(kv.Command{Op: kv.OpGet, Key: cmd.Key})
-		return &Response{Ticket: t, Result: res, Err: err}
+		res, err := r.state.Read(cmd)
+		return &ResponseOf[R]{Ticket: t, Result: res, Err: err}
 	}
-	if cmd.Op == kv.OpGet && !r.logReads {
+	if readOnly && !r.logReads {
 		if err := r.node.ReadIndex(uint64(t)); err != nil {
-			return &Response{Ticket: t, Err: err}
+			return &ResponseOf[R]{Ticket: t, Err: err}
 		}
-		r.reads[uint64(t)] = readRequest{ticket: t, key: cmd.Key}
+		r.reads[uint64(t)] = readRequest[C]{ticket: t, cmd: cmd}
 		return nil
 	}
 	if err := r.node.Propose(data); err != nil {
-		return &Response{Ticket: t, Err: err}
+		return &ResponseOf[R]{Ticket: t, Err: err}
 	}
 	st = r.node.Status()
 	r.pending[st.LastIndex] = waiter{ticket: t, term: st.Term}
 	return nil
 }
 
-// Output is what one HandleReady produced.
-type Output struct {
+// OutputOf is what one HandleReady of a machine with results of type R
+// produced.
+type OutputOf[R any] struct {
 	// Responses answers submitted requests.
-	Responses []Response
-	// Applied lists the committed entries applied to the store, in order.
+	Responses []ResponseOf[R]
+	// Applied lists the committed entries applied to the state, in order.
 	Applied []raft.Entry
-	// Installed is a snapshot from the leader that replaced the store's
-	// state (before Applied), or empty.
+	// Installed is a snapshot from the leader that replaced the state
+	// (before Applied), or empty.
 	Installed raft.Snapshot
-	// Taken is a snapshot this replica took of its own store (after
+	// Taken is a snapshot this machine took of its own state (after
 	// Applied), or empty.
 	Taken raft.Snapshot
 }
@@ -237,21 +261,21 @@ type Output struct {
 //     snapshot that is sent must never be forgotten in a crash, not even a
 //     power cut, so nothing leaves the node before this succeeds.
 //  2. Send the messages with s.
-//  3. Restore the key-value store from the leader's snapshot (if any), then
+//  3. Restore the state from the leader's snapshot (if any), then
 //     apply the committed entries, answering the requests that were
 //     waiting for them.
 //  4. Tell Raft the work is done.
 //
 // Then, if SnapshotEvery entries have been applied since the last snapshot,
-// it takes a new one: the store's state goes to p, and the log entries it
-// covers are discarded.
+// it takes a new one: the state goes to p, and the log entries it covers are
+// discarded.
 //
 // If saving fails, HandleReady stops and returns the error: the caller must
 // stop the node, because it can no longer know what is on disk. An error
 // applying an entry (an undecodable command) is also fatal: every replica
 // would hit the same entry, and skipping it would make this one differ.
-func (r *Replica) HandleReady(p Persister, s Sender) (Output, error) {
-	var out Output
+func (r *Machine[C, R]) HandleReady(p Persister, s Sender) (OutputOf[R], error) {
+	var out OutputOf[R]
 	if r.node.HasReady() {
 		rd := r.node.Ready()
 		if r.bugs.Has(bugs.SendBeforePersist) {
@@ -272,7 +296,7 @@ func (r *Replica) HandleReady(p Persister, s Sender) (Output, error) {
 			// Figure 13, receiver rule 8: "Reset state machine using
 			// snapshot contents." Requests waiting on entries the snapshot
 			// covers can no longer learn their results here.
-			if err := r.store.Restore(rd.Snapshot.Data); err != nil {
+			if err := r.state.Restore(rd.Snapshot.Data); err != nil {
 				return out, fmt.Errorf("replica: restore snapshot %d from the leader: %w", rd.Snapshot.Index, err)
 			}
 			out.Installed = rd.Snapshot
@@ -291,7 +315,7 @@ func (r *Replica) HandleReady(p Persister, s Sender) (Output, error) {
 		for _, rs := range rd.ReadStates {
 			if req, ok := r.reads[rs.ID]; ok {
 				delete(r.reads, rs.ID)
-				r.readyReads = append(r.readyReads, readyRead{readRequest: req, index: rs.Index})
+				r.readyReads = append(r.readyReads, readyRead[C]{readRequest: req, index: rs.Index})
 			}
 		}
 		r.node.Advance()
@@ -306,13 +330,13 @@ func (r *Replica) HandleReady(p Persister, s Sender) (Output, error) {
 
 // maybeSnapshot takes a snapshot once SnapshotEvery entries have been
 // applied since the last one. The snapshot covers exactly the applied
-// entries, so the store's state is exactly the snapshot's.
-func (r *Replica) maybeSnapshot(p Persister, out *Output) error {
+// entries, so the state is exactly the snapshot's.
+func (r *Machine[C, R]) maybeSnapshot(p Persister, out *OutputOf[R]) error {
 	st := r.node.Status()
 	if r.snapshotEvery == 0 || st.Applied < st.SnapshotIndex+r.snapshotEvery {
 		return nil
 	}
-	snap, err := r.node.Compact(st.Applied, r.store.Snapshot())
+	snap, err := r.node.Compact(st.Applied, r.state.Snapshot())
 	if err != nil {
 		return fmt.Errorf("replica: take a snapshot: %w", err)
 	}
@@ -323,30 +347,30 @@ func (r *Replica) maybeSnapshot(p Persister, out *Output) error {
 	return nil
 }
 
-// serveReads answers the ReadIndex GETs whose read point has been applied,
-// from the store (ReadIndex step 4).
-func (r *Replica) serveReads() []Response {
+// serveReads answers the ReadIndex reads whose read point has been applied,
+// from the state (ReadIndex step 4).
+func (r *Machine[C, R]) serveReads() []ResponseOf[R] {
 	applied := r.node.Status().Applied
-	var out []Response
+	var out []ResponseOf[R]
 	kept := r.readyReads[:0]
 	for _, rr := range r.readyReads {
 		if rr.index > applied {
 			kept = append(kept, rr)
 			continue
 		}
-		res, err := r.store.Apply(kv.Command{Op: kv.OpGet, Key: rr.key})
-		out = append(out, Response{Ticket: rr.ticket, Result: res, Err: err})
+		res, err := r.state.Read(rr.cmd)
+		out = append(out, ResponseOf[R]{Ticket: rr.ticket, Result: res, Err: err})
 	}
 	r.readyReads = kept
 	return out
 }
 
 // dropUpTo fails the waiting requests whose entries are at or below index.
-func (r *Replica) dropUpTo(index uint64) []Response {
-	var out []Response
+func (r *Machine[C, R]) dropUpTo(index uint64) []ResponseOf[R] {
+	var out []ResponseOf[R]
 	for _, idx := range slices.Sorted(maps.Keys(r.pending)) {
 		if idx <= index {
-			out = append(out, Response{Ticket: r.pending[idx].ticket, Err: ErrProposalDropped})
+			out = append(out, ResponseOf[R]{Ticket: r.pending[idx].ticket, Err: ErrProposalDropped})
 			delete(r.pending, idx)
 		}
 	}
@@ -355,18 +379,18 @@ func (r *Replica) dropUpTo(index uint64) []Response {
 
 // apply applies one committed entry and returns the answer for the request
 // waiting on it, if it was submitted here.
-func (r *Replica) apply(e raft.Entry) (*Response, error) {
-	var res kv.Result
+func (r *Machine[C, R]) apply(e raft.Entry) (*ResponseOf[R], error) {
+	var res R
 	var applyErr error
 	if !e.IsNoop() {
-		var cmd kv.Command
-		if err := cmd.UnmarshalBinary(e.Data); err != nil {
+		cmd, err := r.state.Decode(e.Data)
+		if err != nil {
 			return nil, fmt.Errorf("replica: apply entry %d: %w", e.Index, err)
 		}
 		// An error here (such as a stale request) is a deterministic
 		// outcome of the command, the same on every replica: it goes back
 		// to the client and does not stop the node.
-		res, applyErr = r.store.Apply(cmd)
+		res, applyErr = r.state.Apply(cmd)
 	}
 	w, ok := r.pending[e.Index]
 	if !ok {
@@ -375,31 +399,31 @@ func (r *Replica) apply(e raft.Entry) (*Response, error) {
 	delete(r.pending, e.Index)
 	if w.term != e.Term {
 		// Another leader's entry took this index: ours was overwritten.
-		return &Response{Ticket: w.ticket, Err: ErrProposalDropped}, nil
+		return &ResponseOf[R]{Ticket: w.ticket, Err: ErrProposalDropped}, nil
 	}
-	return &Response{Ticket: w.ticket, Result: res, Err: applyErr}, nil
+	return &ResponseOf[R]{Ticket: w.ticket, Result: res, Err: applyErr}, nil
 }
 
 // dropStale fails the waiting requests once this node is no longer the
 // leader of the term they were proposed in: it can no longer be sure what
 // happens to their entries.
-func (r *Replica) dropStale() []Response {
+func (r *Machine[C, R]) dropStale() []ResponseOf[R] {
 	st := r.node.Status()
 	if st.Role == r.role && st.Term == r.term {
 		return nil
 	}
 	r.role, r.term = st.Role, st.Term
-	var out []Response
+	var out []ResponseOf[R]
 	for _, idx := range slices.Sorted(maps.Keys(r.pending)) { // sorted: deterministic
 		if w := r.pending[idx]; st.Role != raft.Leader || w.term != st.Term {
 			delete(r.pending, idx)
-			out = append(out, Response{Ticket: w.ticket, Err: ErrProposalDropped})
+			out = append(out, ResponseOf[R]{Ticket: w.ticket, Err: ErrProposalDropped})
 		}
 	}
 	// Raft forgets unconfirmed reads when leadership changes. Reads with a
 	// confirmed read point stay: answering them later is still correct.
 	for _, id := range slices.Sorted(maps.Keys(r.reads)) {
-		out = append(out, Response{Ticket: r.reads[id].ticket, Err: ErrProposalDropped})
+		out = append(out, ResponseOf[R]{Ticket: r.reads[id].ticket, Err: ErrProposalDropped})
 		delete(r.reads, id)
 	}
 	return out
@@ -407,18 +431,18 @@ func (r *Replica) dropStale() []Response {
 
 // DropAll fails every waiting request with err, for a node that is
 // shutting down.
-func (r *Replica) DropAll(err error) []Response {
-	var out []Response
+func (r *Machine[C, R]) DropAll(err error) []ResponseOf[R] {
+	var out []ResponseOf[R]
 	for _, idx := range slices.Sorted(maps.Keys(r.pending)) {
-		out = append(out, Response{Ticket: r.pending[idx].ticket, Err: err})
+		out = append(out, ResponseOf[R]{Ticket: r.pending[idx].ticket, Err: err})
 		delete(r.pending, idx)
 	}
 	for _, id := range slices.Sorted(maps.Keys(r.reads)) {
-		out = append(out, Response{Ticket: r.reads[id].ticket, Err: err})
+		out = append(out, ResponseOf[R]{Ticket: r.reads[id].ticket, Err: err})
 		delete(r.reads, id)
 	}
 	for _, rr := range r.readyReads {
-		out = append(out, Response{Ticket: rr.ticket, Err: err})
+		out = append(out, ResponseOf[R]{Ticket: rr.ticket, Err: err})
 	}
 	r.readyReads = nil
 	return out

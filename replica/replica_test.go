@@ -22,6 +22,7 @@ type journal struct {
 	calls     []string
 	failing   bool
 	sent      []raft.Message
+	entries   []raft.Entry // everything saved, in order
 	snapshots []raft.Snapshot
 }
 
@@ -42,6 +43,7 @@ func (j *journal) Save(hs raft.HardState, entries []raft.Entry) error {
 	if j.failing {
 		return errors.New("disk failed")
 	}
+	j.entries = append(j.entries, entries...)
 	return nil
 }
 
