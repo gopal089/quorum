@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/anishathalye/porcupine"
 )
 
 // put, appendOp, get and del build operations: client, key, value, the
@@ -168,6 +170,24 @@ func TestVisualize(t *testing.T) {
 	b, err := os.ReadFile(path)
 	if err != nil || !strings.Contains(string(b), "<html") {
 		t.Fatalf("visualization: %d bytes, %v", len(b), err)
+	}
+}
+
+// TestVisualizeSurvivesAModelThatIsNotDeterministic checks that a model
+// that changes its mind makes Visualize fail instead of panic, so that the
+// failing run is still reported.
+func TestVisualizeSurvivesAModelThatIsNotDeterministic(t *testing.T) {
+	steps := 0
+	model := porcupine.Model{
+		Init: func() any { return 0 },
+		Step: func(st, _, _ any) (bool, any) { steps++; return steps == 1, st },
+	}
+	r := check(model, []porcupine.Operation{{Input: 1, Output: 1, Call: 0, Return: 1}}, 0)
+	if !r.Linearizable {
+		t.Fatal("setup: the first look at the history should pass")
+	}
+	if err := r.Visualize(filepath.Join(t.TempDir(), "viz.html")); err == nil || !strings.Contains(err.Error(), "different answers") {
+		t.Fatalf("Visualize = %v, want an error about the model", err)
 	}
 }
 

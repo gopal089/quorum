@@ -120,7 +120,16 @@ func check(model porcupine.Model, ops []porcupine.Operation, timeout time.Durati
 // to path. For a history that is not linearizable it shows, per key, the
 // longest valid ordering the checker found and the operation that could not
 // be fitted in.
-func (r Result) Visualize(path string) error {
+func (r Result) Visualize(path string) (err error) {
+	defer func() {
+		// To draw the states, Porcupine goes through the ordering again, and
+		// it panics if the model does not agree with itself. That is what a
+		// bug such as a loop over a map in shard.History leads to, and just
+		// then the rest of the report matters.
+		if p := recover(); p != nil {
+			err = fmt.Errorf("checker: cannot draw the history, because the model gave different answers the second time: %v", p)
+		}
+	}()
 	return porcupine.VisualizePath(r.model, r.info, path)
 }
 

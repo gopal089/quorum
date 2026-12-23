@@ -152,15 +152,16 @@ func (o outcome) save(dir string) ([]string, error) {
 		fmt.Fprintf(&b, "\n(the event log was not kept: run the replay command to see it)\n")
 	}
 	files := []string{base + ".txt"}
-	if err := os.WriteFile(files[0], []byte(b.String()), 0o644); err != nil {
-		return nil, fmt.Errorf("save seed %d: %w", o.cfg.Seed, err)
-	}
 	if o.sim != nil && o.broke(Linearizability) {
 		html := base + ".html"
 		if err := o.lin.Visualize(html); err != nil {
-			return files, fmt.Errorf("save the visualization of seed %d: %w", o.cfg.Seed, err)
+			fmt.Fprintf(&b, "\nno visualization: %v\n", err)
+		} else {
+			files = append(files, html)
 		}
-		files = append(files, html)
+	}
+	if err := os.WriteFile(files[0], []byte(b.String()), 0o644); err != nil {
+		return nil, fmt.Errorf("save seed %d: %w", o.cfg.Seed, err)
 	}
 	return files, nil
 }
