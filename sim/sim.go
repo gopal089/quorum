@@ -107,7 +107,7 @@ type simNode struct {
 	appliedBase     uint64         // the snapshot the state machine started from
 	downUntil       int            // tick at which a crashed node restarts
 	tickets         map[replica.Ticket]ticketInfo
-	crashAfterReady bool // crash right after the next Ready (mid-write crash)
+	crashAfterReady string // if set, crash right after the next Ready, for this reason (mid-write crash)
 }
 
 // ticketInfo remembers which client request a replica ticket belongs to.
@@ -373,7 +373,7 @@ func (s *Sim) crash(sn *simNode, downtime int, why string) {
 	if sn.rep == nil {
 		return
 	}
-	sn.rep, sn.applied, sn.appliedBase, sn.tickets, sn.crashAfterReady = nil, nil, 0, nil, false
+	sn.rep, sn.applied, sn.appliedBase, sn.tickets, sn.crashAfterReady = nil, nil, 0, nil, ""
 	s.stats.Crashes++
 	sn.downUntil = forever
 	detail := why
@@ -479,8 +479,8 @@ func (s *Sim) afterStep(sn *simNode, before raft.Status, cause *raft.Message) {
 	if after.Role == raft.Leader && after.Commit > before.Commit {
 		s.recordCommit(sn, before.Commit, after)
 	}
-	if sn.crashAfterReady {
-		s.crash(sn, s.downtime(), " right after saving and sending a client's new entry, before it could commit")
+	if sn.crashAfterReady != "" {
+		s.crash(sn, s.downtime(), sn.crashAfterReady)
 	}
 }
 

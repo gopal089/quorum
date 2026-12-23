@@ -130,16 +130,23 @@ func (s *Sim) deliverRequest(req *clientRequest) {
 		s.respond(sn, *resp)
 	} else {
 		st := sn.rep.Status()
-		s.record(Event{Kind: EvPropose, Node: sn.id, Term: st.Term, First: st.LastIndex, Last: st.LastIndex,
-			Detail: fmt.Sprintf("c%d's %s", req.client+1, s.service.describe(req.cmd))})
+		ev := Event{Kind: EvPropose, Node: sn.id, Term: st.Term, First: st.LastIndex, Last: st.LastIndex,
+			Detail: fmt.Sprintf("c%d's %s", req.client+1, s.service.describe(req.cmd))}
 		// A crash in the middle of a client's request: before the new entry
 		// is saved, or after it is saved and sent but before it commits.
+		early, late := " right after taking a client's request into its log, before saving it",
+			" right after saving and sending a client's new entry, before it could commit"
+		if st.LastIndex == before.LastIndex { // a read, answered with ReadIndex
+			ev.Kind, ev.First, ev.Last = EvRead, 0, 0
+			early, late = " right after accepting a client's read", " right after accepting a client's read"
+		}
+		s.record(ev)
 		if s.cfg.ClientCrashRate > 0 && !s.calm() && s.rng.Float64() < s.cfg.ClientCrashRate {
 			if s.rng.IntN(2) == 0 {
-				s.crash(sn, s.downtime(), " right after taking a client's request into its log, before saving it")
+				s.crash(sn, s.downtime(), early)
 				return
 			}
-			sn.crashAfterReady = true
+			sn.crashAfterReady = late
 		}
 	}
 	s.afterStep(sn, before, nil)

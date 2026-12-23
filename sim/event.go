@@ -61,6 +61,9 @@ const (
 	// EvInstall: a node replaced its state with leader Peer's snapshot of
 	// entries 1..Last.
 	EvInstall
+	// EvRead: a leader accepted a client's read, which does not go into the
+	// log.
+	EvRead
 )
 
 // The safety properties the simulator checks (Raft paper, Figure 3), plus
@@ -152,6 +155,8 @@ func (e Event) Text() string {
 	case EvInstall:
 		s = fmt.Sprintf("n%d is missing entries leader n%d has already deleted, so it INSTALLS n%d's snapshot of entries 1-%d (%s)",
 			e.Node, e.Peer, e.Peer, e.Last, e.Detail)
+	case EvRead:
+		s = fmt.Sprintf("n%d accepts %s: a read, so it does not go into the log", e.Node, e.Detail)
 	default:
 		s = fmt.Sprintf("event %d on n%d", e.Kind, e.Node)
 	}

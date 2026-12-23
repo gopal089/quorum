@@ -300,6 +300,32 @@ func TestEventsTellTheStory(t *testing.T) {
 	}
 }
 
+// TestReadsStayOutOfTheLog checks the story's lines about reads: a GET
+// never shows up as a new log entry, unless reads are sent through the log.
+func TestReadsStayOutOfTheLog(t *testing.T) {
+	for _, logReads := range []bool{false, true} {
+		cfg := CheckConfig(2)
+		cfg.LogReads = logReads
+		s := mustNew(t, cfg)
+		s.Run(CheckTicks)
+		reads, logged := 0, 0
+		for _, e := range s.Events() {
+			isRead := strings.Contains(e.Detail, "'s get(")
+			switch {
+			case e.Kind == EvRead && isRead:
+				reads++
+			case e.Kind == EvPropose && isRead:
+				logged++
+			case e.Kind == EvRead:
+				t.Errorf("not a read: %v", e)
+			}
+		}
+		if logReads && (reads > 0 || logged < 10) || !logReads && (reads < 10 || logged > 0) {
+			t.Errorf("LogReads %v: %d reads were announced as reads and %d as log entries", logReads, reads, logged)
+		}
+	}
+}
+
 func TestConfigArgsRoundTrip(t *testing.T) {
 	want := ChaosConfig(99).withDefaults()
 	want.CalmAt, want.MaxOps, want.Bugs = 300, 25, bugs.DoubleVote|bugs.StaleRead
