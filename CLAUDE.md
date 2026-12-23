@@ -52,12 +52,14 @@ No Raft libraries (no etcd/raft, hashicorp/raft, dragonboat, etc.).
 
 - Commit and push your own work. Make small, meaningful commits as you go,
   one per logical step (e.g. "Add WAL record format", "Add crash recovery
-  tests"), with clear messages.
+  tests"), with clear messages, and push after each one.
 - Before each commit, run `go test -race ./...` and commit only if it passes.
 - Never add AI co-author lines, "Generated with" lines or any AI attribution
   to commits, PR descriptions or files.
-- Work on one branch per prompt. At the end of each prompt: merge the branch
-  into main, push main to GitHub, and delete the merged branch.
+- Work on one branch per extension (such as `sharding`), however many prompts
+  it takes. Merge it into main only when the whole extension is finished and
+  all tests pass. Then push main, create an annotated tag, publish a GitHub
+  Release for it (v1.1, v1.2, v2.0), and delete the merged branch.
 - Never force-push, and never rewrite history that is already pushed.
 
 ## Finishing a task
