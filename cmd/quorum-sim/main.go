@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gopal089/quorum/checker"
 	"github.com/gopal089/quorum/kv"
+	"github.com/gopal089/quorum/shard"
 	"github.com/gopal089/quorum/sim"
 )
 
@@ -119,6 +119,9 @@ func parseFlags(args []string, stderr io.Writer) (sim.Config, sim.Profile, optio
 		name = "story"
 		if opts.check {
 			name = "check"
+			if scratch.Controller {
+				name = "controller"
+			}
 		}
 	}
 	p, ok := sim.ProfileByName(name)
@@ -187,23 +190,33 @@ func printCheck(w io.Writer, s *sim.Sim, p sim.Profile, opts options) error {
 		fmt.Fprintf(w, "Safety (Raft's guarantees, checked during the run): PASS\n")
 		fmt.Fprintf(w, "  Never two leaders in a term, logs always matched, every leader had every committed\n")
 		fmt.Fprintf(w, "  entry, and every node applied the same commands in the same order.\n")
+		if cfg.Controller {
+			fmt.Fprintf(w, "  All nodes made the same %d shard configurations, each one evenly spread and with as\n", st.Configs)
+			fmt.Fprintf(w, "  few shards moved as possible.\n")
+		}
 	}
 
-	history := s.History()
-	res := checker.Check(history, time.Minute)
+	what := "the data"
+	if cfg.Controller {
+		what = "the shard controller"
+	}
+	res := s.CheckLinearizable(time.Minute)
 	switch {
 	case res.TimedOut:
 		fmt.Fprintf(w, "\nLinearizability (Porcupine): UNKNOWN. The check took too long and gave up;\n")
 		fmt.Fprintf(w, "  no violation was found, but none was ruled out either.\n")
 	case res.Linearizable:
 		fmt.Fprintf(w, "\nLinearizability (Porcupine): PASS\n")
-		fmt.Fprintf(w, "  All %d operations can be explained by one copy of the data, changed one operation\n", res.Operations)
+		fmt.Fprintf(w, "  All %d operations can be explained by one copy of %s, changed one operation\n", res.Operations, what)
 		fmt.Fprintf(w, "  at a time, each at some moment between its request and its answer.\n")
 	default:
 		failed = true
 		fmt.Fprintf(w, "\nLinearizability (Porcupine): FAIL\n")
-		fmt.Fprintf(w, "  The clients saw answers that no single copy of the data could have given, on key %s:\n",
-			strings.Join(res.BadKeys, ", "))
+		where := ""
+		if len(res.BadKeys) > 0 {
+			where = ", on key " + strings.Join(res.BadKeys, ", ")
+		}
+		fmt.Fprintf(w, "  The clients saw answers that no single copy of %s could have given%s:\n", what, where)
 		fmt.Fprintf(w, "  no order of the operations, each placed between its request and its answer, explains\n")
 		fmt.Fprintf(w, "  them all. (A read returning a value that a finished write had already replaced is one\n")
 		fmt.Fprintf(w, "  way this happens.)\n")
@@ -220,8 +233,12 @@ func printCheck(w io.Writer, s *sim.Sim, p sim.Profile, opts options) error {
 	}
 
 	if failed {
-		fmt.Fprintf(w, "\nRESULT: FAIL (seed %d). Replay: go run ./cmd/quorum-sim -profile %s -seed %d -check%s\n",
-			cfg.Seed, p.Name, cfg.Seed, bugsFlag(cfg))
+		controller := ""
+		if cfg.Controller && !p.Config(cfg.Seed).Controller {
+			controller = " -controller"
+		}
+		fmt.Fprintf(w, "\nRESULT: FAIL (seed %d). Replay: go run ./cmd/quorum-sim -profile %s%s -seed %d -check%s\n",
+			cfg.Seed, p.Name, controller, cfg.Seed, bugsFlag(cfg))
 		if !opts.events {
 			fmt.Fprintf(w, "Add -events to see everything that happened.\n")
 		}
@@ -271,8 +288,12 @@ func printHeader(w io.Writer, cfg sim.Config, p sim.Profile, ticks int) {
 	case cfg.Clients == 0:
 		fmt.Fprintln(w, "  Clients:  none (add -ops 20 to see client requests replicated).")
 	case cfg.MaxOps > 0:
-		fmt.Fprintf(w, "  Clients:  %d clients, %d operations in all (put, get, append, delete), each sent to whoever they think leads.\n",
-			cfg.Clients, cfg.MaxOps)
+		what := "put, get, append, delete"
+		if cfg.Controller {
+			what = "join, leave, query"
+		}
+		fmt.Fprintf(w, "  Clients:  %d clients, %d operations in all (%s), each sent to whoever they think leads.\n",
+			cfg.Clients, cfg.MaxOps, what)
 	default:
 		fmt.Fprintf(w, "  Clients:  %d clients, each starting a new operation with a %s chance per tick.\n", cfg.Clients, percent(cfg.OpRate))
 	}
@@ -287,6 +308,9 @@ func printHeader(w io.Writer, cfg sim.Config, p sim.Profile, ticks int) {
 	}
 	raft = append(raft, reads, fmt.Sprintf("PreVote %s, CheckQuorum %s", onOff(!cfg.NoPreVote), onOff(!cfg.NoCheckQuorum)))
 	fmt.Fprintf(w, "  Raft:     %s.\n", strings.Join(raft, "; "))
+	if cfg.Controller {
+		fmt.Fprintf(w, "  Service:  the shard controller, with %d shards. Clients add and remove %d different groups.\n", shard.Count, cfg.Groups)
+	}
 	if cfg.Bugs != 0 {
 		fmt.Fprintf(w, "  BUG:      planted bug %s (%s).\n", cfg.Bugs, cfg.Bugs.Describe())
 	}
@@ -324,7 +348,11 @@ func printSummary(w io.Writer, s *sim.Sim, cfg sim.Config) {
 	if st.Ops > 0 {
 		fmt.Fprintf(w, "  Clients:   %d operations: %d answered, %d given up on (outcome unknown), %d requests resent\n",
 			st.Ops, st.OpsDone, st.OpsUnknown, st.Retries)
-		fmt.Fprintf(w, "  Data:      %s\n", finalData(s, cfg))
+		if cfg.Controller {
+			fmt.Fprintf(w, "  Shards:    %s\n", finalConfig(s, cfg))
+		} else {
+			fmt.Fprintf(w, "  Data:      %s\n", finalData(s, cfg))
+		}
 	}
 	if v := s.Violations(); len(v) > 0 {
 		fmt.Fprintf(w, "  Safety:    BROKEN, %d violation(s). First: %s\n", len(v), v[0])
@@ -333,23 +361,22 @@ func printSummary(w io.Writer, s *sim.Sim, cfg sim.Config) {
 		fmt.Fprintln(w, "             every leader had every committed entry, and every node applied the same")
 		fmt.Fprintln(w, "             commands in the same order.")
 	}
-	fmt.Fprintf(w, "\nThe same seed always tells the same story. Try another one: go run ./cmd/quorum-sim -seed %d\n", cfg.Seed+1)
-	fmt.Fprintf(w, "Or check a harsher run for linearizability: go run ./cmd/quorum-sim -seed %d -check\n", cfg.Seed)
+	flags := ""
+	if cfg.Controller {
+		flags = "-controller "
+	}
+	fmt.Fprintf(w, "\nThe same seed always tells the same story. Try another one: go run ./cmd/quorum-sim %s-seed %d\n", flags, cfg.Seed+1)
+	fmt.Fprintf(w, "Or check a harsher run for linearizability: go run ./cmd/quorum-sim %s-seed %d -check\n", flags, cfg.Seed)
 }
 
 // finalData lists the keys in the store of the running node that has
 // applied the most entries.
 func finalData(s *sim.Sim, cfg sim.Config) string {
-	var store *kv.Store
-	var best uint64
-	for id := uint64(1); id <= uint64(cfg.Nodes); id++ {
-		if st, up := s.Status(id); up && (store == nil || st.Applied > best) {
-			store, best = s.Store(id), st.Applied
-		}
-	}
-	if store == nil {
+	id := mostApplied(s, cfg)
+	if id == 0 {
 		return "(every node is down)"
 	}
+	store := s.Store(id)
 	var pairs []string
 	for _, k := range store.Keys() {
 		if res, _ := store.Apply(kv.Command{Op: kv.OpGet, Key: k}); res.Found {
@@ -360,6 +387,32 @@ func finalData(s *sim.Sim, cfg sim.Config) string {
 		return "(empty)"
 	}
 	return strings.Join(pairs, " ")
+}
+
+// finalConfig describes the newest shard configuration of the running node
+// that has applied the most entries.
+func finalConfig(s *sim.Sim, cfg sim.Config) string {
+	id := mostApplied(s, cfg)
+	if id == 0 {
+		return "(every node is down)"
+	}
+	newest, err := s.Controller(id).Query(shard.Latest)
+	if err != nil {
+		return err.Error()
+	}
+	return newest.String()
+}
+
+// mostApplied returns the running node that has applied the most entries,
+// or 0 if every node is down.
+func mostApplied(s *sim.Sim, cfg sim.Config) uint64 {
+	var id, best uint64
+	for n := uint64(1); n <= uint64(cfg.Nodes); n++ {
+		if st, up := s.Status(n); up && (id == 0 || st.Applied > best) {
+			id, best = n, st.Applied
+		}
+	}
+	return id
 }
 
 func percent(f float64) string {

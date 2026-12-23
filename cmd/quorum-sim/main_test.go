@@ -97,6 +97,50 @@ func TestCheckCatchesStaleReads(t *testing.T) {
 	}
 }
 
+func TestControllerStory(t *testing.T) {
+	story, err := runSim(t, "-controller", "-seed", "2", "-ops", "14")
+	if err != nil {
+		t.Fatalf("run: %v\n%s", err, story)
+	}
+	for _, want := range []string{
+		"the shard controller, with 64 shards", "14 operations in all (join, leave, query)",
+		"makes configuration 1 (shards per group: g", "SNAPSHOT of its configurations",
+		"accepts c", "Safety:    OK", "Shards:    configuration ", "go run ./cmd/quorum-sim -controller -seed 3",
+	} {
+		if !strings.Contains(story, want) {
+			t.Errorf("output has no %q:\n%s", want, story)
+		}
+	}
+	if strings.Contains(story, "put(") || strings.Contains(story, "key-value") {
+		t.Errorf("the shard controller's story mentions the key-value store:\n%s", story)
+	}
+}
+
+func TestControllerCheck(t *testing.T) {
+	out, err := runSim(t, "-controller", "-seed", "7", "-check")
+	if err != nil {
+		t.Fatalf("-check on correct code: %v\n%s", err, out)
+	}
+	for _, want := range []string{"controller profile", "All nodes made the same", "one copy of the shard controller", "RESULT: PASS"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output has no %q:\n%s", want, out)
+		}
+	}
+	// A failing run is explained and can be replayed, whichever way the
+	// controller was asked for. (Planted bug (c), two votes in one term.)
+	for _, args := range [][]string{{"-controller"}, {"-profile", "chaos", "-controller"}} {
+		out, err := runSim(t, append(args, "-seed", "1", "-check", "-bugs", "double-vote")...)
+		if !errors.Is(err, errFail) {
+			t.Fatalf("%v with a planted bug: %v, want a failure\n%s", args, err, out)
+		}
+		_, replay, _ := strings.Cut(out, "Replay: go run ./cmd/quorum-sim ")
+		replay, _, _ = strings.Cut(replay, "\n")
+		if again, err := runSim(t, strings.Fields(replay)...); !errors.Is(err, errFail) || again != out {
+			t.Errorf("the replay command of %v, %q, printed something else (%v)", args, replay, err)
+		}
+	}
+}
+
 func TestFlags(t *testing.T) {
 	if out, err := runSim(t, "-help"); err != nil || !strings.Contains(out, "-profile") {
 		t.Fatalf("-help = %v\n%s", err, out)

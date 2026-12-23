@@ -63,10 +63,14 @@ type appliedRecord struct {
 
 type rejectKey struct{ leader, term, index uint64 }
 
+// snapRecord is a state, or a snapshot of one.
 type snapRecord struct {
-	hash uint64 // hash of the snapshot's data
+	hash uint64
 	node uint64 // first node seen with it
 }
+
+// requestKey names a client's request.
+type requestKey struct{ client, seq uint64 }
 
 // logChange describes what persist did to a node's saved log.
 type logChange struct {
@@ -169,6 +173,22 @@ func (s *Sim) checkSnapshot(node uint64, snap raft.Snapshot) {
 	if rec.hash != sum {
 		s.violation(StateMachineSafety, fmt.Sprintf("n%d's snapshot of entries 1-%d holds a different state from n%d's",
 			node, snap.Index, rec.node))
+	}
+}
+
+// checkState checks that nodes that have applied the same entries hold the
+// same state. (That they apply the same entries is checked in apply; this
+// catches a state machine that does not do the same with them everywhere.)
+func (s *Sim) checkState(sn *simNode) {
+	index, sum := sn.appliedBase+uint64(len(sn.applied)), sn.rep.Hash()
+	rec, seen := s.states[index]
+	if !seen {
+		s.states[index] = snapRecord{hash: sum, node: sn.id}
+		return
+	}
+	if rec.hash != sum {
+		s.violation(StateMachineSafety, fmt.Sprintf("n%d and n%d both applied entries 1-%d, but their states differ",
+			sn.id, rec.node, index))
 	}
 }
 

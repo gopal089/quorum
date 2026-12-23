@@ -171,7 +171,7 @@ func (s *Sim) deliverResponse(resp *clientResponse) {
 	}
 	var notLeader *replica.NotLeaderError
 	switch {
-	case resp.err == nil:
+	case resp.err == nil || s.service.isAnswer(resp.err):
 		s.finishOp(c, resp)
 	case errors.As(resp.err, &notLeader):
 		c.leader = notLeader.Leader
@@ -255,8 +255,23 @@ func (s *Sim) records() []clientRecord {
 
 // History returns every client operation on the key-value store so far, in
 // the order they were started. Operations still waiting for an answer are
-// marked Unknown.
-func (s *Sim) History() []checker.Operation { return kvHistory(s.records()) }
+// marked Unknown. (With Config.Controller there are none: see
+// ControllerHistory.)
+func (s *Sim) History() []checker.Operation {
+	if _, ok := s.service.(kvService); !ok {
+		return nil
+	}
+	return kvHistory(s.records())
+}
+
+// ControllerHistory is History for a cluster that runs the shard
+// controller.
+func (s *Sim) ControllerHistory() []checker.ControllerOperation {
+	if _, ok := s.service.(*controllerService); !ok {
+		return nil
+	}
+	return controllerHistory(s.records())
+}
 
 // CheckLinearizable checks everything the clients saw so far for
 // linearizability, giving up after timeout (0 means no limit).

@@ -26,7 +26,7 @@ const (
 	Panic           = "Panic"
 )
 
-var allProperties = []string{ElectionSafety, LogMatching, LeaderCompleteness, StateMachineSafety, Linearizability, Simulator, Panic}
+var allProperties = []string{ElectionSafety, LogMatching, LeaderCompleteness, StateMachineSafety, Rebalancing, Linearizability, Simulator, Panic}
 
 // seedCount is how many seeds a suite test runs: $QUORUM_SIM_SEEDS if set
 // (the weekly CI job sets 100000), otherwise def, or a tenth of it with
@@ -112,11 +112,14 @@ func runOne(p Profile, cfg Config) (o outcome) {
 	if d := logMatchingProblem(s); d != "" && !seen[LogMatching] {
 		o.problems = append(o.problems, problem{LogMatching, d})
 	}
-	o.lin = checker.Check(s.History(), time.Minute)
+	o.lin = s.CheckLinearizable(time.Minute)
 	if !o.lin.Linearizable {
+		what := "the shard controller"
+		if len(o.lin.BadKeys) > 0 {
+			what = fmt.Sprintf("the data (keys %s)", strings.Join(o.lin.BadKeys, ", "))
+		}
 		o.problems = append(o.problems, problem{Linearizability, fmt.Sprintf(
-			"the clients' history of %d operations cannot be explained by a single copy of the data (keys %s)",
-			o.lin.Operations, strings.Join(o.lin.BadKeys, ", "))})
+			"the clients' history of %d operations cannot be explained by a single copy of %s", o.lin.Operations, what)})
 	}
 	return o
 }
@@ -215,6 +218,8 @@ func (st *suiteTotals) add(o outcome) {
 	st.OpsUnknown += s.OpsUnknown
 	st.Snapshots += s.Snapshots
 	st.Installs += s.Installs
+	st.Repeated += s.Repeated
+	st.Configs += s.Configs
 	st.contested += contestedTerms(o.sim.Events())
 	st.checked += o.lin.Operations
 	if o.lin.TimedOut {
@@ -223,8 +228,12 @@ func (st *suiteTotals) add(o outcome) {
 }
 
 func (st *suiteTotals) String() string {
-	return fmt.Sprintf("%d elections, %d contested terms, %d crashes (%d power cuts), %d partitions, %d conflicting entries deleted, %d snapshots taken, %d installed from a leader, %d client operations (%d with unknown outcome), %d checked for linearizability, %d checks timed out",
-		st.Elections, st.contested, st.Crashes, st.PowerCuts, st.Partitions, st.Truncated, st.Snapshots, st.Installs, st.Ops, st.OpsUnknown, st.checked, st.timeouts)
+	s := fmt.Sprintf("%d elections, %d contested terms, %d crashes (%d power cuts), %d partitions, %d conflicting entries deleted, %d snapshots taken, %d installed from a leader, %d client operations (%d with unknown outcome), %d checked for linearizability, %d checks timed out, %d repeated requests in the logs",
+		st.Elections, st.contested, st.Crashes, st.PowerCuts, st.Partitions, st.Truncated, st.Snapshots, st.Installs, st.Ops, st.OpsUnknown, st.checked, st.timeouts, st.Repeated)
+	if st.Configs > 0 {
+		s += fmt.Sprintf(", %d shard configurations made", st.Configs)
+	}
+	return s
 }
 
 // runSuite runs n seeds of profile p, starting at first, in parallel and
@@ -389,6 +398,31 @@ func TestLinearizable(t *testing.T) {
 	t.Logf("%d seeds (%d to %d): %s", seeds, first, first+int64(seeds)-1, totals)
 	if totals.Partitions < seeds || totals.PowerCuts < seeds/2 || totals.Ops < seeds*50 || totals.Installs < seeds {
 		t.Fatalf("the check settings are too gentle to prove anything: %s", totals)
+	}
+}
+
+// TestShardController runs the controller profile (1,000 seeds by default):
+// the shard controller instead of the key-value store, with five clients
+// adding, removing and reading groups while the network splits, nodes crash
+// and power cuts hit. On top of Raft's properties it checks every
+// configuration on every node:
+//
+//   - State Machine Safety: every node makes the same configurations and
+//     remembers the same requests.
+//   - Rebalancing: each configuration follows from the one before it by the
+//     rules: one group more or less, shards spread evenly, as few of them
+//     moved as possible.
+//   - Linearizability: the clients' history, checked by Porcupine. This is
+//     what a request carried out twice would break.
+func TestShardController(t *testing.T) {
+	seeds, first := seedCount(t, 1000), firstSeed(t)
+	p, _ := ProfileByName("controller")
+	failures, totals := runSuite(t, p, first, seeds)
+	reportByProperty(t, failures, seeds)
+	t.Logf("%d seeds (%d to %d): %s", seeds, first, first+int64(seeds)-1, totals)
+	if totals.Partitions < seeds || totals.PowerCuts < seeds/2 || totals.Installs < seeds/2 ||
+		totals.Configs < seeds*20 || totals.Repeated < seeds*5 {
+		t.Fatalf("the controller settings are too gentle to prove anything: %s", totals)
 	}
 }
 

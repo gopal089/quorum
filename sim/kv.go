@@ -64,6 +64,20 @@ func (kvService) describeAnswer(cmd, res any, _ error) string {
 	}
 }
 
+// isAnswer: every error of the store is one that a correct client and
+// cluster never cause.
+func (kvService) isAnswer(error) bool { return false }
+
+func (kvService) sender(data []byte) (client, seq uint64) {
+	var cmd kv.Command
+	if err := cmd.UnmarshalBinary(data); err != nil {
+		return 0, 0
+	}
+	return cmd.ClientID, cmd.Seq
+}
+
+func (kvService) applied(*Sim, *simNode, bool) {}
+
 func (kvService) check(history []clientRecord, timeout time.Duration) checker.Result {
 	return checker.Check(kvHistory(history), timeout)
 }

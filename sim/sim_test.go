@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gopal089/quorum/checker"
 	"github.com/gopal089/quorum/internal/bugs"
 	"github.com/gopal089/quorum/raft"
 )
@@ -170,7 +169,7 @@ func TestCrashedNodeCatchesUp(t *testing.T) {
 // TestSameSeedSameRun runs each seed twice and expects identical histories.
 func TestSameSeedSameRun(t *testing.T) {
 	for seed := int64(1); seed <= 20; seed++ {
-		for _, profile := range []func(int64) Config{ChaosConfig, CheckConfig} {
+		for _, profile := range []func(int64) Config{ChaosConfig, CheckConfig, ControllerConfig} {
 			a, b := mustNew(t, profile(seed)), mustNew(t, profile(seed))
 			a.Run(400)
 			b.Run(400)
@@ -178,7 +177,7 @@ func TestSameSeedSameRun(t *testing.T) {
 				t.Fatalf("seed %d: two runs differ:\n--- first ---\n%s\n--- second ---\n%s",
 					seed, tail(a.EventLog(), 20), tail(b.EventLog(), 20))
 			}
-			if a.Stats() != b.Stats() || fmt.Sprint(a.History()) != fmt.Sprint(b.History()) {
+			if a.Stats() != b.Stats() || fmt.Sprint(a.History(), a.ControllerHistory()) != fmt.Sprint(b.History(), b.ControllerHistory()) {
 				t.Fatalf("seed %d: stats or client histories differ", seed)
 			}
 		}
@@ -329,6 +328,7 @@ func TestReadsStayOutOfTheLog(t *testing.T) {
 func TestConfigArgsRoundTrip(t *testing.T) {
 	want := ChaosConfig(99).withDefaults()
 	want.CalmAt, want.MaxOps, want.Bugs = 300, 25, bugs.DoubleVote|bugs.StaleRead
+	want.Controller, want.Groups = true, 5
 	var got Config
 	fs := flag.NewFlagSet("test", flag.ContinueOnError)
 	got.RegisterFlags(fs)
@@ -358,6 +358,7 @@ func TestConfigValidation(t *testing.T) {
 		{MaxEntriesPerMsg: -1},
 		{Clients: -1},
 		{RequestTimeout: 50, GiveUpAfter: 10},
+		{Controller: true, Groups: -1},
 	} {
 		if _, err := New(cfg); err == nil {
 			t.Errorf("New(%+v) succeeded, want an error", cfg)
@@ -547,12 +548,13 @@ func TestLogStaysBoundedInSim(t *testing.T) {
 // snapshot, its own or one from the leader, either before the snapshot is
 // written or right after, before the rest of its state. Every node must
 // come back to a consistent state: no safety violation, the cluster
-// converges, and the clients' history is linearizable.
+// converges, and the clients' history is linearizable. The first 100 seeds
+// run the key-value store, the rest the shard controller.
 func TestPowerCutsWhileSnapshotting(t *testing.T) {
 	cuts := 0
-	for seed := int64(1); seed <= 100; seed++ {
+	for seed := int64(1); seed <= 140; seed++ {
 		s := mustNew(t, Config{Seed: seed, Clients: 3, OpRate: 1, DropRate: 0.05, CrashRate: 0.01,
-			PowerCutRate: 0.1, SnapshotEvery: 3, KeepEntries: 1, CalmAt: 800})
+			PowerCutRate: 0.1, SnapshotEvery: 3, KeepEntries: 1, CalmAt: 800, Controller: seed > 100})
 		s.Run(800)
 		if !s.RunUntil(s.Converged, 600) {
 			t.Fatalf("seed %d: did not converge after the chaos stopped\nreplay: %s", seed, replayHint(s.Config(), s.Now()))
@@ -560,8 +562,8 @@ func TestPowerCutsWhileSnapshotting(t *testing.T) {
 		if v := s.Violations(); len(v) > 0 {
 			t.Fatalf("seed %d: %v\nreplay: %s", seed, v[0], replayHint(s.Config(), s.Now()))
 		}
-		if r := checker.Check(s.History(), time.Minute); !r.Linearizable {
-			t.Fatalf("seed %d: history not linearizable on keys %v", seed, r.BadKeys)
+		if r := s.CheckLinearizable(time.Minute); !r.Linearizable {
+			t.Fatalf("seed %d: history not linearizable (keys %v)\nreplay: %s", seed, r.BadKeys, replayHint(s.Config(), s.Now()))
 		}
 		cuts += s.Stats().SnapshotPowerCuts
 	}

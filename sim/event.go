@@ -64,9 +64,14 @@ const (
 	// EvRead: a leader accepted a client's read, which does not go into the
 	// log.
 	EvRead
+	// EvConfig: a new configuration of the shard controller exists. Node is
+	// the first to have made it; the others follow as they apply the same
+	// entry.
+	EvConfig
 )
 
 // The safety properties the simulator checks (Raft paper, Figure 3), plus
+// Rebalancing for the shard controller (the rules of shard.CheckChange) and
 // Simulator for internal errors that should never happen. Linearizability
 // is checked separately, on the recorded history (see package checker).
 const (
@@ -74,6 +79,7 @@ const (
 	LogMatching        = "Log Matching"
 	LeaderCompleteness = "Leader Completeness"
 	StateMachineSafety = "State Machine Safety"
+	Rebalancing        = "Rebalancing"
 	Simulator          = "Simulator"
 )
 
@@ -157,6 +163,8 @@ func (e Event) Text() string {
 			e.Node, e.Peer, e.Peer, e.Last, e.Detail)
 	case EvRead:
 		s = fmt.Sprintf("n%d accepts %s: a read, so it does not go into the log", e.Node, e.Detail)
+	case EvConfig:
+		s = fmt.Sprintf("n%d makes %s", e.Node, e.Detail)
 	default:
 		s = fmt.Sprintf("event %d on n%d", e.Kind, e.Node)
 	}

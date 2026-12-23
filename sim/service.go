@@ -29,6 +29,15 @@ type service interface {
 	describeEntry(data []byte) string
 	// describeAnswer says what a client was told.
 	describeAnswer(cmd, res any, err error) string
+	// isAnswer reports whether err is an answer to the client, rather than
+	// a sign that something is broken.
+	isAnswer(err error) bool
+	// sender returns the client and sequence number of a log entry's
+	// command, or zeros if it has none.
+	sender(data []byte) (client, seq uint64)
+	// applied is called after node sn has applied entries or installed a
+	// snapshot, for checks that only make sense for this service.
+	applied(s *Sim, sn *simNode, installed bool)
 	// check checks what the clients saw for linearizability, giving up
 	// after timeout (0 means no limit).
 	check(history []clientRecord, timeout time.Duration) checker.Result

@@ -21,8 +21,15 @@
 //	go run ./cmd/quorum-sim -seed 133 -check -bugs stale-read
 //	go run ./cmd/quorum-sim -profile chaos -seed 3 -drop 0.3
 //
-// -profile picks named settings (story, chaos, leader-churn, check); any
-// other flag overrides one setting. The tests print a quorum-sim command
+// With -controller the cluster runs the shard controller instead of the
+// key-value store: its clients add and remove groups, and the story shows
+// each configuration it makes.
+//
+//	go run ./cmd/quorum-sim -controller -seed 42
+//	go run ./cmd/quorum-sim -controller -seed 7 -check
+//
+// -profile picks named settings (story, chaos, leader-churn, check,
+// controller); any other flag overrides one setting. The tests print a quorum-sim command
 // that replays any failing run. The exit status is 1 if the run broke
 // anything.
 package main

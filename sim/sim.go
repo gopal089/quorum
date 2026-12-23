@@ -19,7 +19,8 @@ import (
 // a run is fully determined by its Config.
 //
 // Each node is a real replica.Replica: the same code the server runs, from
-// Raft to the key-value store and the exactly-once session table. The
+// Raft to the key-value store and the exactly-once session table. (With
+// Config.Controller it is a replica of the shard controller instead.) The
 // simulator only replaces what is around it: time (Tick), the disk (which
 // power cuts can interrupt), and the network (which loses, delays and
 // reorders messages and can be partitioned).
@@ -42,10 +43,12 @@ import (
 //   - Leader Completeness: an entry committed in a term is in the log of
 //     every leader of a later term.
 //   - State Machine Safety: no two nodes apply different commands at the
-//     same index, and every node applies indexes in order without gaps.
+//     same index, every node applies indexes in order without gaps, and
+//     nodes that applied the same entries hold the same state.
+//   - Rebalancing (shard controller only): every configuration follows from
+//     the one before it by the rules, see shard.CheckChange.
 //
-// It also records every client operation (History) for the linearizability
-// checker.
+// It also records every client operation, for CheckLinearizable.
 type Sim struct {
 	cfg     Config
 	service service
@@ -71,6 +74,8 @@ type Sim struct {
 	committed  map[uint64]commitRecord  // term -> furthest commit made in it, for Leader Completeness
 	appliedAt  map[uint64]appliedRecord // index -> what was applied there, for State Machine Safety
 	snapshots  map[uint64]snapRecord    // index -> the state snapshots of it hold, for State Machine Safety
+	states     map[uint64]snapRecord    // index -> the state after applying it, for State Machine Safety
+	requests   map[requestKey]bool      // the clients' requests that have been applied
 	lastReject map[uint64]rejectKey     // node -> its last recorded rejection, to skip repeats
 
 	stats Stats
@@ -92,6 +97,8 @@ type Stats struct {
 	OpsDone     int // ... answered
 	OpsUnknown  int // ... given up on (outcome unknown)
 	Retries     int // requests resent after a timeout
+	Repeated    int // log entries with a request that an earlier entry had already carried out
+	Configs     int // configurations the shard controller made
 	Snapshots   int // snapshots nodes took of their own state
 	Installs    int // snapshots nodes installed from a leader
 	// SnapshotPowerCuts counts power cuts that hit while a node was saving
@@ -134,7 +141,7 @@ func New(cfg Config) (*Sim, error) {
 	}
 	s := &Sim{
 		cfg:        cfg,
-		service:    kvService{keys: cfg.Keys},
+		service:    newService(cfg),
 		rng:        rand.New(rand.NewPCG(uint64(cfg.Seed), 0x9E3779B97F4A7C15)),
 		leaders:    make(map[uint64]uint64),
 		grants:     make(map[voteKey]uint64),
@@ -143,6 +150,8 @@ func New(cfg Config) (*Sim, error) {
 		committed:  make(map[uint64]commitRecord),
 		appliedAt:  make(map[uint64]appliedRecord),
 		snapshots:  make(map[uint64]snapRecord),
+		states:     make(map[uint64]snapRecord),
+		requests:   make(map[requestKey]bool),
 		lastReject: make(map[uint64]rejectKey),
 	}
 	for i := range cfg.Nodes {
@@ -156,6 +165,13 @@ func New(cfg Config) (*Sim, error) {
 		s.clients = append(s.clients, &simClient{idx: i, next: i})
 	}
 	return s, nil
+}
+
+func newService(cfg Config) service {
+	if cfg.Controller {
+		return newControllerService(cfg.Groups)
+	}
+	return kvService{keys: cfg.Keys}
 }
 
 // Config returns the configuration in use, with defaults filled in.
@@ -238,7 +254,8 @@ func (s *Sim) SnapshotIndex(id uint64) uint64 { return s.nodes[id-1].disk.snap.I
 // last started from its snapshot (or from scratch).
 func (s *Sim) Applied(id uint64) []AppliedEntry { return slices.Clone(s.nodes[id-1].applied) }
 
-// Store returns node id's key-value store, or nil if the node is down.
+// Store returns node id's key-value store, or nil if the node is down or
+// the cluster runs the shard controller.
 func (s *Sim) Store(id uint64) *kv.Store {
 	if rep, ok := s.nodes[id-1].rep.(kvReplica); ok {
 		return rep.state
@@ -479,6 +496,10 @@ func (s *Sim) afterStep(sn *simNode, before raft.Status, cause *raft.Message) {
 	if after.Role == raft.Leader && after.Commit > before.Commit {
 		s.recordCommit(sn, before.Commit, after)
 	}
+	if installed := !out.Installed.IsEmpty(); installed || len(out.Applied) > 0 {
+		s.checkState(sn)
+		s.service.applied(s, sn, installed)
+	}
 	if sn.crashAfterReady != "" {
 		s.crash(sn, s.downtime(), sn.crashAfterReady)
 	}
@@ -551,6 +572,13 @@ func (s *Sim) apply(sn *simNode, e raft.Entry) {
 	rec, seen := s.appliedAt[e.Index]
 	if !seen {
 		s.appliedAt[e.Index] = appliedRecord{term: e.Term, data: string(e.Data), node: sn.id}
+		if client, seq := s.service.sender(e.Data); client != 0 {
+			if k := (requestKey{client, seq}); s.requests[k] {
+				s.stats.Repeated++
+			} else {
+				s.requests[k] = true
+			}
+		}
 		return
 	}
 	if rec.term != e.Term || rec.data != string(e.Data) {

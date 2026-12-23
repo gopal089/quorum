@@ -81,6 +81,15 @@ func CheckConfig(seed int64) Config {
 	}
 }
 
+// ControllerConfig is CheckConfig for the shard controller: five clients
+// adding, removing and reading groups while the network keeps splitting,
+// nodes crash and power cuts hit.
+func ControllerConfig(seed int64) Config {
+	c := CheckConfig(seed)
+	c.Controller = true
+	return c
+}
+
 // classic reports whether a profile runs seed with PreVote and CheckQuorum
 // switched off. Half the seeds run each way, so both are tested: with
 // them, the setup the server uses; without them, more elections, more
@@ -113,6 +122,7 @@ var Profiles = []Profile{
 	{"chaos", "harsh all-round chaos: message loss, crashes, power cuts, partitions", ChaosConfig, 500},
 	{"leader-churn", "the leader crashed every 15 ticks, one entry per message, 8 busy clients (hunts Figure 8 bugs)", LeaderChurnConfig, 500},
 	{"check", "5 clients on 3 keys under partitions, crashes and power cuts", CheckConfig, CheckTicks},
+	{"controller", "the check profile for the shard controller: 5 clients adding, removing and reading groups", ControllerConfig, CheckTicks},
 }
 
 // ProfileByName returns the profile with the given name.

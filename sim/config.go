@@ -103,6 +103,14 @@ type Config struct {
 	NoPreVote     bool
 	NoCheckQuorum bool
 
+	// Controller makes the cluster replicate the shard controller (package
+	// shard) instead of the key-value store. The clients then add and remove
+	// groups and read configurations.
+	Controller bool
+	// Groups is how many different groups the clients of a shard controller
+	// add and remove; default 8.
+	Groups int
+
 	// Bugs switches on planted bugs in every node, for tests that check the
 	// suite catches them. Zero in normal runs.
 	Bugs bugs.Set
@@ -142,6 +150,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.Keys == 0 {
 		c.Keys = 3
+	}
+	if c.Groups == 0 {
+		c.Groups = 8
 	}
 	if c.RequestTimeout == 0 {
 		c.RequestTimeout = 20
@@ -183,8 +194,8 @@ func (c Config) validate() error {
 		return fmt.Errorf("sim: MaxDown must be 0 to %d, got %d", c.Nodes, c.MaxDown)
 	case c.CalmAt < 0 || c.MaxOps < 0 || c.MaxEntriesPerMsg < 0 || c.Clients < 0 || c.Clients > 1000:
 		return errors.New("sim: CalmAt, MaxOps and MaxEntriesPerMsg must not be negative, Clients must be 0 to 1000")
-	case c.Keys < 1 || c.RequestTimeout < 1 || c.GiveUpAfter < c.RequestTimeout:
-		return errors.New("sim: need Keys >= 1 and 1 <= RequestTimeout <= GiveUpAfter")
+	case c.Keys < 1 || c.Groups < 1 || c.RequestTimeout < 1 || c.GiveUpAfter < c.RequestTimeout:
+		return errors.New("sim: need Keys >= 1, Groups >= 1 and 1 <= RequestTimeout <= GiveUpAfter")
 	}
 	return nil
 }
@@ -241,6 +252,8 @@ func (c *Config) RegisterFlags(fs *flag.FlagSet) {
 	fs.BoolVar(&c.LogReads, "log-reads", c.LogReads, "send reads through the log instead of using ReadIndex")
 	fs.BoolVar(&c.NoPreVote, "no-prevote", c.NoPreVote, "turn off PreVote")
 	fs.BoolVar(&c.NoCheckQuorum, "no-check-quorum", c.NoCheckQuorum, "turn off CheckQuorum")
+	fs.BoolVar(&c.Controller, "controller", c.Controller, "replicate the shard controller instead of the key-value store")
+	fs.IntVar(&c.Groups, "groups", c.Groups, "number of different groups the shard controller's clients add and remove")
 	fs.Var(bugsFlag{&c.Bugs}, "bugs", "planted bugs to switch on, comma-separated (for testing the tests)")
 }
 
@@ -277,11 +290,12 @@ func (c Config) Args() []string {
 		"-calm-at", i(c.CalmAt),
 		"-snapshot-every", strconv.FormatUint(c.SnapshotEvery, 10),
 		"-keep-entries", strconv.FormatUint(c.KeepEntries, 10),
+		"-groups", i(c.Groups),
 	}
 	for _, b := range []struct {
 		on   bool
 		flag string
-	}{{c.LogReads, "-log-reads"}, {c.NoPreVote, "-no-prevote"}, {c.NoCheckQuorum, "-no-check-quorum"}} {
+	}{{c.LogReads, "-log-reads"}, {c.NoPreVote, "-no-prevote"}, {c.NoCheckQuorum, "-no-check-quorum"}, {c.Controller, "-controller"}} {
 		if b.on {
 			args = append(args, b.flag)
 		}
