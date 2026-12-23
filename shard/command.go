@@ -1,0 +1,209 @@
+package shard
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"math"
+	"slices"
+	"strings"
+)
+
+// Op is what a Command asks the shard controller to do.
+type Op uint8
+
+const (
+	// OpJoin adds a group and gives it its share of the shards.
+	OpJoin Op = 1
+	// OpLeave removes a group and gives its shards to the others.
+	OpLeave Op = 2
+	// OpQuery reads a configuration.
+	OpQuery Op = 3
+)
+
+// String returns the operation's name, such as "JOIN".
+func (o Op) String() string {
+	switch o {
+	case OpJoin:
+		return "JOIN"
+	case OpLeave:
+		return "LEAVE"
+	case OpQuery:
+		return "QUERY"
+	default:
+		return fmt.Sprintf("Op(%d)", uint8(o))
+	}
+}
+
+// Latest is the configuration number that asks a Query for the newest
+// configuration, whatever its number is.
+const Latest uint64 = math.MaxUint64
+
+// Limits on a group's servers.
+const (
+	MaxServers     = 99  // servers in a group
+	MaxServerBytes = 255 // length of one server's address
+)
+
+// commandVersion is the first byte of every encoded command. A change of
+// layout gets a new number.
+const commandVersion = 1
+
+// ErrInvalidCommand is returned (wrapped) for commands that break the rules
+// in Validate and for bytes that are not a valid encoded command.
+var ErrInvalidCommand = errors.New("shard: invalid command")
+
+// Command is one request to the shard controller. JOIN and LEAVE become
+// entries in the Raft log.
+//
+// ClientID and Seq make retries safe, as for the key-value store (package
+// kv): a client picks a random ID, numbers its requests 1, 2, 3, ... and
+// resends a request with the same number until it gets an answer. The
+// controller carries out each number once. JOIN and LEAVE must have both:
+// without them a retried JOIN could bring back a group that someone else
+// has removed in the meantime.
+//
+// Encoded layout, produced by MarshalBinary (all numbers are uvarints):
+//
+//	version   1 byte    1
+//	op        1 byte    1=JOIN, 2=LEAVE, 3=QUERY
+//	clientID
+//	seq
+//	group     JOIN and LEAVE
+//	servers   JOIN: how many, then each one's length and bytes
+//	num       QUERY
+type Command struct {
+	Op Op
+	// Group is the group that joins or leaves.
+	Group GroupID
+	// Servers are the joining group's servers, as addresses.
+	Servers []string
+	// Num is the number of the configuration to read, or Latest.
+	Num uint64
+
+	ClientID uint64
+	Seq      uint64
+}
+
+// Validate reports whether c is well formed: a known Op, exactly the fields
+// that Op uses, and for JOIN and LEAVE a client ID and a sequence number.
+func (c Command) Validate() error {
+	fail := func(format string, args ...any) error {
+		return fmt.Errorf("%w: %s: %w", ErrInvalidCommand, c.Op, fmt.Errorf(format, args...))
+	}
+	switch c.Op {
+	case OpJoin:
+		if err := validateGroup(c.Group, c.Servers); err != nil {
+			return fail("%w", err)
+		}
+	case OpLeave:
+		if c.Group == NoGroup {
+			return fail("no group given")
+		}
+		if len(c.Servers) != 0 {
+			return fail("it must not carry servers")
+		}
+	case OpQuery:
+		if c.Group != NoGroup || len(c.Servers) != 0 {
+			return fail("it must not carry a group")
+		}
+	default:
+		return fmt.Errorf("%w: unknown op %d", ErrInvalidCommand, uint8(c.Op))
+	}
+	if c.Op != OpQuery {
+		if c.Num != 0 {
+			return fail("it must not carry a configuration number")
+		}
+		if c.ClientID == 0 || c.Seq == 0 {
+			return fail("it needs a client ID and a sequence number, so that a retry can be recognised")
+		}
+	}
+	return nil
+}
+
+// validateGroup reports what is wrong with a group's ID or servers.
+func validateGroup(id GroupID, servers []string) error {
+	if id == NoGroup {
+		return errors.New("group ID 0 is reserved: it means nobody")
+	}
+	if len(servers) == 0 || len(servers) > MaxServers {
+		return fmt.Errorf("a group needs 1 to %d servers, got %d", MaxServers, len(servers))
+	}
+	for i, s := range servers {
+		if s == "" || len(s) > MaxServerBytes {
+			return fmt.Errorf("a server's address must have 1 to %d bytes, got %d", MaxServerBytes, len(s))
+		}
+		if slices.Contains(servers[:i], s) {
+			return fmt.Errorf("server %q is listed twice", s)
+		}
+	}
+	return nil
+}
+
+// ReadOnly reports whether c changes nothing.
+func (c Command) ReadOnly() bool { return c.Op == OpQuery }
+
+// String describes c in a few words, such as "join(g3)" or "query(latest)".
+func (c Command) String() string {
+	op := strings.ToLower(c.Op.String())
+	switch {
+	case c.Op != OpQuery:
+		return fmt.Sprintf("%s(g%d)", op, c.Group)
+	case c.Num == Latest:
+		return op + "(latest)"
+	default:
+		return fmt.Sprintf("%s(%d)", op, c.Num)
+	}
+}
+
+// MarshalBinary encodes a valid command. It returns an error wrapping
+// ErrInvalidCommand if c fails Validate, so invalid commands never reach
+// the log.
+func (c Command) MarshalBinary() ([]byte, error) {
+	if err := c.Validate(); err != nil {
+		return nil, err
+	}
+	b := []byte{commandVersion, byte(c.Op)}
+	b = binary.AppendUvarint(b, c.ClientID)
+	b = binary.AppendUvarint(b, c.Seq)
+	switch c.Op {
+	case OpJoin:
+		b = binary.AppendUvarint(b, uint64(c.Group))
+		b = appendServers(b, c.Servers)
+	case OpLeave:
+		b = binary.AppendUvarint(b, uint64(c.Group))
+	case OpQuery:
+		b = binary.AppendUvarint(b, c.Num)
+	}
+	return b, nil
+}
+
+// UnmarshalBinary decodes a command produced by MarshalBinary and validates
+// it. The decoded command does not share memory with data.
+func (c *Command) UnmarshalBinary(data []byte) error {
+	d := decoder{b: data, bad: ErrInvalidCommand}
+	if v := d.byte("version"); d.err == nil && v != commandVersion {
+		return fmt.Errorf("%w: unsupported version %d", ErrInvalidCommand, v)
+	}
+	var cmd Command
+	cmd.Op = Op(d.byte("op"))
+	cmd.ClientID = d.uvarint("client ID")
+	cmd.Seq = d.uvarint("sequence number")
+	switch cmd.Op {
+	case OpJoin:
+		cmd.Group = GroupID(d.uvarint("group"))
+		cmd.Servers = d.servers()
+	case OpLeave:
+		cmd.Group = GroupID(d.uvarint("group"))
+	case OpQuery:
+		cmd.Num = d.uvarint("configuration number")
+	}
+	if err := d.finish(); err != nil {
+		return err
+	}
+	if err := cmd.Validate(); err != nil {
+		return err
+	}
+	*c = cmd
+	return nil
+}
