@@ -34,8 +34,8 @@ type Result struct {
 //
 // A Controller is not safe for concurrent use.
 type Controller struct {
-	configs  []Config // configs[i].Num == i; starts with configuration 0
-	sum      uint64   // fingerprint of configs, for Hash
+	configs  History
+	sum      uint64 // fingerprint of configs, for Hash
 	sessions map[uint64]session
 }
 
@@ -52,9 +52,7 @@ type session struct {
 // NewController returns a controller that knows no groups yet: it holds
 // just configuration 0.
 func NewController() *Controller {
-	c := &Controller{sessions: make(map[uint64]session)}
-	c.add(Config{Groups: map[GroupID][]string{}})
-	return c
+	return &Controller{configs: NewHistory(), sessions: make(map[uint64]session)}
 }
 
 // add appends the next configuration.
@@ -86,14 +84,7 @@ func (c *Controller) Apply(cmd Command) (Result, error) {
 			ErrStaleRequest, cmd.ClientID, cmd.Seq, last.seq)
 	}
 
-	latest := c.configs[len(c.configs)-1]
-	var next Config
-	var err error
-	if cmd.Op == OpJoin {
-		next, err = latest.Join(cmd.Group, cmd.Servers)
-	} else {
-		next, err = latest.Leave(cmd.Group)
-	}
+	next, err := c.configs.Answer(cmd)
 	s := session{seq: cmd.Seq, num: next.Num}
 	switch {
 	case err == nil:
@@ -120,20 +111,17 @@ func (c *Controller) Read(cmd Command) (Result, error) {
 	if !cmd.ReadOnly() {
 		return Result{}, fmt.Errorf("%w: %s is not a read", ErrInvalidCommand, cmd.Op)
 	}
-	cfg, err := c.Query(cmd.Num)
-	return Result{Config: cfg}, err
+	cfg, err := c.configs.Answer(cmd)
+	if err != nil {
+		return Result{}, err
+	}
+	return Result{Config: cfg.Clone()}, nil
 }
 
 // Query returns configuration num, or the newest one if num is Latest.
 func (c *Controller) Query(num uint64) (Config, error) {
-	newest := uint64(len(c.configs) - 1)
-	if num == Latest {
-		num = newest
-	}
-	if num > newest {
-		return Config{}, fmt.Errorf("%w: asked for %d, the newest is %d", ErrUnknownConfig, num, newest)
-	}
-	return c.configs[num].Clone(), nil
+	res, err := c.Read(Command{Op: OpQuery, Num: num})
+	return res.Config, err
 }
 
 // Hash returns a fingerprint of the whole state, session table included.

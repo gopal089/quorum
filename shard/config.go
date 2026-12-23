@@ -91,6 +91,37 @@ func (c Config) rebalanced() Config {
 	return c
 }
 
+// History is every configuration so far, by number: History[i].Num == i. It
+// is never empty, since configuration 0 always exists.
+type History []Config
+
+// NewHistory returns a history with nothing but configuration 0.
+func NewHistory() History { return History{{Groups: map[GroupID][]string{}}} }
+
+// Answer returns what cmd has to be answered at this point of the history:
+// for a JOIN or LEAVE the configuration it makes, which is the next one, and
+// for a QUERY the one it asks for. It changes nothing: a new configuration
+// still has to be appended. The answer to a QUERY shares memory with h.
+func (h History) Answer(cmd Command) (Config, error) {
+	newest := h[len(h)-1]
+	switch cmd.Op {
+	case OpJoin:
+		return newest.Join(cmd.Group, cmd.Servers)
+	case OpLeave:
+		return newest.Leave(cmd.Group)
+	case OpQuery:
+		if cmd.Num == Latest {
+			return newest, nil
+		}
+		if cmd.Num > newest.Num {
+			return Config{}, fmt.Errorf("%w: asked for %d, the newest is %d", ErrUnknownConfig, cmd.Num, newest.Num)
+		}
+		return h[cmd.Num], nil
+	default:
+		return Config{}, fmt.Errorf("%w: unknown op %d", ErrInvalidCommand, uint8(cmd.Op))
+	}
+}
+
 // byID lists the IDs of groups, lowest first. Go walks a map in a different,
 // random order every time, so the IDs have to be sorted: with the map's own
 // order, each node would come up with a different configuration.

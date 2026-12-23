@@ -1,6 +1,6 @@
 // Package checker checks recorded client histories of the key-value store
-// for linearizability, using Porcupine
-// (https://github.com/anishathalye/porcupine).
+// (Check) and of the shard controller (CheckController) for linearizability,
+// using Porcupine (https://github.com/anishathalye/porcupine).
 //
 // A history is linearizable if every operation can be given one instant,
 // somewhere between the moment its client sent it and the moment the client
@@ -70,7 +70,7 @@ type Operation struct {
 	Note string
 }
 
-// Result is the outcome of Check.
+// Result is the outcome of Check or CheckController.
 type Result struct {
 	// Linearizable is false if the checker proved the history is not
 	// linearizable.
@@ -82,23 +82,18 @@ type Result struct {
 	// unknown are left out: they constrain nothing).
 	Operations int
 	// BadKeys lists the keys whose operations cannot be explained, when the
-	// history is not linearizable.
+	// history is not linearizable. (The shard controller has no keys.)
 	BadKeys []string
 
-	info porcupine.LinearizationInfo
+	model porcupine.Model
+	info  porcupine.LinearizationInfo
 }
 
 // Check checks history for linearizability, giving up after timeout (0
 // means no limit).
 func Check(history []Operation, timeout time.Duration) Result {
 	ops := toPorcupine(history)
-	res, info := porcupine.CheckOperationsVerbose(Model, ops, timeout)
-	r := Result{
-		Linearizable: res != porcupine.Illegal,
-		TimedOut:     res == porcupine.Unknown,
-		Operations:   len(ops),
-		info:         info,
-	}
+	r := check(Model, ops, timeout)
 	if !r.Linearizable {
 		// Say which keys broke: check each key on its own.
 		for _, part := range Model.Partition(ops) {
@@ -110,12 +105,23 @@ func Check(history []Operation, timeout time.Duration) Result {
 	return r
 }
 
+func check(model porcupine.Model, ops []porcupine.Operation, timeout time.Duration) Result {
+	res, info := porcupine.CheckOperationsVerbose(model, ops, timeout)
+	return Result{
+		Linearizable: res != porcupine.Illegal,
+		TimedOut:     res == porcupine.Unknown,
+		Operations:   len(ops),
+		model:        model,
+		info:         info,
+	}
+}
+
 // Visualize writes Porcupine's interactive HTML view of the checked history
 // to path. For a history that is not linearizable it shows, per key, the
 // longest valid ordering the checker found and the operation that could not
 // be fitted in.
 func (r Result) Visualize(path string) error {
-	return porcupine.VisualizePath(Model, r.info, path)
+	return porcupine.VisualizePath(r.model, r.info, path)
 }
 
 type input struct {
@@ -229,12 +235,13 @@ var Model = porcupine.Model{
 		}
 		return fmt.Sprintf("%q", s.value)
 	},
-	DescribeOperationMetadata: func(info any) string {
-		if s, ok := info.(string); ok {
-			return s
-		}
-		return ""
-	},
+	DescribeOperationMetadata: describeNote,
+}
+
+// describeNote shows an operation's Note in the visualization.
+func describeNote(info any) string {
+	s, _ := info.(string)
+	return s
 }
 
 // SortByCall orders a history by call time (then return time), which is how
