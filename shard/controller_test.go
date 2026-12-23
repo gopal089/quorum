@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/gopal089/quorum/internal/bugs"
 )
 
 func mustApply(t testing.TB, c *Controller, cmd Command) Result {
@@ -126,6 +128,35 @@ func TestRetriesAreCarriedOutOnce(t *testing.T) {
 	// A request older than the client's latest is a mistake of the client.
 	if _, err := c.Apply(join(1, 1, 7)); !errors.Is(err, ErrStaleRequest) {
 		t.Errorf("request 1 after request 2: %v, want ErrStaleRequest", err)
+	}
+}
+
+// TestUnstableRebalanceNeedsTwoNodesToSee shows what planted bug (g) does:
+// every node's configurations are fine on their own, numbered, even and
+// with as few moves as possible, but they are not the same ones. Only
+// comparing nodes can catch that.
+func TestUnstableRebalanceNeedsTwoNodesToSee(t *testing.T) {
+	for _, planted := range []bugs.Set{0, bugs.UnstableRebalance} {
+		a, b := NewControllerWithBugs(planted, 1), NewControllerWithBugs(planted, 2)
+		for seq, id := range []GroupID{1, 2, 3, 2, 4} {
+			cmd := join(1, uint64(seq+1), id)
+			if _, there := newest(t, a).Groups[id]; there {
+				cmd = leave(1, uint64(seq+1), id)
+			}
+			for _, c := range []*Controller{a, b} {
+				before := newest(t, c)
+				if err := CheckChange(before, mustApply(t, c, cmd).Config); err != nil {
+					t.Fatalf("bugs %v: %v", planted, err)
+				}
+			}
+		}
+		if same := a.Hash() == b.Hash(); same != (planted == 0) {
+			t.Errorf("bugs %v: the two nodes have the same state: %v\n%v\n%v", planted, same, newest(t, a), newest(t, b))
+		}
+		// The bug survives a restart from a snapshot, or it would come and go.
+		if err := a.Restore(a.Snapshot()); err != nil || a.bugs != planted || a.node != 1 {
+			t.Errorf("Restore changed the planted bugs to %v on node %d (%v)", a.bugs, a.node, err)
+		}
 	}
 }
 

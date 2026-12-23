@@ -497,8 +497,8 @@ func (s *Sim) afterStep(sn *simNode, before raft.Status, cause *raft.Message) {
 		s.recordCommit(sn, before.Commit, after)
 	}
 	if installed := !out.Installed.IsEmpty(); installed || len(out.Applied) > 0 {
-		s.checkState(sn)
 		s.service.applied(s, sn, installed)
+		s.checkState(sn)
 	}
 	if sn.crashAfterReady != "" {
 		s.crash(sn, s.downtime(), sn.crashAfterReady)

@@ -196,9 +196,11 @@ func printCheck(w io.Writer, s *sim.Sim, p sim.Profile, opts options) error {
 		}
 	}
 
-	what := "the data"
+	what, perKey := "the data", ", per key,"
+	how := "(A read returning a value that a finished write had already replaced is one\n  way this happens.)"
 	if cfg.Controller {
-		what = "the shard controller"
+		what, perKey = "the shard controller", ""
+		how = "(Nodes that disagree on who owns a shard, or a retried join carried out\n  twice, are two ways this happens.)"
 	}
 	res := s.CheckLinearizable(time.Minute)
 	switch {
@@ -218,8 +220,7 @@ func printCheck(w io.Writer, s *sim.Sim, p sim.Profile, opts options) error {
 		}
 		fmt.Fprintf(w, "  The clients saw answers that no single copy of %s could have given%s:\n", what, where)
 		fmt.Fprintf(w, "  no order of the operations, each placed between its request and its answer, explains\n")
-		fmt.Fprintf(w, "  them all. (A read returning a value that a finished write had already replaced is one\n")
-		fmt.Fprintf(w, "  way this happens.)\n")
+		fmt.Fprintf(w, "  them all. %s\n", how)
 		path := opts.viz
 		if path == "" {
 			path = filepath.Join(os.TempDir(), fmt.Sprintf("quorum-sim-%s-seed-%d.html", p.Name, cfg.Seed))
@@ -228,7 +229,7 @@ func printCheck(w io.Writer, s *sim.Sim, p sim.Profile, opts options) error {
 			fmt.Fprintf(w, "  (could not save the visualization: %v)\n", err)
 		} else {
 			fmt.Fprintf(w, "  Porcupine's view of the history is saved here; open it in a browser:\n    %s\n", path)
-			fmt.Fprintf(w, "  It shows, per key, the longest ordering that works and the operation that cannot fit.\n")
+			fmt.Fprintf(w, "  It shows%s the longest ordering that works and the operation that cannot fit.\n", perKey)
 		}
 	}
 

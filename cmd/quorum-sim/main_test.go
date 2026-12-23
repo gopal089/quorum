@@ -127,11 +127,14 @@ func TestControllerCheck(t *testing.T) {
 		}
 	}
 	// A failing run is explained and can be replayed, whichever way the
-	// controller was asked for. (Planted bug (c), two votes in one term.)
+	// controller was asked for.
 	for _, args := range [][]string{{"-controller"}, {"-profile", "chaos", "-controller"}} {
-		out, err := runSim(t, append(args, "-seed", "1", "-check", "-bugs", "double-vote")...)
+		out, err := runSim(t, append(args, "-seed", "1", "-check", "-bugs", "unstable-rebalance")...)
 		if !errors.Is(err, errFail) {
 			t.Fatalf("%v with a planted bug: %v, want a failure\n%s", args, err, out)
+		}
+		if !strings.Contains(out, "disagree on configuration") {
+			t.Errorf("%v: the output does not say what the planted bug broke:\n%s", args, out)
 		}
 		_, replay, _ := strings.Cut(out, "Replay: go run ./cmd/quorum-sim ")
 		replay, _, _ = strings.Cut(replay, "\n")

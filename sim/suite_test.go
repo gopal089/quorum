@@ -430,15 +430,19 @@ func TestShardController(t *testing.T) {
 // TestPlantedBugsAreCaught switches on each planted bug in turn and runs
 // the suite (chaos, leader-churn and check profiles, seed after seed) until
 // something fails. Every bug must be caught; a suite that passes with a
-// planted bug is not testing what it claims to.
+// planted bug is not testing what it claims to. A bug in the shard
+// controller can only show in the controller profile.
 func TestPlantedBugsAreCaught(t *testing.T) {
 	const maxSeeds = 300
-	suite := []string{"chaos", "leader-churn", "check"}
 	dir, err := failureDir()
 	if err != nil {
 		t.Fatalf("no folder to save the caught runs in: %v", err)
 	}
 	for _, b := range bugs.All() {
+		suite := []string{"chaos", "leader-churn", "check"}
+		if b == bugs.UnstableRebalance {
+			suite = []string{"controller"}
+		}
 		t.Run(b.String(), func(t *testing.T) {
 			for seed := int64(1); seed <= maxSeeds; seed++ {
 				for _, name := range suite {

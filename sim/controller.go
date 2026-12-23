@@ -37,7 +37,7 @@ func newControllerService(groups int) *controllerService {
 }
 
 func (s *controllerService) boot(cfg replica.Config) (anyReplica, error) {
-	state := shard.NewController()
+	state := shard.NewControllerWithBugs(cfg.Bugs, cfg.Raft.ID)
 	m, err := replica.NewMachine(cfg, state)
 	if err != nil {
 		return nil, err
@@ -139,9 +139,9 @@ func (s *controllerService) applied(sim *Sim, sn *simNode, installed bool) {
 			return
 		}
 		if num < len(s.configs) {
-			if !cfg.Equal(s.configs[num]) {
+			if first := s.configs[num]; !cfg.Equal(first) {
 				sim.violation(StateMachineSafety, fmt.Sprintf("n%d and n%d applied the same commands, but disagree on configuration %d: %s",
-					sn.id, s.madeBy[num], num, difference(cfg, s.configs[num])))
+					sn.id, s.madeBy[num], num, difference(sn.id, cfg, s.madeBy[num], first)))
 			}
 			continue
 		}
@@ -181,12 +181,12 @@ func describeChange(prev, next shard.Config) string {
 	return fmt.Sprintf("%v: %s", next, what)
 }
 
-// difference names one thing in which two configurations with the same
-// number differ.
-func difference(a, b shard.Config) string {
-	for i := range a.Shards {
-		if a.Shards[i] != b.Shards[i] {
-			return fmt.Sprintf("shard %d belongs to g%d on one and to g%d on the other", i, a.Shards[i], b.Shards[i])
+// difference names one thing in which nodes a and b differ about a
+// configuration.
+func difference(a uint64, onA shard.Config, b uint64, onB shard.Config) string {
+	for i := range onA.Shards {
+		if onA.Shards[i] != onB.Shards[i] {
+			return fmt.Sprintf("shard %d belongs to g%d on n%d, but to g%d on n%d", i, onA.Shards[i], a, onB.Shards[i], b)
 		}
 	}
 	return "they list different groups or servers"
