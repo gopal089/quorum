@@ -71,6 +71,9 @@ func (s *Sim) StartOp(client int, kind checker.Kind, key, value string) error {
 	if client < 1 || client > len(s.clients) || !s.clients[client-1].manual {
 		return fmt.Errorf("sim: client %d was not added with AddClient", client)
 	}
+	if _, ok := s.service.(kvService); !ok {
+		return errors.New("sim: StartOp is for the key-value store, which this cluster does not run")
+	}
 	c := s.clients[client-1]
 	if c.op != nil {
 		return ErrClientBusy
@@ -94,7 +97,7 @@ func (s *Sim) StartOp(client int, kind checker.Kind, key, value string) error {
 	if err := cmd.Validate(); err != nil {
 		return fmt.Errorf("sim: %w", err)
 	}
-	s.beginOp(c, cmd, kind)
+	s.beginOp(c, cmd)
 	return nil
 }
 

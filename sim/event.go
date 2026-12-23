@@ -3,8 +3,6 @@ package sim
 import (
 	"fmt"
 	"strings"
-
-	"github.com/gopal089/quorum/kv"
 )
 
 // EventKind says what happened in an Event.
@@ -57,8 +55,8 @@ const (
 	EvClientDone
 	// EvClientGaveUp: client Client gave up; the outcome is unknown.
 	EvClientGaveUp
-	// EvSnapshot: a node saved a snapshot of its key-value store as of
-	// entry Last and dropped the log entries it covers.
+	// EvSnapshot: a node saved a snapshot of its state (What) as of entry
+	// Last and dropped the log entries it covers.
 	EvSnapshot
 	// EvInstall: a node replaced its state with leader Peer's snapshot of
 	// entries 1..Last.
@@ -87,6 +85,7 @@ type Event struct {
 	First  uint64   // log events: first entry index involved
 	Last   uint64   // log events: last entry index involved
 	Client int      // client events: the client, from 1
+	What   string   // EvSnapshot: what the state is, such as "key-value store"
 	Detail string   // extra explanation, such as why a vote was refused
 	// Property is the safety property an EvViolation breaks, such as
 	// LogMatching.
@@ -148,8 +147,8 @@ func (e Event) Text() string {
 	case EvClientGaveUp:
 		s = fmt.Sprintf("client c%d gives up on %s: the outcome is unknown", e.Client, e.Detail)
 	case EvSnapshot:
-		s = fmt.Sprintf("n%d saves a SNAPSHOT of its key-value store as of entry %d and deletes the log entries it covers (%s)",
-			e.Node, e.Last, e.Detail)
+		s = fmt.Sprintf("n%d saves a SNAPSHOT of its %s as of entry %d and deletes the log entries it covers (%s)",
+			e.Node, e.What, e.Last, e.Detail)
 	case EvInstall:
 		s = fmt.Sprintf("n%d is missing entries leader n%d has already deleted, so it INSTALLS n%d's snapshot of entries 1-%d (%s)",
 			e.Node, e.Peer, e.Peer, e.Last, e.Detail)
@@ -194,32 +193,4 @@ func pick(cond bool, a, b string) string {
 		return a
 	}
 	return b
-}
-
-// DescribeEntry names a log entry's command for the story, such as
-// `c2's put(k1, "2.5;")`, or "a no-op".
-func DescribeEntry(data []byte) string {
-	if len(data) == 0 {
-		return "a no-op"
-	}
-	var cmd kv.Command
-	if err := cmd.UnmarshalBinary(data); err != nil {
-		return fmt.Sprintf("%q", data)
-	}
-	who := ""
-	if cmd.ClientID != 0 {
-		who = fmt.Sprintf("c%d's ", cmd.ClientID)
-	}
-	return who + describeCommand(cmd)
-}
-
-// describeCommand writes a command like put(k1, "2.5;") or get(k1).
-func describeCommand(cmd kv.Command) string {
-	op := strings.ToLower(cmd.Op.String())
-	switch cmd.Op {
-	case kv.OpPut, kv.OpAppend:
-		return fmt.Sprintf("%s(%s, %q)", op, cmd.Key, cmd.Value)
-	default:
-		return fmt.Sprintf("%s(%s)", op, cmd.Key)
-	}
 }

@@ -333,7 +333,7 @@ func (s *Sim) recordCommit(sn *simNode, oldCommit uint64, after raft.Status) {
 		what = append(what, fmt.Sprintf("%d entries already in its snapshot", idx-oldCommit-uint64(len(kept))))
 	}
 	for _, e := range sn.disk.entriesIn(oldCommit, idx) {
-		what = append(what, DescribeEntry(e.Data))
+		what = append(what, s.service.describeEntry(e.Data))
 	}
 	if len(what) > 4 {
 		what = append(what[:3], fmt.Sprintf("%d more", len(what)-3))
