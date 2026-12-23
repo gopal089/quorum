@@ -271,7 +271,7 @@ func TestClusterReplicatesToEveryNode(t *testing.T) {
 }
 
 func TestFollowerRedirectsToLeader(t *testing.T) {
-	c := newCluster(t, 3, nil)
+	c := newCluster(t, 3, heavyLoad) // the leader must not change on a slow machine
 	lead := c.leader()
 	c.waitConverged() // followers know the leader once its no-op commits
 	var follower *testNode
@@ -339,7 +339,7 @@ func mustRequest(t *testing.T, method, url, body string, headers map[string]stri
 }
 
 func TestHTTPExactlyOnce(t *testing.T) {
-	c := newCluster(t, 3, nil)
+	c := newCluster(t, 3, heavyLoad) // the leader must not change on a slow machine
 	url := c.urls[c.leader().id] + "/kv/log"
 	send := func(method, body string, headers map[string]string) *http.Response {
 		t.Helper()
