@@ -119,6 +119,7 @@ docker compose -f deploy/docker-compose.yml down -v         # stop and delete th
 make race                                                # every test, with the race detector
 go run ./cmd/quorum-sim -seed 7 -check                   # one simulated run, fully checked: PASS
 go run ./cmd/quorum-sim -seed 133 -check -bugs stale-read # a planted bug that Porcupine catches: FAIL
+go run ./cmd/quorum-sim -controller -seed 31 -ops 14      # the story of a run of the shard controller
 go test -v -run PlantedBugs ./sim                        # each planted bug is caught
 make sim-seeds SEEDS=10000                               # 10,000 seeds per profile
 ```
@@ -133,7 +134,8 @@ A failing run prints its seed and the command that replays it exactly.
 | `storage/` | Write-ahead log, Raft persistence, and (later) snapshots |
 | `transport/` | gRPC between nodes |
 | `kv/` | Key-value map and exactly-once client sessions |
-| `replica/` | Pure KV-on-Raft core shared by the server and the simulator |
+| `replica/` | Pure core that replicates a state machine with Raft; shared by the server and the simulator |
+| `shard/` | Which group owns which keys: the shard controller's state machine and its rebalancing |
 | `server/` | Runs one node: the Raft loop and the HTTP API |
 | `client/` | Go client library |
 | `sim/` | Deterministic simulator (fake network, disks, clock and clients; one seed) |

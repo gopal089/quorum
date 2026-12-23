@@ -2220,3 +2220,266 @@ make demo-serve      # then open http://localhost:8090
    squares. Heal it, and watch the majority's entries replace them.
 3. Kill three nodes and put a key: the request waits. Restart one node, and
    it goes through.
+
+---
+
+## 8. Sharding, part 1: the shard controller
+
+### What we built
+
+- **Shards.** Every key now belongs to one of 64 *shards*, picked by hashing
+  the key.
+- **Configurations.** A numbered list that says which *group* of servers owns
+  each shard.
+- **The shard controller.** The service that keeps those configurations. You
+  can add a group (**Join**), remove one (**Leave**) and read a
+  configuration (**Query**). It runs on our own Raft, so it survives crashes
+  like the key-value store does.
+- **Rebalancing.** After a Join or Leave the shards are spread evenly again,
+  and as few of them as possible move.
+- **Tests in the simulator,** with crashes, partitions and power cuts, and a
+  seventh planted bug.
+
+This is only the first part. Nothing uses the configurations yet: data is
+stored and served exactly as before.
+
+### Why shards?
+
+So far every node stores every key, and one leader handles every write. Add
+more nodes and the data gets safer, but the cluster doesn't get bigger or
+faster: every node still does all the work.
+
+To grow, you split the keys. Several **groups** each take a part of them.
+Every group is a small Raft cluster of its own, with its own leader, so five
+groups can take five writes at the same time.
+
+Somebody has to know which group has which keys. That's the shard
+controller:
+
+```
+key  ── hash ──►  shard  ── configuration ──►  group  ──►  its servers
+"color"             41                           g2         g2-a, g2-b, g2-c
+```
+
+### Why not hash a key straight to a group?
+
+With three groups you could say "group = hash % 3". It works until you add a
+fourth group and it becomes "hash % 4". Then three out of four keys belong to
+a different group than before, and most of the data has to move.
+
+With shards in between, the first step never changes. "color" is in shard 41
+today and forever. Only the second step changes, and only for the shards that
+the new group takes over: 16 of 64, a quarter, which is exactly its share.
+
+That is why the number of shards is fixed. If 64 ever became 65, "color"
+would be in another shard, and so would nearly every key.
+`TestOfNeverChanges` writes down a few keys and their shards, so nobody
+changes this by accident.
+
+**The hash** is CRC-32, the checksum that zip files use, modulo 64. The
+important part is that it gives the same answer on every machine, every time.
+Go's built-in map hash doesn't: it is different each time a program starts.
+
+### Configurations
+
+A configuration says two things: which groups exist (and their servers), and
+which group owns each of the 64 shards. Configuration 0 has no groups. Every
+Join or Leave makes the next number. This is a real run (you can repeat it,
+see the end):
+
+| Number | What happened | Shards per group |
+|---|---|---|
+| 0 | the start | nobody owns anything |
+| 1 | g3 joins | g3: 64 |
+| 2 | g3 leaves | nobody owns anything |
+| 3 | g2 joins | g2: 64 |
+| 4 | g6 joins | g2: 32, g6: 32 |
+| 5 | g7 joins | g2: 22, g6: 21, g7: 21 |
+| 6 | g8 joins | g2: 16, g6: 16, g7: 16, g8: 16 |
+| 7 | g4 joins | g2: 13, g4: 12, g6: 13, g7: 13, g8: 13 |
+
+Old configurations never change and are never thrown away. The next parts
+need that: when shards move, both groups have to agree on *which* change they
+are in the middle of, and a number is the simplest way to say it.
+
+| Request | Answer | Refused if |
+|---|---|---|
+| Join(group, servers) | the new configuration | the group is already there |
+| Leave(group) | the new configuration | there is no such group |
+| Query(number), or the latest | that configuration | that number doesn't exist yet |
+
+### Rebalancing
+
+Three rules, in order of importance:
+
+1. **Every node gets the same result.** More on this below.
+2. **Even.** No group has two shards more than another. 64 shards on 3 groups
+   is 22, 21 and 21.
+3. **As few moves as possible.** Later, every move means copying data.
+
+Rules 2 and 3 pull on one small detail: who gets the extra shard when 64
+can't be divided evenly? Say g1 and g2 have 32 shards each, and g3 joins:
+
+```
+extra shard to g3:   g1 21   g2 21   g3 22     22 shards move
+extra shard to g1:   g1 22   g2 21   g3 21     21 shards move
+```
+
+Both are even, but the second one saves a move, because g1 already has that
+shard. So the rule is: **the extra shards go to the groups that have the most
+now.** After that every group keeps what it has, up to its share, and only
+the rest moves. When a group joins, shards move only *to* it. When a group
+leaves, only *its* shards move.
+
+### The same result on every node
+
+The controller is a **state machine** on top of Raft. Raft makes sure that
+every node has the same log. Every node then carries out the same commands in
+the same order, and works out the new configuration *by itself*. That only
+works if the same input always gives the same output.
+
+Go has a famous trap here:
+
+```go
+for id := range groups { ... }   // groups is a map
+```
+
+Go walks a map in a random order, a different one each time, on purpose. Say
+g2 and g6 have equally many shards, and one of them gets the extra one. If
+the rebalancing used that loop, one node might pick g2 and another node g6.
+Both results are fine on their own. But now two nodes disagree about who owns
+a shard, and nobody has noticed. So the group IDs are always sorted first.
+
+### One Raft core for two services
+
+`replica/` used to be "the key-value store on Raft". It's now "any state
+machine on Raft". A state machine says how to write a command into the log,
+how to carry it out, how to answer a read, and how to save and load a
+snapshot. The key-value store is one, and the shard controller is the
+second. Everything hard (waiting for a majority, ReadIndex, retries after a
+leader change, snapshots) is written once.
+
+For the key-value store nothing changed. We ran the simulator 988 times, with
+different seeds and settings, before and after. Every line it printed was the
+same.
+
+### A retried request is carried out once
+
+A client that gets no answer sends its request again. It can't know whether
+the first one was lost, or only the answer. Here is the end of the run from
+the table above:
+
+```
+tick  197  client c1 sends join(g4) (request #6) to n1
+tick  199  n1 adds c1's join(g4) to its log as entry 11 (term 2)
+tick  200  n1 crashes (down for 29 ticks)
+tick  219  n3 wins term 3 with votes from n2, n3 and n4 and becomes LEADER
+tick  222  n3 COMMITS entries 11-12: c1's join(g4) and a no-op. ...
+tick  222  n3 makes configuration 7 (...): g4 joins and takes over 12 shards
+tick  240  client c1 sends join(g4) (request #6) to n3
+tick  242  n3 adds c1's join(g4) to its log as entry 13 (term 3)
+tick  245  n3 COMMITS entry 13: c1's join(g4). ...
+tick  247  client c1 gets its answer: join(g4) → configuration 7 (...), after 50 ticks
+```
+
+The Join is in the log twice, as entries 11 and 13. But entry 13 made no new
+configuration: the controller saw that it had already done client c1's
+request number 6, and gave the same answer again. As in the key-value store,
+it remembers the latest request number and outcome of every client. That
+memory is part of the replicated state, so n3 has it although n1 took the
+first request.
+
+What if it carried out both? Imagine that someone removes g4 between the two.
+Then the late copy would bring it back, and nobody asked for that. This is
+why Join and Leave *must* have a client ID and a request number. The
+controller refuses them without.
+
+**Refusals must be remembered too.** This surprised us. "The group is already
+there" changes nothing, so why keep it? Because a second copy of the request
+may still be on its way. If it arrives after the group has left, it suddenly
+succeeds, although the client was already told "refused". When we tried it
+without that memory, the simulator found this in 30 of 1,000 seeds.
+
+### How it's tested
+
+**The rules, judged by a second opinion.** `shard.CheckChange` looks at two
+configurations in a row and checks the rules: the next number, one group more
+or less, every shard owned, evenly spread, fewest moves. It shares no code
+with the rebalancing, so a slip in one of them doesn't hide in the other. A
+third test tries *every* way to hand out the extra shards and compares.
+
+**In the simulator.** Five nodes run the real controller code. Five clients
+add, remove and read eight groups, all at once, while nodes crash, power
+fails and the network splits. During every run a referee checks that all
+nodes make the same configurations, and that each one follows the rules.
+Afterwards Porcupine checks every answer the clients got: could *one*
+controller, that never fails and gets every request once, have given these
+answers?
+
+| Seeds | Crashes (power cuts) | Partitions | Configurations | Repeated requests in the logs | Operations checked | Violations |
+|---|---|---|---|---|---|---|
+| 1,000 (every push) | 10,639 (3,667) | 7,404 | 39,040 | 10,877 | 113,838 | 0 |
+| 20,000 (one run on a laptop) | 213,052 (74,366) | 148,060 | 784,158 | 216,644 | 2,288,782 | 0 |
+
+"Repeated requests" are the ones that were in the log more than once, like
+entry 13 above. None was carried out twice.
+
+**Planted bug (g), unstable-rebalance.** It makes the mistake described
+above: every node goes through the groups in its own order. The nice thing
+about this bug is that no node does anything wrong *on its own*. Every
+configuration is even, with the fewest moves. With one or two groups the
+nodes don't even disagree, because 64 divides evenly. The third group is
+where it breaks:
+
+```
+tick   44  SAFETY VIOLATION (State Machine Safety): n5 and n1 applied the same
+           commands, but disagree on configuration 3: shard 21 belongs to g8 on
+           n5, but to g3 on n1
+```
+
+It's caught in all 1,000 seeds, by the referee and by Porcupine.
+
+**More bugs, just to be sure.** We also broke the code in other ways, ran the
+same 1,000 seeds, and threw the changes away again:
+
+| The mistake | Seeds that failed | Caught by |
+|---|---|---|
+| retried requests are carried out again | 991 | Porcupine |
+| refusals are not remembered | 30 | Porcupine |
+| a snapshot leaves out who asked for what | 996 | the referee: nodes disagree |
+| extra shards go to the lowest ID, not to who has the most | 1,000 | the referee: too many moves |
+| a real `range` over the map | 1,000 | the referee: nodes disagree |
+
+### Two small finds along the way
+
+- **The story told a lie.** Since section 7, reads don't go into the log. But
+  the simulator still printed "n3 adds c2's get(k0) to its log". Only the
+  text was wrong, and now it's right.
+- **A test that failed on slow machines.** One CI run failed in a server test
+  that has nothing to do with sharding. It needs the same leader all the
+  time, but on a slow machine the leader sometimes loses its job after 75 ms.
+  We made our laptop slow on purpose and saw it fail in 63 of 288 runs. With
+  longer timeouts it was 0 of 288.
+
+### What isn't there yet
+
+- **No group uses it.** The key-value servers don't know about shards. A
+  server that gets a key of another group's shard doesn't refuse it.
+- **Nothing moves.** When a configuration changes, no data is copied.
+- **You can't start a controller yet.** It runs in the simulator. There is no
+  program, HTTP address or `quorum-cli` command for it.
+- **It trusts you.** It won't notice if you list the same server in two
+  groups, and all groups get equal shares, however big their machines are.
+
+### Try it
+
+```bash
+go run ./cmd/quorum-sim -controller -seed 31 -ops 14
+go run ./cmd/quorum-sim -controller -seed 7 -check
+go run ./cmd/quorum-sim -controller -seed 1 -check -bugs unstable-rebalance
+go test -v ./shard
+go test -v -run 'ShardController|PlantedBugs' ./sim
+```
+
+The first command is the run from the table. The third one fails on purpose:
+it's planted bug (g).
