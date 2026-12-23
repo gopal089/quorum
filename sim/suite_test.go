@@ -431,7 +431,8 @@ func TestShardController(t *testing.T) {
 // the suite (chaos, leader-churn and check profiles, seed after seed) until
 // something fails. Every bug must be caught; a suite that passes with a
 // planted bug is not testing what it claims to. A bug in the shard
-// controller can only show in the controller profile.
+// controller can only show in the controller profile. A run that was caught
+// must also go the same way again, or its seed would be of no use.
 func TestPlantedBugsAreCaught(t *testing.T) {
 	const maxSeeds = 300
 	dir, err := failureDir()
@@ -452,6 +453,9 @@ func TestPlantedBugsAreCaught(t *testing.T) {
 					o := runOne(p, cfg)
 					if len(o.problems) == 0 {
 						continue
+					}
+					if again := runOne(p, cfg); again.sim.EventLog() != o.sim.EventLog() {
+						t.Errorf("seed %d (%s profile) does not replay: a second run went differently", seed, name)
 					}
 					files, err := o.save(dir)
 					if err != nil {

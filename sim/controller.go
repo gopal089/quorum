@@ -3,7 +3,9 @@ package sim
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"time"
 
@@ -165,12 +167,12 @@ func describeChange(prev, next shard.Config) string {
 		}
 	}
 	what := "nothing"
-	for id := range next.Groups {
+	for _, id := range slices.Sorted(maps.Keys(next.Groups)) {
 		if _, ok := prev.Groups[id]; !ok {
 			what = fmt.Sprintf("g%d joins and takes over %d shards", id, moved)
 		}
 	}
-	for id := range prev.Groups {
+	for _, id := range slices.Sorted(maps.Keys(prev.Groups)) {
 		if _, ok := next.Groups[id]; !ok {
 			what = fmt.Sprintf("g%d leaves, and its %d shards go to the others", id, moved)
 			if len(next.Groups) == 0 {

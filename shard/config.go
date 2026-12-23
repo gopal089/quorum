@@ -188,8 +188,8 @@ func (c Config) validate() error {
 	if len(c.Groups) == 0 && c.Shards != [Count]GroupID{} {
 		return errors.New("shards have owners, but there are no groups")
 	}
-	for id, servers := range c.Groups {
-		if err := validateGroup(id, servers); err != nil {
+	for _, id := range byID(c.Groups) {
+		if err := validateGroup(id, c.Groups[id]); err != nil {
 			return err
 		}
 	}

@@ -2,6 +2,7 @@ package shard
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 )
 
@@ -34,21 +35,20 @@ func CheckChange(prev, next Config) error {
 // checkGroups checks that one group joined or left and nothing else changed.
 func checkGroups(prev, next Config) error {
 	var changed []GroupID
-	for id, servers := range next.Groups {
+	for _, id := range slices.Sorted(maps.Keys(next.Groups)) {
 		old, ok := prev.Groups[id]
 		if !ok {
 			changed = append(changed, id)
-		} else if !slices.Equal(old, servers) {
+		} else if !slices.Equal(old, next.Groups[id]) {
 			return fmt.Errorf("the servers of group %d changed", id)
 		}
 	}
-	for id := range prev.Groups {
+	for _, id := range slices.Sorted(maps.Keys(prev.Groups)) {
 		if _, ok := next.Groups[id]; !ok {
 			changed = append(changed, id)
 		}
 	}
 	if len(changed) != 1 {
-		slices.Sort(changed)
 		return fmt.Errorf("%d groups joined or left at once (%v), want 1", len(changed), changed)
 	}
 	return nil

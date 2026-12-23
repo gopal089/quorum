@@ -114,6 +114,33 @@ func TestCrashedControllerCatchesUp(t *testing.T) {
 	}
 }
 
+// TestQueriesThroughTheLog runs the controller profile with Config.LogReads,
+// where a QUERY becomes a log entry instead of being answered with
+// ReadIndex. The answers must be just as good.
+func TestQueriesThroughTheLog(t *testing.T) {
+	logged := 0
+	for seed := int64(1); seed <= 60; seed++ {
+		cfg := ControllerConfig(seed)
+		cfg.LogReads = true
+		s := mustNew(t, cfg)
+		s.Run(CheckTicks)
+		if v := s.Violations(); len(v) > 0 {
+			t.Fatalf("seed %d: %v", seed, v[0])
+		}
+		if r := s.CheckLinearizable(0); !r.Linearizable {
+			t.Fatalf("seed %d: the clients' history is not linearizable\nreplay: %s", seed, replayHint(s.Config(), s.Now()))
+		}
+		for _, e := range s.Events() {
+			if e.Kind == EvPropose && strings.Contains(e.Detail, "'s query(") {
+				logged++
+			}
+		}
+	}
+	if logged < 60 {
+		t.Fatalf("only %d queries went through the log", logged)
+	}
+}
+
 // TestRefereeJudgesConfigurations gives nodes wrong configurations and
 // expects the referee to notice: a referee that never objects proves
 // nothing.
