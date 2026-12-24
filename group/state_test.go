@@ -127,7 +127,7 @@ func TestServesOnlyItsShards(t *testing.T) {
 
 func TestServesNothingWithoutAConfiguration(t *testing.T) {
 	s := NewState()
-	if s.ID() != shard.NoGroup || s.Config().Num != 0 {
+	if s.ID() != shard.NoGroup || s.Config().Num != 0 || s.ConfigNum() != 0 {
 		t.Fatalf("a new state is group %d with %v", s.ID(), s.Config())
 	}
 	for _, cmd := range []Command{put("k", "v"), get("k")} {
@@ -167,7 +167,7 @@ func TestStaysOnTheFirstConfiguration(t *testing.T) {
 	hash := s.Hash()
 	mustApply(t, s, adopt(1, h[1]))
 	mustApply(t, s, adopt(2, h[1]))
-	if s.Hash() != hash || s.ID() != 1 || s.Config().Num != 1 {
+	if s.Hash() != hash || s.ID() != 1 || s.Config().Num != 1 || s.ConfigNum() != 1 {
 		t.Errorf("the group is now group %d with %v", s.ID(), s.Config())
 	}
 	if res := mustApply(t, s, get(key)); string(res.Value) != "still here" {

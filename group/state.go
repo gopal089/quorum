@@ -60,6 +60,9 @@ func (s *State) ID() shard.GroupID { return s.id }
 // it has none yet.
 func (s *State) Config() shard.Config { return s.config.Clone() }
 
+// ConfigNum returns the number of that configuration.
+func (s *State) ConfigNum() uint64 { return s.config.Num }
+
 // Store returns the group's data.
 func (s *State) Store() *kv.Store { return s.store }
 
