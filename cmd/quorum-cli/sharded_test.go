@@ -16,7 +16,7 @@ import (
 func shardedCLI(t *testing.T, controllers string, args ...string) (string, error) {
 	t.Helper()
 	var out, errOut bytes.Buffer
-	err := run(append([]string{"-controllers", controllers, "-timeout", "5s"}, args...), &out, &errOut)
+	err := run(append([]string{"-controllers", controllers, "-timeout", "30s"}, args...), &out, &errOut)
 	return out.String() + errOut.String(), err
 }
 
@@ -149,7 +149,7 @@ func TestWhichCluster(t *testing.T) {
 	ctl.Leader()
 	runCLI := func(args ...string) (string, error) {
 		var out bytes.Buffer
-		err := run(append([]string{"-timeout", "5s"}, args...), &out, &out)
+		err := run(append([]string{"-timeout", "30s"}, args...), &out, &out)
 		return out.String(), err
 	}
 

@@ -5,7 +5,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"net"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -16,6 +15,7 @@ import (
 	"time"
 
 	"github.com/gopal089/quorum/client"
+	"github.com/gopal089/quorum/internal/testport"
 )
 
 // procCluster is a cluster of real quorum-server processes on localhost.
@@ -38,37 +38,21 @@ func startCluster(t *testing.T, n int, flags ...string) *procCluster {
 		t.Skip("starts server processes")
 	}
 	c := &procCluster{t: t, flags: flags, procs: make([]*serverProc, n)}
-	// Grab all the ports first, then release them together, so no two nodes
-	// get the same one.
-	var held []net.Listener
 	var peers, urls []string
 	root := t.TempDir()
 	for id := 1; id <= n; id++ {
-		h, r := listenAny(t), listenAny(t)
-		held = append(held, h, r)
-		c.httpAddrs = append(c.httpAddrs, h.Addr().String())
-		c.raftAddrs = append(c.raftAddrs, r.Addr().String())
+		h, r := testport.Addr(t), testport.Addr(t)
+		c.httpAddrs = append(c.httpAddrs, h)
+		c.raftAddrs = append(c.raftAddrs, r)
 		c.dirs = append(c.dirs, filepath.Join(root, fmt.Sprintf("n%d", id)))
-		peers = append(peers, fmt.Sprintf("%d=%s", id, r.Addr()))
-		urls = append(urls, fmt.Sprintf("%d=http://%s", id, h.Addr()))
-	}
-	for _, l := range held {
-		l.Close()
+		peers = append(peers, fmt.Sprintf("%d=%s", id, r))
+		urls = append(urls, fmt.Sprintf("%d=http://%s", id, h))
 	}
 	c.peers, c.urls = strings.Join(peers, ","), strings.Join(urls, ",")
 	for id := 1; id <= n; id++ {
 		c.start(id)
 	}
 	return c
-}
-
-func listenAny(t *testing.T) net.Listener {
-	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	return l
 }
 
 func (c *procCluster) start(id int) {

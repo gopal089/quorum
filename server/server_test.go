@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gopal089/quorum/internal/testport"
 	"github.com/gopal089/quorum/kv"
 	"github.com/gopal089/quorum/raft"
 )
@@ -48,7 +49,7 @@ func newCluster(t *testing.T, n int, tweak func(*Config)) *testCluster {
 	root := t.TempDir()
 	for id := uint64(1); id <= uint64(n); id++ {
 		node := &testNode{id: id, dir: filepath.Join(root, fmt.Sprintf("n%d", id)),
-			raftAddr: freeAddr(t), httpAddr: freeAddr(t)}
+			raftAddr: testport.Addr(t), httpAddr: testport.Addr(t)}
 		c.nodes[id] = node
 		c.peers[id] = node.raftAddr
 		c.urls[id] = "http://" + node.httpAddr
@@ -65,17 +66,6 @@ func newCluster(t *testing.T, n int, tweak func(*Config)) *testCluster {
 		}
 	})
 	return c
-}
-
-// freeAddr returns a localhost address that was free a moment ago.
-func freeAddr(t *testing.T) string {
-	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer l.Close()
-	return l.Addr().String()
 }
 
 func (c *testCluster) start(id uint64) {

@@ -158,15 +158,17 @@ func TestControllerAPI(t *testing.T) {
 
 func TestControllerFollowersRedirect(t *testing.T) {
 	c := servertest.StartController(t, 3)
-	leader := c.Leader()
-	follower := leader%3 + 1
-	waitFor(t, "the follower to know the leader", func() bool { return c.Node(follower).Status().Leader == leader })
-	a := send(t, "POST", c.URL(follower)+"/groups", `{"1": ["http://a:1"]}`, 1, 1)
-	if want := c.URL(leader) + "/groups"; a.code != http.StatusTemporaryRedirect || a.header.Get("Location") != want {
-		t.Fatalf("a follower answered %d with Location %q, want 307 to %q", a.code, a.header.Get("Location"), want)
-	}
-	if a := send(t, "POST", a.header.Get("Location"), `{"1": ["http://a:1"]}`, 1, 1); a.code != 200 {
-		t.Fatalf("the leader answered %d %q", a.code, a.body)
-	}
+	var follower uint64
+	waitFor(t, "a follower to send a JOIN to the leader, and the leader to carry it out", func() bool {
+		// On a busy machine the leader can change at any moment. Then this
+		// tries again; the request number makes sure there is one JOIN.
+		leader := c.Leader()
+		follower = leader%3 + 1
+		a := send(t, "POST", c.URL(follower)+"/groups", `{"1": ["http://a:1"]}`, 1, 1)
+		if a.code != http.StatusTemporaryRedirect || a.header.Get("Location") != c.URL(leader)+"/groups" {
+			return false
+		}
+		return send(t, "POST", a.header.Get("Location"), `{"1": ["http://a:1"]}`, 1, 1).code == 200
+	})
 	waitFor(t, "the follower to have the configuration", func() bool { return c.Node(follower).Status().Config == 1 })
 }

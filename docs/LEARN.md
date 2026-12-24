@@ -2734,7 +2734,7 @@ replaced the nodes of a running v1.0 cluster one by one with new ones while
 writing to it, and let a script click through the browser demo. The simulator
 prints exactly the same as before for 1,320 runs with a single cluster.
 
-### Two small finds along the way
+### Three small finds along the way
 
 - **The Mac was faster.** The script first put group 2 on port 8021. One node
   didn't start: macOS itself listens there, for an old helper program for file
@@ -2743,6 +2743,12 @@ prints exactly the same as before for 1,320 runs with a single cluster.
 - **"key not found" was a value.** For a missing key, the Go client returned
   "not found", which is right, and next to it the text of the error page as
   the value. Now there's no value.
+- **A port that was free a moment ago.** One CI run failed with "address
+  already in use". The tests asked the system for a free port, let go of it,
+  and started a server on it a moment later. In between, the system had given
+  it to somebody else. With more servers in the tests, that had to happen some
+  day. Now the tests take their ports from a range that the system never gives
+  away by itself, and every test program has a part of it to itself.
 
 ### What isn't there yet
 

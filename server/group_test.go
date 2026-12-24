@@ -1,6 +1,7 @@
 package server_test
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -8,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gopal089/quorum/client"
 	"github.com/gopal089/quorum/server"
 	"github.com/gopal089/quorum/server/servertest"
 	"github.com/gopal089/quorum/shard"
@@ -109,7 +111,14 @@ func TestGroupServesOnlyItsShards(t *testing.T) {
 // can say "wrong group" itself, without sending the client to the leader.
 func TestFollowerKnowsTheWrongGroup(t *testing.T) {
 	q := servertest.StartSharded(t, 3, 1, 2)
-	cfg := send(t, "POST", q.Controller.URL(q.Controller.Leader())+"/groups", groupsJSON(t, q.Join()), 1, 1).config(t)
+	admin, err := client.NewController(client.Options{Servers: q.Controller.URLs()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := admin.Join(context.Background(), q.Join())
+	if err != nil {
+		t.Fatal(err)
+	}
 	g := q.Groups[1]
 	for id := uint64(1); id <= 3; id++ {
 		waitFor(t, "every node to have the configuration", func() bool { return g.Node(id).Status().Config == 1 })
@@ -119,7 +128,7 @@ func TestFollowerKnowsTheWrongGroup(t *testing.T) {
 	}
 	hash := g.Node(1).Status().StateHash
 	for id := uint64(2); id <= 3; id++ {
-		if st := g.Node(id).Status(); st.StateHash != hash || st.Shards != 32 {
+		if st := g.Node(id).Status(); st.StateHash != hash || st.Shards != 32 { // no key was ever stored
 			t.Errorf("n%d: %+v, n1's hash is %s", id, st, hash)
 		}
 	}

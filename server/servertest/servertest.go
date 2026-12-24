@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gopal089/quorum/internal/testport"
 	"github.com/gopal089/quorum/server"
 )
 
@@ -62,7 +63,7 @@ func start(t testing.TB, n int, open func(server.Config) (Node, error)) *Cluster
 	c := &Cluster{t: t, open: open, peers: make(map[uint64]string), urls: make(map[uint64]string)}
 	root := t.TempDir()
 	for id := uint64(1); id <= uint64(n); id++ {
-		nd := &node{id: id, dir: filepath.Join(root, fmt.Sprintf("n%d", id)), raftAddr: freeAddr(t), httpAddr: freeAddr(t)}
+		nd := &node{id: id, dir: filepath.Join(root, fmt.Sprintf("n%d", id)), raftAddr: testport.Addr(t), httpAddr: testport.Addr(t)}
 		c.nodes = append(c.nodes, nd)
 		c.peers[id] = nd.raftAddr
 		c.urls[id] = "http://" + nd.httpAddr
@@ -76,16 +77,6 @@ func start(t testing.TB, n int, open func(server.Config) (Node, error)) *Cluster
 		}
 	})
 	return c
-}
-
-func freeAddr(t testing.TB) string {
-	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer l.Close()
-	return l.Addr().String()
 }
 
 // URLs returns every node's client URL, in ID order.

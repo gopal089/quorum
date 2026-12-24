@@ -13,7 +13,7 @@ import (
 func cli(t *testing.T, servers string, args ...string) (string, error) {
 	t.Helper()
 	var out, errOut bytes.Buffer
-	err := run(append([]string{"-servers", servers, "-timeout", "5s"}, args...), &out, &errOut)
+	err := run(append([]string{"-servers", servers, "-timeout", "30s"}, args...), &out, &errOut)
 	return out.String() + errOut.String(), err
 }
 

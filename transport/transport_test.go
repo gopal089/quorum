@@ -14,6 +14,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 
+	"github.com/gopal089/quorum/internal/testport"
 	"github.com/gopal089/quorum/proto/raftpb"
 	"github.com/gopal089/quorum/raft"
 )
@@ -115,7 +116,7 @@ func (b *inbox) waitFor(t *testing.T, n int, within time.Duration) []raft.Messag
 
 func listen(t *testing.T) net.Listener {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
+	l, err := net.Listen("tcp", testport.Addr(t))
 	if err != nil {
 		t.Fatal(err)
 	}

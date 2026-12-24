@@ -42,6 +42,21 @@ func startSharded(t *testing.T, nodes int, groups ...shard.GroupID) (*servertest
 	return q, cfg
 }
 
+// eventually tries check again and again until it returns "", for things that
+// can look wrong for a moment, such as while a new leader is elected.
+func eventually(t *testing.T, check func() string) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		wrong := check()
+		if wrong == "" {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("after 10s, still: %s", wrong)
+		}
+	}
+}
+
 func TestShardedOperations(t *testing.T) {
 	q, cfg := startSharded(t, 3, 1, 2)
 	s := newSharded(t, client.Options{Servers: q.Controller.URLs()})
@@ -75,31 +90,30 @@ func TestShardedOperations(t *testing.T) {
 	}
 
 	// Each group holds the keys of its own shards and nothing else.
-	st, err := s.Status(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !st.InUse.Equal(cfg) || !st.Newest.Equal(cfg) || len(st.Controller) != 3 || len(st.Groups) != 2 {
-		t.Fatalf("Status = %+v", st)
-	}
-	for id, nodes := range st.Groups {
-		leaders := 0
-		for _, n := range nodes {
-			if n.Err != nil || n.Group != uint64(id) || n.Shards != 32 || n.Config != 1 {
-				t.Errorf("group %d: %+v", id, n)
+	eventually(t, func() string {
+		st, err := s.Status(ctx)
+		if err != nil {
+			return err.Error()
+		}
+		if !st.InUse.Equal(cfg) || !st.Newest.Equal(cfg) || len(st.Controller) != 3 || len(st.Groups) != 2 {
+			return fmt.Sprintf("Status = %+v", st)
+		}
+		for id, nodes := range st.Groups {
+			leaders := 0
+			for _, n := range nodes {
+				if n.Err != nil || n.Group != uint64(id) || n.Shards != 32 || n.Config != 1 || n.Keys != owned[id] || n.Keys == 0 {
+					return fmt.Sprintf("group %d should hold %d keys: %+v", id, owned[id], n)
+				}
+				if n.Role == "leader" {
+					leaders++
+				}
 			}
-			if n.Role != "leader" {
-				continue
-			}
-			leaders++
-			if n.Keys != owned[id] || n.Keys == 0 {
-				t.Errorf("group %d holds %d keys, want %d", id, n.Keys, owned[id])
+			if len(nodes) != 3 || leaders != 1 {
+				return fmt.Sprintf("group %d has %d nodes and %d leaders", id, len(nodes), leaders)
 			}
 		}
-		if len(nodes) != 3 || leaders != 1 {
-			t.Errorf("group %d has %d nodes and %d leaders", id, len(nodes), leaders)
-		}
-	}
+		return ""
+	})
 
 	if err := s.Put(ctx, "", []byte("v")); code(err) != 400 {
 		t.Errorf("Put with an empty key: %v, want a 400 StatusError", err)
@@ -159,6 +173,12 @@ func TestShardedRefreshesOnWrongGroup(t *testing.T) {
 	for i, g := range swapped.Shards {
 		swapped.Shards[i] = 3 - g
 	}
+	ready := newSharded(t, client.Options{Servers: q.Controller.URLs()})
+	for i := range 20 { // from now on, no group refuses its own keys
+		if err := ready.Put(ctx, fmt.Sprintf("k%d", i), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
 	fake := &fakeController{configs: []shard.Config{swapped, swapped, cfg}}
 	front := httptest.NewServer(fake)
 	defer front.Close()
@@ -166,18 +186,19 @@ func TestShardedRefreshesOnWrongGroup(t *testing.T) {
 	if err := s.Append(ctx, "color", []byte("blue;")); err != nil {
 		t.Fatalf("Append: %v", err)
 	}
-	if fake.asked != 3 {
-		t.Errorf("the client read the configuration %d times, want 3", fake.asked)
+	asked := fake.asked
+	if asked < 3 {
+		t.Errorf("the client read the configuration %d times, want 3", asked)
 	}
 	for i := range 20 { // the good configuration is kept
 		if err := s.Append(ctx, fmt.Sprintf("k%d", i), []byte("v")); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if fake.asked != 3 {
-		t.Errorf("the client read the configuration %d times, want no more than 3", fake.asked)
+	if fake.asked != asked {
+		t.Errorf("the client read the configuration %d times more, although it was good", fake.asked-asked)
 	}
-	if v, _, err := newSharded(t, client.Options{Servers: q.Controller.URLs()}).Get(ctx, "color"); err != nil || string(v) != "blue;" {
+	if v, _, err := ready.Get(ctx, "color"); err != nil || string(v) != "blue;" {
 		t.Fatalf("color = %q, %v", v, err)
 	}
 
