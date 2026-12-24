@@ -14,6 +14,10 @@ five-node cluster in your browser and watch it recover.
 > deterministic simulator runs the same code through partitions, crashes
 > and power cuts, and Porcupine checks every simulated client history for
 > linearizability.
+>
+> In progress: sharding. A shard controller and several data groups run,
+> and each group serves only its own keys. Moving data between groups comes
+> next.
 
 ## Browser demo
 

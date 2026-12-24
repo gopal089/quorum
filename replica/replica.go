@@ -3,9 +3,9 @@
 // commands into log entries and answers each one once its entry has been
 // committed and applied.
 //
-// A Machine replicates any StateMachine. There are two: the key-value store
-// (kv.Store), whose Machine is called Replica, and the shard controller
-// (shard.Controller).
+// A Machine replicates any StateMachine. There are three: the key-value store
+// (kv.Store), whose Machine is called Replica, the shard controller
+// (shard.Controller), and a data group (group.State).
 //
 // Like raft.Node, a Machine does no I/O, reads no clock and starts no
 // goroutines. Its caller supplies time (Tick), messages (Step), requests
