@@ -2,8 +2,9 @@
 //
 // A node keeps its Raft log in -data-dir, talks to the other nodes over
 // gRPC on -raft-addr, and serves clients over HTTP on -addr. Every write
-// (and, for now, every read) goes through the Raft log, and is answered
-// once a majority of the cluster has stored it and it has been applied.
+// goes through the Raft log, and is answered once a majority of the cluster
+// has stored it and it has been applied. Reads are answered by the leader,
+// after a majority has confirmed that it still is the leader.
 //
 // A five-node cluster on one machine (scripts/cluster.sh does this):
 //
@@ -20,4 +21,22 @@
 //	curl -L -X POST -d ' and green' localhost:8081/kv/color   # append
 //	curl -L -X DELETE localhost:8081/kv/color
 //	curl localhost:8081/status
+//
+// # Several clusters: a sharded Quorum
+//
+// To store more than one cluster can, the keys are divided over several
+// clusters, called data groups. One more cluster, the shard controller,
+// decides which group stores which keys. All of them run this program, with
+// one flag more (scripts/shards.sh starts a controller and two groups):
+//
+//	quorum-server -controller ...                          # a node of the shard controller
+//	quorum-server -group 1 -controllers http://...,... ... # a node of data group 1
+//
+// A group starts to serve once it has been added with "quorum-cli join". It
+// has the same API as above, but answers "421 wrong group" for a key that
+// another group stores. quorum-cli and the client library know where to go.
+//
+// Data cannot move from one group to another yet. So the groups that are
+// added first, with one "quorum-cli join", are the ones that store
+// everything; groups added later get nothing to do.
 package main

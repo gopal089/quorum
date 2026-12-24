@@ -32,6 +32,11 @@ func TestFlags(t *testing.T) {
 		{"help", []string{"--help"}, nil, "-data-dir"},
 		{"unknown flag", []string{"--bogus"}, errUsage, "flag provided but not defined"},
 		{"stray argument", []string{"extra"}, errUsage, "unexpected arguments"},
+		{"controller and group", []string{"-controller", "-group", "1", "-controllers", "http://a:1"}, errUsage, "not both"},
+		{"controller with controllers", []string{"-controller", "-controllers", "http://a:1"}, errUsage, "not both"},
+		{"group without controllers", []string{"-group", "1"}, errUsage, "go together"},
+		{"controllers without group", []string{"-controllers", "http://a:1"}, errUsage, "go together"},
+		{"group 0", []string{"-group", "0", "-controllers", "http://a:1"}, errUsage, "1 or more"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -68,6 +73,7 @@ func TestBadPeerFlags(t *testing.T) {
 		{"-peers", "1=a,x=b"},
 		{"-client-urls", "nope"},
 		{"-id", "3", "-peers", "1=127.0.0.1:1,2=127.0.0.1:2", "-data-dir", t.TempDir()},
+		{"-group", "1", "-controllers", "localhost:8071", "-data-dir", t.TempDir()},
 	} {
 		if err := run(context.Background(), args, &out); err == nil {
 			t.Errorf("run(%q) succeeded, want an error", args)

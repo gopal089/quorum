@@ -21,6 +21,7 @@ import (
 // procCluster is a cluster of real quorum-server processes on localhost.
 type procCluster struct {
 	t         *testing.T
+	flags     []string // extra flags for every node
 	dirs      []string
 	httpAddrs []string
 	raftAddrs []string
@@ -29,14 +30,14 @@ type procCluster struct {
 	urls      string        // the -client-urls flag
 }
 
-// startCluster starts n nodes and kills any that are left when the test
-// ends.
-func startCluster(t *testing.T, n int) *procCluster {
+// startCluster starts n nodes, all with the given extra flags, and kills any
+// that are left when the test ends.
+func startCluster(t *testing.T, n int, flags ...string) *procCluster {
 	t.Helper()
 	if testing.Short() {
 		t.Skip("starts server processes")
 	}
-	c := &procCluster{t: t, procs: make([]*serverProc, n)}
+	c := &procCluster{t: t, flags: flags, procs: make([]*serverProc, n)}
 	// Grab all the ports first, then release them together, so no two nodes
 	// get the same one.
 	var held []net.Listener
@@ -72,10 +73,10 @@ func listenAny(t *testing.T) net.Listener {
 
 func (c *procCluster) start(id int) {
 	c.t.Helper()
-	c.procs[id-1] = startProcess(c.t,
+	c.procs[id-1] = startProcess(c.t, append([]string{
 		"--id", strconv.Itoa(id), "--data-dir", c.dirs[id-1],
 		"--addr", c.httpAddrs[id-1], "--raft-addr", c.raftAddrs[id-1],
-		"--peers", c.peers, "--client-urls", c.urls)
+		"--peers", c.peers, "--client-urls", c.urls}, c.flags...)...)
 }
 
 // kill SIGKILLs node id.
@@ -252,28 +253,36 @@ func TestKillLeaderDuringWrites(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		var got []int
-		for _, tok := range strings.Split(strings.TrimSuffix(string(v), ";"), ";") {
-			n, err := strconv.Atoi(tok)
-			if err != nil {
-				t.Fatalf("writer %d: bad token %q in %q", w, tok, v)
-			}
-			got = append(got, n)
-		}
-		if !slices.IsSorted(got) || len(slices.Compact(slices.Clone(got))) != len(got) {
-			t.Fatalf("writer %d: tokens %v are out of order or repeated: an append was applied twice", w, got)
-		}
-		for _, n := range acked[w] {
-			if !slices.Contains(got, n) {
-				t.Fatalf("writer %d: acknowledged append %d is missing from %v", w, n, got)
-			}
-		}
-		if len(got) > attempted[w] {
-			t.Fatalf("writer %d: %d tokens but only %d appends were attempted", w, len(got), attempted[w])
-		}
+		checkAppends(t, fmt.Sprintf("writer %d", w), string(v), acked[w], attempted[w])
 	}
 	t.Logf("%d appends acknowledged (%d before the leader n%d was killed); every one present exactly once",
 		total.Load(), killedAt, leader)
+}
+
+// checkAppends checks the value that one writer made with appends "0;",
+// "1;", and so on: every acknowledged one is there, none is there twice, and
+// they are in order. attempted is how many it started.
+func checkAppends(t *testing.T, who, value string, acked []int, attempted int) {
+	t.Helper()
+	var got []int
+	for _, tok := range strings.Split(strings.TrimSuffix(value, ";"), ";") {
+		n, err := strconv.Atoi(tok)
+		if err != nil {
+			t.Fatalf("%s: bad token %q in %q", who, tok, value)
+		}
+		got = append(got, n)
+	}
+	if !slices.IsSorted(got) || len(slices.Compact(slices.Clone(got))) != len(got) {
+		t.Fatalf("%s: tokens %v are out of order or repeated: an append was applied twice", who, got)
+	}
+	for _, n := range acked {
+		if !slices.Contains(got, n) {
+			t.Fatalf("%s: acknowledged append %d is missing from %v", who, n, got)
+		}
+	}
+	if len(got) > attempted {
+		t.Fatalf("%s: %d tokens but only %d appends were attempted", who, len(got), attempted)
+	}
 }
 
 func TestRestartedNodeCatchesUp(t *testing.T) {

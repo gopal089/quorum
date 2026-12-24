@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/gopal089/quorum/server"
+	"github.com/gopal089/quorum/shard"
 )
 
 // errUsage means the command line was invalid. The flag package has already
@@ -37,6 +38,15 @@ func main() {
 	}
 }
 
+// node is what all kinds of server have: *server.Server, *server.Controller
+// and *server.Group.
+type node interface {
+	Handler() http.Handler
+	Done() <-chan struct{}
+	Err() error
+	Close() error
+}
+
 // run starts one node and blocks until ctx is canceled (SIGINT or SIGTERM),
 // the HTTP server fails, or the Raft node stops because continuing would be
 // unsafe. On cancel it stops accepting requests, lets in-flight ones
@@ -54,16 +64,32 @@ func run(ctx context.Context, args []string, stderr io.Writer) error {
 	snapshotEvery := flags.Uint64("snapshot-every", server.DefaultSnapshotEvery,
 		"take a snapshot and discard the log it covers every this many applied entries")
 	logReads := flags.Bool("log-reads", false, "send reads through the Raft log instead of answering them with ReadIndex")
+	controller := flags.Bool("controller", false, "run a node of the shard controller, which decides which data group stores which keys")
+	group := flags.Uint64("group", 0, "run a node of the data group with this ID (1, 2, 3, ...), which stores only its share of the keys; needs -controllers")
+	controllers := flags.String("controllers", "", "for a data group: the client URLs of the shard controller's nodes, like http://127.0.0.1:8071,http://...")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
 		return errUsage
 	}
-	if flags.NArg() > 0 {
-		fmt.Fprintf(stderr, "unexpected arguments: %q\n", flags.Args())
+	badUsage := func(format string, args ...any) error {
+		fmt.Fprintf(stderr, format+"\n", args...)
 		flags.Usage()
 		return errUsage
+	}
+	if flags.NArg() > 0 {
+		return badUsage("unexpected arguments: %q", flags.Args())
+	}
+	set := make(map[string]bool)
+	flags.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	switch {
+	case *controller && (set["group"] || set["controllers"]):
+		return badUsage("a node is part of the shard controller (-controller) or of a data group (-group and -controllers), not both")
+	case set["group"] != set["controllers"]:
+		return badUsage("-group and -controllers go together: a data group asks the shard controller which keys are its own")
+	case set["group"] && *group == 0:
+		return badUsage("-group must be 1 or more")
 	}
 	peerMap, err := parseIDMap(*peers)
 	if err != nil {
@@ -86,11 +112,23 @@ func run(ctx context.Context, args []string, stderr io.Writer) error {
 			return fmt.Errorf("listen for raft: %w", err)
 		}
 	}
-	srv, err := server.Open(server.Config{
+	cfg := server.Config{
 		ID: *id, DataDir: *dataDir, Peers: peerMap, ClientURLs: urlMap,
 		RaftListener: raftLn, TickInterval: *tick, Logger: logger, SnapshotEvery: *snapshotEvery,
 		LogReads: *logReads,
-	})
+	}
+	var srv node
+	var part []any // what to say about it in the log, if it is part of a sharded Quorum
+	switch {
+	case *controller:
+		part = []any{"part_of", "shard controller"}
+		srv, err = server.OpenController(cfg)
+	case *group != 0:
+		part = []any{"part_of", fmt.Sprintf("group %d", *group)}
+		srv, err = server.OpenGroup(server.GroupConfig{Config: cfg, Group: shard.GroupID(*group), Controllers: strings.Split(*controllers, ",")})
+	default:
+		srv, err = server.Open(cfg)
+	}
 	if err != nil {
 		if raftLn != nil {
 			raftLn.Close()
@@ -116,8 +154,8 @@ func run(ctx context.Context, args []string, stderr io.Writer) error {
 		raftListening = raftLn.Addr().String()
 	}
 	// Tests parse this line to find the port when started with -addr :0.
-	logger.Info("listening", "addr", ln.Addr().String(), "raft_addr", raftListening,
-		"id", *id, "data_dir", *dataDir)
+	logger.Info("listening", append([]any{"addr", ln.Addr().String(), "raft_addr", raftListening,
+		"id", *id, "data_dir", *dataDir}, part...)...)
 
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- httpServer.Serve(ln) }()
