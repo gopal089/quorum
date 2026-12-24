@@ -182,7 +182,7 @@ func TestOpenGroupValidatesItsConfig(t *testing.T) {
 	}{
 		"no group":            {func(c *server.GroupConfig) { c.Group = shard.NoGroup }, "Group is required"},
 		"no controller":       {func(c *server.GroupConfig) { c.Controllers = nil }, "shard controller"},
-		"not a URL":           {func(c *server.GroupConfig) { c.Controllers = []string{"localhost:8071"} }, "not an http(s) URL"},
+		"not a URL":           {func(c *server.GroupConfig) { c.Controllers = []string{"localhost:8701"} }, "not an http(s) URL"},
 		"no data directory":   {func(c *server.GroupConfig) { c.DataDir = "" }, "DataDir is required"},
 		"not among its peers": {func(c *server.GroupConfig) { c.Peers = map[uint64]string{2: "x", 3: "y"} }, "does not include this node"},
 	} {

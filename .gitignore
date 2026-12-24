@@ -26,8 +26,9 @@ coverage.*
 .env
 .env.*
 
-# Local cluster from scripts/cluster.sh
+# Local clusters from scripts/cluster.sh and scripts/shards.sh
 /.cluster/
+/.shards/
 
 # Browser demo build output (make demo)
 /demo/quorum.wasm

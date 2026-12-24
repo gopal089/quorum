@@ -66,7 +66,7 @@ func run(ctx context.Context, args []string, stderr io.Writer) error {
 	logReads := flags.Bool("log-reads", false, "send reads through the Raft log instead of answering them with ReadIndex")
 	controller := flags.Bool("controller", false, "run a node of the shard controller, which decides which data group stores which keys")
 	group := flags.Uint64("group", 0, "run a node of the data group with this ID (1, 2, 3, ...), which stores only its share of the keys; needs -controllers")
-	controllers := flags.String("controllers", "", "for a data group: the client URLs of the shard controller's nodes, like http://127.0.0.1:8071,http://...")
+	controllers := flags.String("controllers", "", "for a data group: the client URLs of the shard controller's nodes, like http://127.0.0.1:8701,http://...")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil

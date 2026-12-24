@@ -73,7 +73,7 @@ func TestBadPeerFlags(t *testing.T) {
 		{"-peers", "1=a,x=b"},
 		{"-client-urls", "nope"},
 		{"-id", "3", "-peers", "1=127.0.0.1:1,2=127.0.0.1:2", "-data-dir", t.TempDir()},
-		{"-group", "1", "-controllers", "localhost:8071", "-data-dir", t.TempDir()},
+		{"-group", "1", "-controllers", "localhost:8701", "-data-dir", t.TempDir()},
 	} {
 		if err := run(context.Background(), args, &out); err == nil {
 			t.Errorf("run(%q) succeeded, want an error", args)
