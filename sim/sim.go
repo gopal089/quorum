@@ -503,7 +503,16 @@ func (s *Sim) afterStep(sn *simNode, before raft.Status, cause *raft.Message) {
 		s.record(Event{Kind: EvSnapshot, Node: sn.id, Term: after.Term, Last: snap.Index, What: s.service.stateName(),
 			Detail: fmt.Sprintf("%d bytes; %d entries left in its saved log", len(snap.Data), len(sn.disk.entries))})
 	}
+	noteState := func() {
+		if installed := !out.Installed.IsEmpty(); installed || len(out.Applied) > 0 {
+			s.service.applied(s, sn, installed)
+			s.checkState(sn)
+		}
+	}
 	if err != nil {
+		// What it applied before the disk failed counts: its answers are
+		// already on their way to the clients.
+		noteState()
 		if errors.Is(err, errPowerCut) {
 			s.stats.PowerCuts++
 			s.record(Event{Kind: EvPowerCut, Node: sn.id, Term: after.Term,
@@ -517,10 +526,7 @@ func (s *Sim) afterStep(sn *simNode, before raft.Status, cause *raft.Message) {
 	if after.Role == raft.Leader && after.Commit > before.Commit {
 		s.recordCommit(sn, before.Commit, after)
 	}
-	if installed := !out.Installed.IsEmpty(); installed || len(out.Applied) > 0 {
-		s.service.applied(s, sn, installed)
-		s.checkState(sn)
-	}
+	noteState()
 	if sn.crashAfterReady != "" {
 		s.crash(sn, s.downtime(), sn.crashAfterReady)
 	}

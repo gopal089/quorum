@@ -111,6 +111,30 @@ func TestShardedConverges(t *testing.T) {
 	t.Logf("%d runs converged within %d ticks (bound %d); in %d of them, there was a configuration newer than the one in use", seeds, slowest, bound, newer)
 }
 
+// TestShardedPowerCuts lets every node of every cluster save a snapshot after
+// each entry, under many power cuts. So some hit the shard controller's
+// leader right after it has made a configuration and handed it out, before
+// any other node has made it (seed 135 is such a run).
+func TestShardedPowerCuts(t *testing.T) {
+	cuts := 0
+	for seed := int64(101); seed <= 180; seed++ {
+		cfg := ShardedConfig(seed)
+		cfg.SnapshotEvery, cfg.KeepEntries, cfg.PowerCutRate = 1, 0, 0.05
+		s := mustNewSharded(t, cfg)
+		s.Run(CheckTicks)
+		if v := s.Violations(); len(v) > 0 {
+			t.Fatalf("seed %d: %v\nreplay: %s", seed, v[0], replayHint(s.Config(), s.Now()))
+		}
+		if r := s.CheckLinearizable(time.Minute); !r.Linearizable {
+			t.Fatalf("seed %d: not linearizable (keys %v)\nreplay: %s", seed, r.BadKeys, replayHint(s.Config(), s.Now()))
+		}
+		cuts += s.Stats().SnapshotPowerCuts
+	}
+	if cuts < 80 {
+		t.Fatalf("only %d power cuts hit a snapshot being saved; the test shows little", cuts)
+	}
+}
+
 // TestUnownedShardsLoseData looks at what clients notice of planted bug (h),
 // a group that serves shards it does not own. The referee sees the mistake
 // itself, but the harm is real too: the group answers from a store of its

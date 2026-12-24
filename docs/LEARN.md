@@ -2734,7 +2734,7 @@ replaced the nodes of a running v1.0 cluster one by one with new ones while
 writing to it, and let a script click through the browser demo. The simulator
 prints exactly the same as before for 1,320 runs with a single cluster.
 
-### Three small finds along the way
+### Four small finds along the way
 
 - **The Mac was faster.** The script first put group 2 on port 8021. One node
   didn't start: macOS itself listens there, for an old helper program for file
@@ -2749,6 +2749,13 @@ prints exactly the same as before for 1,320 runs with a single cluster.
   it to somebody else. With more servers in the tests, that had to happen some
   day. Now the tests take their ports from a range that the system never gives
   away by itself, and every test program has a part of it to itself.
+- **The referee was late.** We also ran the simulator with odd settings, such
+  as a snapshot after every single entry and lots of power cuts. One run in
+  4,600 broke Shard Ownership: a group used a configuration that nobody had
+  made, said the referee. The group was right. The controller's leader had made
+  it and sent its answers, and then lost its power while it saved a snapshot.
+  The referee wrote down what a node had done only if the node survived that
+  moment. Now it writes it down first. Afterwards 8,400 such runs passed.
 
 ### What isn't there yet
 
