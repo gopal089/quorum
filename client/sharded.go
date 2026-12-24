@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"sync"
@@ -172,10 +173,19 @@ func (s *Sharded) Status(ctx context.Context) (ShardedStatus, error) {
 	if st.InUse, err = askController(ctx, s.controller, s.configRequest(shard.InUse)); err != nil && !errors.Is(err, shard.ErrUnknownConfig) {
 		return st, err
 	}
-	for _, cfg := range []shard.Config{st.Newest, st.InUse} {
-		for id, servers := range cfg.Groups { // on a conflict, the group in use wins
-			st.Groups[id] = newCluster(s.hc, s.opts.AttemptTimeout, servers).status(ctx)
-		}
+	groups := make(map[shard.GroupID][]string)
+	maps.Copy(groups, st.Newest.Groups)
+	maps.Copy(groups, st.InUse.Groups) // if they differ about a group, this one counts
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for id, servers := range groups {
+		wg.Go(func() {
+			nodes := newCluster(s.hc, s.opts.AttemptTimeout, servers).status(ctx)
+			mu.Lock()
+			defer mu.Unlock()
+			st.Groups[id] = nodes
+		})
 	}
+	wg.Wait()
 	return st, nil
 }
