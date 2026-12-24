@@ -72,6 +72,9 @@ type Config struct {
 // one of their servers is in a group that is there already, and
 // ErrInvalidCommand if the groups are impossible in any configuration.
 func (c Config) Join(groups map[GroupID][]string) (Config, error) {
+	if len(groups) == 0 {
+		return Config{}, fmt.Errorf("%w: no groups to add", ErrInvalidCommand)
+	}
 	if err := validateGroups(groups); err != nil {
 		return Config{}, fmt.Errorf("%w: %w", ErrInvalidCommand, err)
 	}
@@ -114,6 +117,18 @@ func (c Config) rebalanced() Config {
 	c.Shards = rebalance(c.Shards, byID(c.Groups))
 	return c
 }
+
+// InUse is the number of the configuration that every data group serves by
+// and every client sends its requests by: the first one that has groups. It
+// is always configuration 1, because configuration 0 has no groups, and the
+// only change it allows is a JOIN.
+//
+// This is a limit of today's Quorum: data cannot move from one group to
+// another yet. If the groups followed a later configuration, a shard's new
+// owner would answer from an empty store, and the shard's data would appear
+// to be lost. So a JOIN or LEAVE makes a new configuration, but everybody
+// stays on this one.
+const InUse uint64 = 1
 
 // History is every configuration so far, by number: History[i].Num == i. It
 // is never empty, since configuration 0 always exists.

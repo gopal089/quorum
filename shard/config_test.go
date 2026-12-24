@@ -341,6 +341,25 @@ func TestRandomJoinsOfSeveralGroups(t *testing.T) {
 	}
 }
 
+// TestInUseIsTheFirstWithGroups tries everything that can be done to a new
+// history: whatever makes the first change, configuration InUse has groups,
+// and nothing before it has.
+func TestInUseIsTheFirstWithGroups(t *testing.T) {
+	h := NewHistory()
+	if len(h) != int(InUse) || len(h[0].Groups) != 0 {
+		t.Fatalf("a new history has %d configurations, the last with %d groups", len(h), len(h[0].Groups))
+	}
+	for _, cmd := range []Command{leave(1, 1, 1), leave(1, 1, 2), {Op: OpJoin, ClientID: 1, Seq: 1}} {
+		if _, err := h.Answer(cmd); err == nil {
+			t.Errorf("%v changed configuration 0", cmd)
+		}
+	}
+	next, err := h.Answer(join(1, 1, 5, 9))
+	if err != nil || next.Num != InUse || len(next.Groups) != 2 {
+		t.Fatalf("the first JOIN made %v, %v; want configuration %d with 2 groups", next, err, InUse)
+	}
+}
+
 // TestSameChangesSameConfigurations makes the same changes many times and
 // expects the same configurations each time. Go walks maps in a new random
 // order every time, so code that depends on that order fails here, as it
