@@ -68,18 +68,28 @@ const (
 	// the first to have made it; the others follow as they apply the same
 	// entry.
 	EvConfig
+	// EvAdopt: a data group serves by a configuration (Detail) from now on.
+	// Node is the first to do so; the others follow as they apply the same
+	// entry.
+	EvAdopt
+	// EvRoute: client Client of a sharded Quorum decided what to do next
+	// (Detail).
+	EvRoute
 )
 
 // The safety properties the simulator checks (Raft paper, Figure 3), plus
-// Rebalancing for the shard controller (the rules of shard.CheckChange) and
-// Simulator for internal errors that should never happen. Linearizability
-// is checked separately, on the recorded history (see package checker).
+// Rebalancing for the shard controller (the rules of shard.CheckChange),
+// ShardOwnership for data groups (a group serves only the shards it owns)
+// and Simulator for internal errors that should never happen.
+// Linearizability is checked separately, on the recorded history (see
+// package checker).
 const (
 	ElectionSafety     = "Election Safety"
 	LogMatching        = "Log Matching"
 	LeaderCompleteness = "Leader Completeness"
 	StateMachineSafety = "State Machine Safety"
 	Rebalancing        = "Rebalancing"
+	ShardOwnership     = "Shard Ownership"
 	Simulator          = "Simulator"
 )
 
@@ -94,15 +104,33 @@ type Event struct {
 	First  uint64   // log events: first entry index involved
 	Last   uint64   // log events: last entry index involved
 	Client int      // client events: the client, from 1
+	Who    string   // client events: its name, if that is not c1, c2, ... by number
 	What   string   // EvSnapshot: what the state is, such as "key-value store"
 	Detail string   // extra explanation, such as why a vote was refused
 	// Property is the safety property an EvViolation breaks, such as
 	// LogMatching.
 	Property string
+	// Cluster says in which part of a sharded Quorum it happened, such as
+	// "controller" or "g2". It is empty in a run of a single cluster.
+	Cluster string
 }
 
-// String describes the event in plain English, prefixed with its tick.
-func (e Event) String() string { return fmt.Sprintf("tick %4d  %s", e.Tick, e.Text()) }
+// String describes the event in plain English, prefixed with its tick (and
+// the cluster it happened in, if there are several).
+func (e Event) String() string {
+	if e.Cluster != "" {
+		return fmt.Sprintf("tick %4d  %-10s  %s", e.Tick, e.Cluster, e.Text())
+	}
+	return fmt.Sprintf("tick %4d  %s", e.Tick, e.Text())
+}
+
+// client names the client of a client event.
+func (e Event) client() string {
+	if e.Who != "" {
+		return e.Who
+	}
+	return fmt.Sprintf("c%d", e.Client)
+}
 
 // Text describes the event in plain English.
 func (e Event) Text() string {
@@ -146,15 +174,15 @@ func (e Event) Text() string {
 	case EvHeal:
 		s = "the network is whole again"
 	case EvClientStart:
-		s = fmt.Sprintf("client c%d sends %s to n%d", e.Client, e.Detail, e.Node)
+		s = fmt.Sprintf("client %s sends %s to n%d", e.client(), e.Detail, e.Node)
 	case EvClientRetry:
-		s = fmt.Sprintf("client c%d %s", e.Client, e.Detail)
+		s = fmt.Sprintf("client %s %s", e.client(), e.Detail)
 	case EvClientRedirect:
-		s = fmt.Sprintf("n%d is not the leader and tells client c%d %s", e.Node, e.Client, e.Detail)
+		s = fmt.Sprintf("n%d is not the leader and tells client %s %s", e.Node, e.client(), e.Detail)
 	case EvClientDone:
-		s = fmt.Sprintf("client c%d gets its answer: %s", e.Client, e.Detail)
+		s = fmt.Sprintf("client %s gets its answer: %s", e.client(), e.Detail)
 	case EvClientGaveUp:
-		s = fmt.Sprintf("client c%d gives up on %s: the outcome is unknown", e.Client, e.Detail)
+		s = fmt.Sprintf("client %s gives up on %s: the outcome is unknown", e.client(), e.Detail)
 	case EvSnapshot:
 		s = fmt.Sprintf("n%d saves a SNAPSHOT of its %s as of entry %d and deletes the log entries it covers (%s)",
 			e.Node, e.What, e.Last, e.Detail)
@@ -165,6 +193,10 @@ func (e Event) Text() string {
 		s = fmt.Sprintf("n%d accepts %s: a read, so it does not go into the log", e.Node, e.Detail)
 	case EvConfig:
 		s = fmt.Sprintf("n%d makes %s", e.Node, e.Detail)
+	case EvAdopt:
+		s = fmt.Sprintf("n%d goes by %s", e.Node, e.Detail)
+	case EvRoute:
+		s = fmt.Sprintf("client %s %s", e.client(), e.Detail)
 	default:
 		s = fmt.Sprintf("event %d on n%d", e.Kind, e.Node)
 	}

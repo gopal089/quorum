@@ -7,6 +7,7 @@ import (
 	"strconv"
 
 	"github.com/gopal089/quorum/internal/bugs"
+	"github.com/gopal089/quorum/shard"
 )
 
 // Config describes one simulated run. Every random choice in the run (timer
@@ -15,7 +16,7 @@ import (
 // produces exactly the same run.
 type Config struct {
 	Seed  int64
-	Nodes int // cluster size; default 5
+	Nodes int // cluster size; default 5, or 3 with DataGroups
 
 	ElectionTick  int // base election timeout in ticks; default 10
 	HeartbeatTick int // ticks between leader heartbeats; default 1
@@ -108,12 +109,29 @@ type Config struct {
 	// groups and read configurations.
 	Controller bool
 	// Groups is how many different groups the clients of a shard controller
-	// add and remove; default 8.
+	// add and remove; default 8, or DataGroups + 1.
 	Groups int
 	// MaxJoin is the most groups that one of their JOINs adds; default 1.
 	// Above 1, some JOINs also name a server that another group has, and
 	// must be refused.
 	MaxJoin int
+
+	// DataGroups, if positive, makes the run a whole sharded Quorum (see
+	// Sharded): a shard controller and this many data groups, each a cluster
+	// of Nodes nodes with its own network, crashes and partitions. The
+	// groups have the IDs from 1 up. The Clients work on keys, and have to
+	// find the right group for each.
+	DataGroups int
+	// Admins is how many clients of a sharded Quorum's controller add and
+	// remove groups; default 2. AdminRate is what OpRate is for the others;
+	// default 0.05. The IDs of the groups go up to Groups, so there can be
+	// some that are more than names: they are not running.
+	Admins    int
+	AdminRate float64
+	// GroupTimeout is how many ticks a client of a sharded Quorum waits for
+	// an answer from one group before it reads the configuration again;
+	// default 60.
+	GroupTimeout int
 
 	// Bugs switches on planted bugs in every node, for tests that check the
 	// suite catches them. Zero in normal runs.
@@ -122,6 +140,9 @@ type Config struct {
 
 // withDefaults fills in zero fields with their defaults.
 func (c Config) withDefaults() Config {
+	if c.DataGroups > 0 {
+		c = c.withShardedDefaults()
+	}
 	if c.Nodes == 0 {
 		c.Nodes = 5
 	}
@@ -170,6 +191,27 @@ func (c Config) withDefaults() Config {
 	return c
 }
 
+// withShardedDefaults fills in the zero fields that have another default, or
+// only have one, in a run of a sharded Quorum.
+func (c Config) withShardedDefaults() Config {
+	if c.Nodes == 0 {
+		c.Nodes = 3
+	}
+	if c.Groups == 0 {
+		c.Groups = c.DataGroups + 1
+	}
+	if c.Admins == 0 {
+		c.Admins = 2
+	}
+	if c.AdminRate == 0 {
+		c.AdminRate = 0.05
+	}
+	if c.GroupTimeout == 0 {
+		c.GroupTimeout = max(60, c.RequestTimeout)
+	}
+	return c
+}
+
 func (c Config) validate() error {
 	rate := func(name string, v float64) error {
 		if v < 0 || v > 1 {
@@ -181,7 +223,8 @@ func (c Config) validate() error {
 		name string
 		v    float64
 	}{{"DropRate", c.DropRate}, {"CrashRate", c.CrashRate}, {"PowerCutRate", c.PowerCutRate},
-		{"PartitionRate", c.PartitionRate}, {"OpRate", c.OpRate}, {"ClientCrashRate", c.ClientCrashRate}} {
+		{"PartitionRate", c.PartitionRate}, {"OpRate", c.OpRate}, {"ClientCrashRate", c.ClientCrashRate},
+		{"AdminRate", c.AdminRate}} {
 		if err := rate(r.name, r.v); err != nil {
 			return err
 		}
@@ -203,6 +246,12 @@ func (c Config) validate() error {
 		return errors.New("sim: CalmAt, MaxOps and MaxEntriesPerMsg must not be negative, Clients must be 0 to 1000")
 	case c.Keys < 1 || c.Groups < 1 || c.MaxJoin < 1 || c.RequestTimeout < 1 || c.GiveUpAfter < c.RequestTimeout:
 		return errors.New("sim: need Keys, Groups and MaxJoin >= 1 and 1 <= RequestTimeout <= GiveUpAfter")
+	case c.DataGroups < 0 || c.DataGroups > shard.Count || c.DataGroups > c.Groups:
+		return fmt.Errorf("sim: DataGroups must be 0 to Groups (%d), and at most %d, got %d", c.Groups, shard.Count, c.DataGroups)
+	case c.DataGroups > 0 && c.Controller:
+		return errors.New("sim: Controller is for a shard controller alone; DataGroups brings its own")
+	case c.DataGroups > 0 && (c.Admins < 1 || c.Admins > 1000 || c.GroupTimeout < c.RequestTimeout):
+		return errors.New("sim: need Admins 1 to 1000 and GroupTimeout >= RequestTimeout")
 	}
 	return nil
 }
@@ -262,6 +311,10 @@ func (c *Config) RegisterFlags(fs *flag.FlagSet) {
 	fs.BoolVar(&c.Controller, "controller", c.Controller, "replicate the shard controller instead of the key-value store")
 	fs.IntVar(&c.Groups, "groups", c.Groups, "number of different groups the shard controller's clients add and remove")
 	fs.IntVar(&c.MaxJoin, "max-join", c.MaxJoin, "most groups the shard controller's clients add in one JOIN")
+	fs.IntVar(&c.DataGroups, "data-groups", c.DataGroups, "simulate a sharded Quorum: a shard controller and this many data groups (0 = one cluster)")
+	fs.IntVar(&c.Admins, "admins", c.Admins, "with -data-groups: clients that add and remove groups")
+	fs.Float64Var(&c.AdminRate, "admin-rate", c.AdminRate, "with -data-groups: chance per tick that an idle one of them starts an operation")
+	fs.IntVar(&c.GroupTimeout, "group-timeout", c.GroupTimeout, "with -data-groups: ticks a client asks one group before it reads the configuration again")
 	fs.Var(bugsFlag{&c.Bugs}, "bugs", "planted bugs to switch on, comma-separated (for testing the tests)")
 }
 
@@ -300,6 +353,10 @@ func (c Config) Args() []string {
 		"-keep-entries", strconv.FormatUint(c.KeepEntries, 10),
 		"-groups", i(c.Groups),
 		"-max-join", i(c.MaxJoin),
+		"-data-groups", i(c.DataGroups),
+		"-admins", i(c.Admins),
+		"-admin-rate", f(c.AdminRate),
+		"-group-timeout", i(c.GroupTimeout),
 	}
 	for _, b := range []struct {
 		on   bool

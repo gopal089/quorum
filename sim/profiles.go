@@ -91,6 +91,20 @@ func ControllerConfig(seed int64) Config {
 	return c
 }
 
+// ShardedConfig is CheckConfig for a whole sharded Quorum: a shard
+// controller and three data groups, of three nodes each. Every one of the
+// four clusters has crashes, power cuts and partitions of its own. Five
+// clients work on six keys, which are in different shards, while two admins
+// add and remove groups, one of which is not running.
+func ShardedConfig(seed int64) Config {
+	c := CheckConfig(seed)
+	c.Nodes, c.DataGroups, c.Groups = 3, 3, 4
+	c.MaxJoin = 2
+	c.Keys = 6
+	c.SnapshotEvery, c.KeepEntries = 6, 2 // each log is shorter than the one of a single cluster
+	return c
+}
+
 // classic reports whether a profile runs seed with PreVote and CheckQuorum
 // switched off. Half the seeds run each way, so both are tested: with
 // them, the setup the server uses; without them, more elections, more
@@ -124,6 +138,7 @@ var Profiles = []Profile{
 	{"leader-churn", "the leader crashed every 15 ticks, one entry per message, 8 busy clients (hunts Figure 8 bugs)", LeaderChurnConfig, 500},
 	{"check", "5 clients on 3 keys under partitions, crashes and power cuts", CheckConfig, CheckTicks},
 	{"controller", "the check profile for the shard controller: 5 clients adding, removing and reading groups", ControllerConfig, CheckTicks},
+	{"sharded", "the check profile for a sharded Quorum: a shard controller and 3 data groups, each under partitions, crashes and power cuts", ShardedConfig, CheckTicks},
 }
 
 // ProfileByName returns the profile with the given name.

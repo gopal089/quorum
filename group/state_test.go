@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gopal089/quorum/internal/bugs"
 	"github.com/gopal089/quorum/kv"
 	"github.com/gopal089/quorum/replica"
 	"github.com/gopal089/quorum/shard"
@@ -231,6 +232,21 @@ func TestReadLeavesNoTrace(t *testing.T) {
 		if _, err := s.Read(cmd); !errors.Is(err, ErrInvalidCommand) {
 			t.Errorf("Read carried out %+v: %v", cmd, err)
 		}
+	}
+}
+
+func TestPlantedBugServesEverything(t *testing.T) {
+	cfg := history(t, []shard.GroupID{1, 2})[1]
+	s := NewStateWithBugs(bugs.ServeUnowned)
+	mustApply(t, s, adopt(1, cfg))
+	if _, err := s.Apply(put(keyOf(t, 2, cfg), "v")); err != nil {
+		t.Errorf("planted bug (h) still refused a write: %v", err)
+	}
+	if _, err := s.Read(get(keyOf(t, 2, cfg))); err != nil {
+		t.Errorf("planted bug (h) still refused a read: %v", err)
+	}
+	if err := s.Restore(s.Snapshot()); err != nil || !s.bugs.Has(bugs.ServeUnowned) {
+		t.Errorf("a restart from a snapshot removed the planted bug (%v)", err)
 	}
 }
 

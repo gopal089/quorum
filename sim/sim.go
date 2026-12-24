@@ -51,6 +51,8 @@ import (
 // It also records every client operation, for CheckLinearizable.
 type Sim struct {
 	cfg     Config
+	name    string      // which cluster of a sharded Quorum this is, or ""
+	tell    func(Event) // if set, gets every event too
 	service service
 	rng     *rand.Rand
 	now     int
@@ -97,6 +99,7 @@ type Stats struct {
 	OpsDone     int // ... answered
 	OpsUnknown  int // ... given up on (outcome unknown)
 	Retries     int // requests resent after a timeout
+	WrongGroup  int // requests that a data group refused because another one owns the key
 	Repeated    int // log entries with a request that an earlier entry had already carried out
 	Configs     int // configurations the shard controller made
 	Snapshots   int // snapshots nodes took of their own state
@@ -133,15 +136,25 @@ const forever = math.MaxInt
 
 var errPowerCut = errors.New("power cut")
 
-// New creates a simulator. Zero fields in cfg get their defaults.
+// New creates a simulator of one cluster. Zero fields in cfg get their
+// defaults. For a run with Config.DataGroups, use NewSharded.
 func New(cfg Config) (*Sim, error) {
 	cfg = cfg.withDefaults()
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
+	if cfg.DataGroups > 0 {
+		return nil, errors.New("sim: New simulates one cluster; use NewSharded for data groups")
+	}
+	return newCluster(cfg, newService(cfg))
+}
+
+// newCluster creates a simulator of one cluster that replicates service.
+// cfg must be complete.
+func newCluster(cfg Config, service service) (*Sim, error) {
 	s := &Sim{
 		cfg:        cfg,
-		service:    newService(cfg),
+		service:    service,
 		rng:        rand.New(rand.NewPCG(uint64(cfg.Seed), 0x9E3779B97F4A7C15)),
 		leaders:    make(map[uint64]uint64),
 		grants:     make(map[voteKey]uint64),
@@ -257,10 +270,14 @@ func (s *Sim) Applied(id uint64) []AppliedEntry { return slices.Clone(s.nodes[id
 // Store returns node id's key-value store, or nil if the node is down or
 // the cluster runs the shard controller.
 func (s *Sim) Store(id uint64) *kv.Store {
-	if rep, ok := s.nodes[id-1].rep.(kvReplica); ok {
+	switch rep := s.nodes[id-1].rep.(type) {
+	case kvReplica:
 		return rep.state
+	case groupReplica:
+		return rep.state.Store()
+	default:
+		return nil
 	}
-	return nil
 }
 
 // StateHash returns the hash of node id's replicated state, or 0 if it is
@@ -314,9 +331,11 @@ func (s *Sim) Restart(id uint64) error {
 func (s *Sim) Events() []Event { return slices.Clone(s.events) }
 
 // EventLog returns the events as text, one per line.
-func (s *Sim) EventLog() string {
+func (s *Sim) EventLog() string { return eventLog(s.events) }
+
+func eventLog(events []Event) string {
 	var b strings.Builder
-	for _, e := range s.events {
+	for _, e := range events {
 		b.WriteString(e.String())
 		b.WriteByte('\n')
 	}
@@ -325,9 +344,11 @@ func (s *Sim) EventLog() string {
 
 // Violations returns the safety violations seen so far. A correct Raft
 // implementation never has any.
-func (s *Sim) Violations() []Event {
+func (s *Sim) Violations() []Event { return violations(s.events) }
+
+func violations(events []Event) []Event {
 	var out []Event
-	for _, e := range s.events {
+	for _, e := range events {
 		if e.Kind == EvViolation {
 			out = append(out, e)
 		}
@@ -592,6 +613,9 @@ func (s *Sim) violation(property, detail string) {
 }
 
 func (s *Sim) record(e Event) {
-	e.Tick = s.now
+	e.Tick, e.Cluster = s.now, s.name
 	s.events = append(s.events, e)
+	if s.tell != nil {
+		s.tell(e)
+	}
 }

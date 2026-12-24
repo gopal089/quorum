@@ -29,6 +29,15 @@ func mustNew(t testing.TB, cfg Config) *Sim {
 	return s
 }
 
+func mustStart(t testing.TB, cfg Config) Simulation {
+	t.Helper()
+	s, err := Start(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
 // replayHint is the command that reproduces a run of cfg with the story
 // profile and every setting given as a flag.
 func replayHint(cfg Config, ticks int) string {
@@ -168,16 +177,26 @@ func TestCrashedNodeCatchesUp(t *testing.T) {
 
 // TestSameSeedSameRun runs each seed twice and expects identical histories.
 func TestSameSeedSameRun(t *testing.T) {
+	histories := func(s Simulation) string {
+		out := fmt.Sprint(s.Stats())
+		if sharded, ok := s.(*Sharded); ok {
+			out += fmt.Sprint(sharded.History(), sharded.Data())
+		}
+		for _, c := range s.Clusters() {
+			out += fmt.Sprint(c.History(), c.ControllerHistory())
+		}
+		return out
+	}
 	for seed := int64(1); seed <= 20; seed++ {
-		for _, profile := range []func(int64) Config{ChaosConfig, CheckConfig, ControllerConfig} {
-			a, b := mustNew(t, profile(seed)), mustNew(t, profile(seed))
+		for _, profile := range []func(int64) Config{ChaosConfig, CheckConfig, ControllerConfig, ShardedConfig} {
+			a, b := mustStart(t, profile(seed)), mustStart(t, profile(seed))
 			a.Run(400)
 			b.Run(400)
 			if a.EventLog() != b.EventLog() {
 				t.Fatalf("seed %d: two runs differ:\n--- first ---\n%s\n--- second ---\n%s",
 					seed, tail(a.EventLog(), 20), tail(b.EventLog(), 20))
 			}
-			if a.Stats() != b.Stats() || fmt.Sprint(a.History(), a.ControllerHistory()) != fmt.Sprint(b.History(), b.ControllerHistory()) {
+			if histories(a) != histories(b) {
 				t.Fatalf("seed %d: stats or client histories differ", seed)
 			}
 		}
@@ -326,17 +345,21 @@ func TestReadsStayOutOfTheLog(t *testing.T) {
 }
 
 func TestConfigArgsRoundTrip(t *testing.T) {
-	want := ChaosConfig(99).withDefaults()
-	want.CalmAt, want.MaxOps, want.Bugs = 300, 25, bugs.DoubleVote|bugs.StaleRead
-	want.Controller, want.Groups = true, 5
-	var got Config
-	fs := flag.NewFlagSet("test", flag.ContinueOnError)
-	got.RegisterFlags(fs)
-	if err := fs.Parse(want.Args()); err != nil {
-		t.Fatal(err)
-	}
-	if got != want {
-		t.Fatalf("round trip through flags:\n got  %+v\n want %+v", got, want)
+	one := ChaosConfig(99).withDefaults()
+	one.CalmAt, one.MaxOps, one.Bugs = 300, 25, bugs.DoubleVote|bugs.StaleRead
+	one.Controller, one.Groups = true, 5
+	many := ShardedConfig(98).withDefaults()
+	many.Admins, many.AdminRate, many.GroupTimeout = 4, 0.25, 70
+	for _, want := range []Config{one, many} {
+		var got Config
+		fs := flag.NewFlagSet("test", flag.ContinueOnError)
+		got.RegisterFlags(fs)
+		if err := fs.Parse(want.Args()); err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Fatalf("round trip through flags:\n got  %+v\n want %+v", got, want)
+		}
 	}
 }
 
@@ -359,10 +382,23 @@ func TestConfigValidation(t *testing.T) {
 		{Clients: -1},
 		{RequestTimeout: 50, GiveUpAfter: 10},
 		{Controller: true, Groups: -1},
+		{AdminRate: 1.5},
+		{DataGroups: -1},
+		{DataGroups: 65},
+		{DataGroups: 3, Groups: 2},
+		{DataGroups: 2, Controller: true},
+		{DataGroups: 2, Admins: -1},
+		{DataGroups: 2, GroupTimeout: 5, RequestTimeout: 10},
 	} {
-		if _, err := New(cfg); err == nil {
-			t.Errorf("New(%+v) succeeded, want an error", cfg)
+		if _, err := Start(cfg); err == nil {
+			t.Errorf("Start(%+v) succeeded, want an error", cfg)
 		}
+	}
+	if _, err := New(Config{DataGroups: 2}); err == nil {
+		t.Error("New made one cluster out of a sharded Quorum")
+	}
+	if _, err := NewSharded(Config{}); err == nil {
+		t.Error("NewSharded made a sharded Quorum without data groups")
 	}
 }
 

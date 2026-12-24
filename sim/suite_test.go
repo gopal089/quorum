@@ -26,7 +26,7 @@ const (
 	Panic           = "Panic"
 )
 
-var allProperties = []string{ElectionSafety, LogMatching, LeaderCompleteness, StateMachineSafety, Rebalancing, Linearizability, Simulator, Panic}
+var allProperties = []string{ElectionSafety, LogMatching, LeaderCompleteness, StateMachineSafety, Rebalancing, ShardOwnership, Linearizability, Simulator, Panic}
 
 // seedCount is how many seeds a suite test runs: $QUORUM_SIM_SEEDS if set
 // (the weekly CI job sets 100000), otherwise def, or a tenth of it with
@@ -76,12 +76,12 @@ type problem struct{ property, detail string }
 type outcome struct {
 	profile  string
 	cfg      Config
-	sim      *Sim
+	sim      Simulation
 	problems []problem
 	lin      checker.Result
 }
 
-// runOne runs one simulated cluster and checks everything the suite checks:
+// runOne does one simulated run and checks everything the suite checks:
 // the referee's safety properties, two end-of-run cross checks, and the
 // linearizability of the clients' history. A panic is a failure too.
 func runOne(p Profile, cfg Config) (o outcome) {
@@ -91,7 +91,7 @@ func runOne(p Profile, cfg Config) (o outcome) {
 			o.problems = append(o.problems, problem{Panic, fmt.Sprintf("%v\n%s", r, debug.Stack())})
 		}
 	}()
-	s, err := New(cfg)
+	s, err := Start(cfg)
 	if err != nil {
 		o.problems = append(o.problems, problem{Simulator, err.Error()})
 		return o
@@ -106,11 +106,13 @@ func runOne(p Profile, cfg Config) (o outcome) {
 			o.problems = append(o.problems, problem{v.Property, v.String()})
 		}
 	}
-	if d := prefixProblem(s); d != "" && !seen[StateMachineSafety] {
-		o.problems = append(o.problems, problem{StateMachineSafety, d})
-	}
-	if d := logMatchingProblem(s); d != "" && !seen[LogMatching] {
-		o.problems = append(o.problems, problem{LogMatching, d})
+	for _, c := range s.Clusters() {
+		if d := prefixProblem(c); d != "" && !seen[StateMachineSafety] {
+			o.problems = append(o.problems, problem{StateMachineSafety, d})
+		}
+		if d := logMatchingProblem(c); d != "" && !seen[LogMatching] {
+			o.problems = append(o.problems, problem{LogMatching, d})
+		}
 	}
 	o.lin = s.CheckLinearizable(time.Minute)
 	if !o.lin.Linearizable {
@@ -221,7 +223,10 @@ func (st *suiteTotals) add(o outcome) {
 	st.Installs += s.Installs
 	st.Repeated += s.Repeated
 	st.Configs += s.Configs
-	st.contested += contestedTerms(o.sim.Events())
+	st.WrongGroup += s.WrongGroup
+	for _, c := range o.sim.Clusters() {
+		st.contested += contestedTerms(c.Events())
+	}
 	st.checked += o.lin.Operations
 	if o.lin.TimedOut {
 		st.timeouts++
@@ -233,6 +238,9 @@ func (st *suiteTotals) String() string {
 		st.Elections, st.contested, st.Crashes, st.PowerCuts, st.Partitions, st.Truncated, st.Snapshots, st.Installs, st.Ops, st.OpsUnknown, st.checked, st.timeouts, st.Repeated)
 	if st.Configs > 0 {
 		s += fmt.Sprintf(", %d shard configurations made", st.Configs)
+	}
+	if st.WrongGroup > 0 {
+		s += fmt.Sprintf(", %d requests refused by the wrong group", st.WrongGroup)
 	}
 	return s
 }
@@ -427,12 +435,37 @@ func TestShardController(t *testing.T) {
 	}
 }
 
+// TestShardedQuorum runs the sharded profile (1,000 seeds by default): a
+// shard controller and three data groups, with crashes, power cuts and
+// partitions in each of the four clusters. Admins add and remove groups all
+// the time, and clients keep sending requests to groups that do not own the
+// key. On top of what is checked in every single cluster:
+//
+//   - Shard Ownership: every group goes by the first configuration that has
+//     groups, exactly as the shard controller made it, and serves and stores
+//     only the keys of the shards it owns there.
+//   - Linearizability: all groups together answer like one copy of the data,
+//     whichever groups a client had to try, and nothing is carried out twice.
+//     The shard controller's answers are checked as well.
+func TestShardedQuorum(t *testing.T) {
+	seeds, first := seedCount(t, 1000), firstSeed(t)
+	p, _ := ProfileByName("sharded")
+	failures, totals := runSuite(t, p, first, seeds)
+	reportByProperty(t, failures, seeds)
+	t.Logf("%d seeds (%d to %d): %s", seeds, first, first+int64(seeds)-1, totals)
+	if totals.Partitions < seeds*10 || totals.PowerCuts < seeds || totals.Installs < seeds || totals.Ops < seeds*25 ||
+		totals.WrongGroup < seeds*5 || totals.Configs < seeds*3 || totals.Repeated < seeds*3 {
+		t.Fatalf("the sharded settings are too gentle to prove anything: %s", totals)
+	}
+}
+
 // TestPlantedBugsAreCaught switches on each planted bug in turn and runs
 // the suite (chaos, leader-churn and check profiles, seed after seed) until
 // something fails. Every bug must be caught; a suite that passes with a
 // planted bug is not testing what it claims to. A bug in the shard
-// controller can only show in the controller profile. A run that was caught
-// must also go the same way again, or its seed would be of no use.
+// controller can only show in the controller profile, and one in the data
+// groups in the sharded profile. A run that was caught must also go the same
+// way again, or its seed would be of no use.
 func TestPlantedBugsAreCaught(t *testing.T) {
 	const maxSeeds = 300
 	dir, err := failureDir()
@@ -441,8 +474,11 @@ func TestPlantedBugsAreCaught(t *testing.T) {
 	}
 	for _, b := range bugs.All() {
 		suite := []string{"chaos", "leader-churn", "check"}
-		if b == bugs.UnstableRebalance {
+		switch b {
+		case bugs.UnstableRebalance:
 			suite = []string{"controller"}
+		case bugs.ServeUnowned:
+			suite = []string{"sharded"}
 		}
 		t.Run(b.String(), func(t *testing.T) {
 			for seed := int64(1); seed <= maxSeeds; seed++ {

@@ -5,9 +5,9 @@
 //
 // Nothing in production switches these on. They are set only through
 // test-facing configuration fields (raft.Config.Bugs,
-// replica.Config.Bugs, sim.Config.Bugs), shard.NewControllerWithBugs and
-// quorum-sim's -bugs flag, one instance at a time, so parallel tests never
-// affect each other.
+// replica.Config.Bugs, sim.Config.Bugs), shard.NewControllerWithBugs,
+// group.NewStateWithBugs and quorum-sim's -bugs flag, one instance at a
+// time, so parallel tests never affect each other.
 package bugs
 
 import (
@@ -42,6 +42,9 @@ const (
 	// UnstableRebalance makes each node of the shard controller hand out
 	// shards to the groups in an order of its own.
 	UnstableRebalance
+	// ServeUnowned makes a data group serve every key it is asked for,
+	// without checking that it owns the key's shard.
+	ServeUnowned
 )
 
 var all = []struct {
@@ -55,6 +58,7 @@ var all = []struct {
 	{StaleRead, "stale-read", "serve GET from the leader's memory without the log"},
 	{ReadWithoutHeartbeat, "read-without-heartbeat", "serve ReadIndex reads without a heartbeat round confirming leadership"},
 	{UnstableRebalance, "unstable-rebalance", "rebalance shards in an order that differs from node to node, as a loop over a Go map does"},
+	{ServeUnowned, "serve-unowned", "let a data group serve shards that belong to another group"},
 }
 
 // Has reports whether every bug in b is in s.

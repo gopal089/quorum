@@ -40,7 +40,7 @@ sim-check:
 SEEDS ?= 10000
 FIRST ?= 1
 sim-seeds:
-	QUORUM_SIM_SEEDS=$(SEEDS) QUORUM_SIM_FIRST_SEED=$(FIRST) $(GO) test -count=1 -timeout 3h -run '^(TestSafetyUnderChaos|TestLinearizable|TestShardController)$$' ./sim
+	QUORUM_SIM_SEEDS=$(SEEDS) QUORUM_SIM_FIRST_SEED=$(FIRST) $(GO) test -count=1 -timeout 3h -run '^(TestSafetyUnderChaos|TestLinearizable|TestShardController|TestShardedQuorum)$$' ./sim
 
 ## demo: build the browser demo into ./demo (static files, ready for any web host)
 demo:

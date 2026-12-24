@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"hash/fnv"
 
+	"github.com/gopal089/quorum/internal/bugs"
 	"github.com/gopal089/quorum/kv"
 	"github.com/gopal089/quorum/shard"
 )
@@ -45,11 +46,20 @@ type State struct {
 	id     shard.GroupID // which group this is; NoGroup before the first configuration
 	config shard.Config  // number 0 before the first configuration
 	store  *kv.Store
+	bugs   bugs.Set // planted bugs; zero in correct code
 }
 
 // NewState returns the state of a group with no configuration and no data.
 func NewState() *State {
 	return &State{config: shard.NewHistory()[0], store: kv.NewStore()}
+}
+
+// NewStateWithBugs returns a new state with planted bugs, for tests that
+// check the test suite catches them.
+func NewStateWithBugs(planted bugs.Set) *State {
+	s := NewState()
+	s.bugs = planted
+	return s
 }
 
 // ID returns which group this is, or shard.NoGroup if it has no
@@ -70,7 +80,7 @@ func (s *State) Store() *kv.Store { return s.store }
 func (s *State) check(key string) error {
 	i := shard.Of(key)
 	owner := s.config.Shards[i]
-	if s.config.Num != 0 && owner == s.id {
+	if s.config.Num != 0 && owner == s.id || s.bugs.Has(bugs.ServeUnowned) { // planted bug (h) skips the check
 		return nil
 	}
 	return &WrongGroupError{Shard: i, Owner: owner, Config: s.config.Num}

@@ -1,9 +1,9 @@
 name: Simulator (weekly, 100,000 seeds)
 
 # Once a week, run the simulator suites on 100,000 seeds per profile
-# (chaos, leader-churn, check and controller): Raft's safety properties are
-# checked during every run and every client history is checked for
-# linearizability with Porcupine. If anything fails, the failure folder is
+# (chaos, leader-churn, check, controller and sharded): Raft's safety
+# properties are checked during every run and every client history is checked
+# for linearizability with Porcupine. If anything fails, the failure folder is
 # uploaded as an artifact: failing-seeds.txt lists every failing seed with
 # the command that replays it, and the first failing runs are saved with
 # their event log and, for linearizability failures, Porcupine's HTML view
@@ -54,7 +54,7 @@ jobs:
           echo "QUORUM_SIM_FIRST_SEED=$first" >> "$GITHUB_ENV"
           echo "Seeds $first to $(( first + QUORUM_SIM_SEEDS - 1 )) of each profile"
       - name: Simulate ${{ env.QUORUM_SIM_SEEDS }} seeds per profile
-        run: go test -count=1 -timeout 110m -v -run '^(TestSafetyUnderChaos|TestLinearizable|TestShardController)$' ./sim
+        run: go test -count=1 -timeout 110m -v -run '^(TestSafetyUnderChaos|TestLinearizable|TestShardController|TestShardedQuorum)$' ./sim
       - name: Upload failing seeds and visualizations
         if: failure()
         uses: actions/upload-artifact@v7

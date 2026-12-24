@@ -3,6 +3,7 @@ package sim
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/gopal089/quorum/checker"
@@ -15,12 +16,23 @@ import (
 // number) when it hears nothing, and eventually gives up, leaving the
 // outcome unknown.
 type simClient struct {
-	idx    int    // 0-based; shown as c1, c2, ...; its client ID is idx+1
+	idx    int    // 0-based; its client ID is idx+1
+	name   string // how the story calls it; if empty, c1, c2, ... by idx
 	seq    uint64 // sequence number of its latest request
 	leader uint64 // the node it believes leads, or 0
 	next   int    // round-robin position when it does not know the leader
 	op     *clientOp
-	manual bool // it only runs the operations given to StartOp
+	manual bool // it only runs the operations given to StartOp or ask
+	// done, if set, is told how each operation ended: with an answer, or
+	// with nil if the client gave up.
+	done func(*clientResponse)
+}
+
+func (c *simClient) label() string {
+	if c.name != "" {
+		return c.name
+	}
+	return fmt.Sprintf("c%d", c.idx+1)
 }
 
 // clientOp is the operation a client is working on.
@@ -75,18 +87,50 @@ func (s *Sim) runClients() {
 
 // startOp picks a random operation and sends it.
 func (s *Sim) startOp(c *simClient) {
+	s.opsStarted++
 	s.beginOp(c, s.service.pick(s.rng, uint64(c.idx+1), c.seq+1))
 }
 
 // beginOp writes down cmd, the client's next request, and sends it.
 func (s *Sim) beginOp(c *simClient, cmd any) {
 	c.seq++
-	s.opsStarted++
 	s.stats.Ops++
 	s.history = append(s.history, clientRecord{client: c.idx, cmd: cmd, call: s.stamp(),
-		note: fmt.Sprintf("c%d request #%d, sent at tick %d", c.idx+1, c.seq, s.now)})
+		note: fmt.Sprintf("%s request #%d, sent at tick %d", c.label(), c.seq, s.now)})
 	c.op = &clientOp{cmd: cmd, hist: len(s.history) - 1, started: s.now, giveUpAt: s.now + s.cfg.GiveUpAfter}
 	s.sendRequest(c, false)
+}
+
+// addAgent adds a client that acts for somebody outside this cluster: it
+// only sends what it is given with ask, and hands the outcome to done.
+func (s *Sim) addAgent(name string, done func(*clientResponse)) *simClient {
+	c := &simClient{idx: len(s.clients), next: len(s.clients), name: name, manual: true, done: done}
+	s.clients = append(s.clients, c)
+	return c
+}
+
+// ask makes an agent send cmd as its request number seq. The number may be
+// that of an earlier request, which this one then repeats.
+func (s *Sim) ask(c *simClient, seq uint64, cmd any) {
+	c.seq = seq - 1
+	s.beginOp(c, cmd)
+}
+
+// cancel makes an agent stop waiting for the answer to its request.
+func (s *Sim) cancel(c *simClient) {
+	if c.op == nil {
+		return
+	}
+	h := &s.history[c.op.hist]
+	h.unknown = true
+	h.note += fmt.Sprintf(", not waited for after tick %d", s.now)
+	s.stats.OpsUnknown++
+	c.op = nil
+}
+
+// recordClient records something that client c did or was told.
+func (s *Sim) recordClient(c *simClient, kind EventKind, node uint64, detail string) {
+	s.record(Event{Kind: kind, Client: c.idx + 1, Who: c.name, Node: node, Detail: detail})
 }
 
 // sendRequest sends the client's current request to the leader it believes
@@ -105,11 +149,9 @@ func (s *Sim) sendRequest(c *simClient, retry bool) {
 	op.target, op.sentAt, op.noLeader = target, s.now, false
 	op.retryAt = s.now + s.cfg.RequestTimeout
 	if retry {
-		s.record(Event{Kind: EvClientRetry, Client: c.idx + 1, Node: target,
-			Detail: fmt.Sprintf("%s and sends it again, to n%d", why, target)})
+		s.recordClient(c, EvClientRetry, target, fmt.Sprintf("%s and sends it again, to n%d", why, target))
 	} else {
-		s.record(Event{Kind: EvClientStart, Client: c.idx + 1, Node: target,
-			Detail: fmt.Sprintf("%s (request #%d)", s.service.describe(op.cmd), c.seq)})
+		s.recordClient(c, EvClientStart, target, fmt.Sprintf("%s (request #%d)", s.service.describe(op.cmd), c.seq))
 	}
 	s.send(envelope{req: &clientRequest{client: c.idx, seq: c.seq, cmd: op.cmd, to: target}})
 }
@@ -122,20 +164,29 @@ func (s *Sim) deliverRequest(req *clientRequest) {
 		return
 	}
 	s.stats.Delivered++
+	s.submit(sn, req.cmd, &ticketInfo{client: req.client, seq: req.seq})
+}
+
+// submit hands a command to a node's replica: a client's request, or, if
+// from is nil, something the node itself wants in the log.
+func (s *Sim) submit(sn *simNode, cmd any, from *ticketInfo) {
 	s.nextTicket++
 	t := s.nextTicket
-	sn.tickets[t] = ticketInfo{client: req.client, seq: req.seq}
+	what, whose := s.service.describe(cmd), "its own"
+	if from != nil {
+		sn.tickets[t] = *from
+		what, whose = s.clients[from.client].label()+"'s "+what, "a client's"
+	}
 	before := sn.rep.Status()
-	if resp := sn.rep.Submit(t, req.cmd); resp != nil {
+	if resp := sn.rep.Submit(t, cmd); resp != nil {
 		s.respond(sn, *resp)
 	} else {
 		st := sn.rep.Status()
-		ev := Event{Kind: EvPropose, Node: sn.id, Term: st.Term, First: st.LastIndex, Last: st.LastIndex,
-			Detail: fmt.Sprintf("c%d's %s", req.client+1, s.service.describe(req.cmd))}
+		ev := Event{Kind: EvPropose, Node: sn.id, Term: st.Term, First: st.LastIndex, Last: st.LastIndex, Detail: what}
 		// A crash in the middle of a client's request: before the new entry
 		// is saved, or after it is saved and sent but before it commits.
-		early, late := " right after taking a client's request into its log, before saving it",
-			" right after saving and sending a client's new entry, before it could commit"
+		early, late := " right after taking "+whose+" request into its log, before saving it",
+			" right after saving and sending "+whose+" new entry, before it could commit"
 		if st.LastIndex == before.LastIndex { // a read, answered with ReadIndex
 			ev.Kind, ev.First, ev.Last = EvRead, 0, 0
 			early, late = " right after accepting a client's read", " right after accepting a client's read"
@@ -176,14 +227,12 @@ func (s *Sim) deliverResponse(resp *clientResponse) {
 	case errors.As(resp.err, &notLeader):
 		c.leader = notLeader.Leader
 		if notLeader.Leader == 0 {
-			s.record(Event{Kind: EvClientRedirect, Client: c.idx + 1, Node: resp.from,
-				Detail: "that no leader is known yet"})
+			s.recordClient(c, EvClientRedirect, resp.from, "that no leader is known yet")
 			c.op.retryAt = min(c.op.retryAt, s.now+3) // ask again soon
 			c.op.noLeader = true
 			return
 		}
-		s.record(Event{Kind: EvClientRedirect, Client: c.idx + 1, Node: resp.from,
-			Detail: fmt.Sprintf("to ask n%d", notLeader.Leader)})
+		s.recordClient(c, EvClientRedirect, resp.from, fmt.Sprintf("to ask n%d", notLeader.Leader))
 		s.sendRequest(c, false)
 	case errors.Is(resp.err, replica.ErrProposalDropped):
 		c.leader = 0
@@ -191,7 +240,7 @@ func (s *Sim) deliverResponse(resp *clientResponse) {
 	default:
 		// A correct client and cluster never produce these (a stale request
 		// means a client retried something other than its latest request).
-		s.violation(Simulator, fmt.Sprintf("client c%d got an unexpected error for request #%d: %v", c.idx+1, resp.seq, resp.err))
+		s.violation(Simulator, fmt.Sprintf("client %s got an unexpected error for request #%d: %v", c.label(), resp.seq, resp.err))
 		s.giveUp(c)
 	}
 }
@@ -205,9 +254,11 @@ func (s *Sim) finishOp(c *simClient, resp *clientResponse) {
 	s.stats.OpsDone++
 	c.leader = resp.from
 	c.op = nil
-	s.record(Event{Kind: EvClientDone, Client: c.idx + 1, Node: resp.from,
-		Detail: fmt.Sprintf("%s → %s, after %d ticks", s.service.describe(op.cmd),
-			s.service.describeAnswer(op.cmd, resp.res, resp.err), s.now-op.started)})
+	s.recordClient(c, EvClientDone, resp.from, fmt.Sprintf("%s → %s, after %d ticks", s.service.describe(op.cmd),
+		s.service.describeAnswer(op.cmd, resp.res, resp.err), s.now-op.started))
+	if c.done != nil {
+		c.done(resp)
+	}
 }
 
 // giveUp ends a client's operation without an answer: it may or may not
@@ -219,8 +270,10 @@ func (s *Sim) giveUp(c *simClient) {
 	h.note += fmt.Sprintf(", given up at tick %d", s.now)
 	s.stats.OpsUnknown++
 	c.op = nil
-	s.record(Event{Kind: EvClientGaveUp, Client: c.idx + 1,
-		Detail: fmt.Sprintf("%s (request #%d) after %d ticks", s.service.describe(op.cmd), c.seq, s.now-op.started)})
+	s.recordClient(c, EvClientGaveUp, 0, fmt.Sprintf("%s (request #%d) after %d ticks", s.service.describe(op.cmd), c.seq, s.now-op.started))
+	if c.done != nil {
+		c.done(nil)
+	}
 }
 
 // stampsPerTick is the resolution of history timestamps: a call or return
@@ -239,11 +292,10 @@ func (s *Sim) stamp() int64 {
 	return s.clock
 }
 
-// records returns every client operation so far, in the order they were
-// started. Operations still waiting for an answer are marked unknown.
-func (s *Sim) records() []clientRecord {
-	out := make([]clientRecord, len(s.history))
-	copy(out, s.history)
+// ended returns a copy of a history for checking, in which the operations
+// still waiting for an answer are marked unknown.
+func ended(history []clientRecord) []clientRecord {
+	out := slices.Clone(history)
 	for i := range out {
 		if out[i].ret == 0 && !out[i].unknown {
 			out[i].unknown = true
@@ -261,7 +313,7 @@ func (s *Sim) History() []checker.Operation {
 	if _, ok := s.service.(kvService); !ok {
 		return nil
 	}
-	return kvHistory(s.records())
+	return kvHistory(ended(s.history))
 }
 
 // ControllerHistory is History for a cluster that runs the shard
@@ -270,13 +322,13 @@ func (s *Sim) ControllerHistory() []checker.ControllerOperation {
 	if _, ok := s.service.(*controllerService); !ok {
 		return nil
 	}
-	return controllerHistory(s.records())
+	return controllerHistory(ended(s.history))
 }
 
 // CheckLinearizable checks everything the clients saw so far for
 // linearizability, giving up after timeout (0 means no limit).
 func (s *Sim) CheckLinearizable(timeout time.Duration) checker.Result {
-	return s.service.check(s.records(), timeout)
+	return s.service.check(ended(s.history), timeout)
 }
 
 // ClientsBusy returns how many clients are in the middle of an operation.

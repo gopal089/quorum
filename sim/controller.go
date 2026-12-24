@@ -24,6 +24,10 @@ import (
 type controllerService struct {
 	groups  int // how many different groups there are to add and remove
 	maxJoin int // the most groups one JOIN adds
+	// running, if positive, says that the groups with IDs from 1 to running
+	// are clusters of the same simulation, and that this controller's own
+	// clients are called a1, a2, ... (see Sharded).
+	running int
 
 	// configs holds every configuration, as the first node to make it did,
 	// and madeBy that node. checked is how many of them each running node
@@ -51,17 +55,29 @@ func (s *controllerService) boot(cfg replica.Config) (anyReplica, error) {
 }
 
 func (s *controllerService) pick(rng *rand.Rand, client, seq uint64) any {
+	// No two JOINs name the same servers, so the checker can tell which JOIN
+	// put a group into a configuration.
+	servers := func(id shard.GroupID) []string {
+		name := fmt.Sprintf("g%d-%d.%d", id, client, seq)
+		return []string{name + "a", name + "b", name + "c"}
+	}
+	cmd := shard.Command{ClientID: client, Seq: seq}
+	if s.running > 0 && len(s.configs) == 1 {
+		// The first JOIN decides who stores everything (see shard.InUse), so
+		// it had better name groups that run: any of them, but at least one.
+		sure := shard.GroupID(1 + rng.IntN(s.running))
+		cmd.Op, cmd.Groups = shard.OpJoin, make(map[shard.GroupID][]string)
+		for id := shard.GroupID(1); id <= shard.GroupID(s.running); id++ {
+			if id == sure || rng.IntN(4) > 0 {
+				cmd.Groups[id] = servers(id)
+			}
+		}
+		return cmd
+	}
 	roll := rng.IntN(10)
 	id := shard.GroupID(1 + rng.IntN(s.groups))
-	cmd := shard.Command{ClientID: client, Seq: seq}
 	switch {
 	case roll < 4:
-		// No two JOINs name the same servers, so the checker can tell which
-		// JOIN put a group into a configuration.
-		servers := func(id shard.GroupID) []string {
-			name := fmt.Sprintf("g%d-%d.%d", id, client, seq)
-			return []string{name + "a", name + "b", name + "c"}
-		}
 		cmd.Op, cmd.Groups = shard.OpJoin, map[shard.GroupID][]string{id: servers(id)}
 		if s.maxJoin > 1 {
 			for range rng.IntN(s.maxJoin) {
@@ -89,7 +105,7 @@ func (*controllerService) stateName() string { return "configurations" }
 
 func (*controllerService) describe(cmd any) string { return cmd.(shard.Command).String() }
 
-func (*controllerService) describeEntry(data []byte) string {
+func (s *controllerService) describeEntry(data []byte) string {
 	if len(data) == 0 {
 		return "a no-op"
 	}
@@ -97,7 +113,14 @@ func (*controllerService) describeEntry(data []byte) string {
 	if err := cmd.UnmarshalBinary(data); err != nil {
 		return fmt.Sprintf("%q", data)
 	}
-	return fmt.Sprintf("c%d's %v", cmd.ClientID, cmd)
+	switch {
+	case cmd.ClientID == 0:
+		return cmd.String()
+	case s.running > 0:
+		return fmt.Sprintf("a%d's %v", cmd.ClientID, cmd)
+	default:
+		return fmt.Sprintf("c%d's %v", cmd.ClientID, cmd)
+	}
 }
 
 // isAnswer: being refused is an answer too.
