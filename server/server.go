@@ -6,22 +6,15 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
-	"maps"
-	"math/rand/v2"
 	"net"
 	"os"
 	"path/filepath"
-	"slices"
-	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/gopal089/quorum/internal/bugs"
 	"github.com/gopal089/quorum/kv"
-	"github.com/gopal089/quorum/raft"
 	"github.com/gopal089/quorum/replica"
 	"github.com/gopal089/quorum/storage"
-	"github.com/gopal089/quorum/transport"
 )
 
 // WALFileName is the name of the Raft write-ahead log inside the data
@@ -129,60 +122,8 @@ type Config struct {
 // to. Every client request becomes a log entry; the request is answered
 // once that entry is committed and applied.
 type Server struct {
-	cfg       Config
-	log       *slog.Logger
-	storage   *storage.RaftStorage
-	transport *transport.Transport // nil when the cluster is just this node
-	kv        *kv.Store
-
-	// The loop goroutine owns rep, waiting, nextTicket and lastLeadership.
-	// Everyone else talks to it through these channels.
-	rep       *replica.Replica
-	persister persister
-	sender    sender
-	propc     chan *proposal
-	recvc     chan raft.Message
-	stopc     chan struct{}
-	done      chan struct{}
-	err       error // why the loop stopped, if it failed; read after done is closed
-
-	waiting        map[replica.Ticket]*proposal // requests submitted to rep, not yet answered
-	nextTicket     replica.Ticket
-	lastLeadership leadership
-
-	status  atomic.Pointer[raft.Status] // published by the loop for readers
-	metrics metrics
-
-	closeOnce sync.Once
-	closeErr  error
-}
-
-// persister saves Raft state durably. *storage.RaftStorage implements it.
-type persister = replica.Persister
-
-// sender hands messages to the network. *transport.Transport implements it.
-type sender = replica.Sender
-
-type noSender struct{}
-
-func (noSender) Send([]raft.Message) {}
-
-// leadership is the (role, term) pair the loop last saw.
-type leadership struct {
-	role raft.Role
-	term uint64
-	lead uint64
-}
-
-// proposal is a client request on its way through the loop.
-type proposal struct {
-	cmd  kv.Command
-	done chan proposalResult
-}
-
-type proposalResult struct {
-	res kv.Result
-	err error
+	*node[kv.Command, kv.Result]
+	kv *kv.Store
 }
 
 // Open starts a node: it opens the data directory, rebuilds the Raft node
@@ -190,95 +131,20 @@ type proposalResult struct {
 // node's loop. The key-value store, exactly-once session table included,
 // is rebuilt from the latest snapshot plus the committed entries after it.
 func Open(cfg Config) (*Server, error) {
-	cfg, err := cfg.withDefaults()
-	if err != nil {
-		return nil, err
-	}
-	log := cfg.Logger.With("node", fmt.Sprintf("n%d", cfg.ID))
-
-	if err := ensureDir(cfg.DataDir); err != nil {
-		return nil, err
-	}
-	if _, err := os.Stat(filepath.Join(cfg.DataDir, legacyWALFileName)); err == nil {
-		log.Warn("ignoring a log from the older single-server version", "file", legacyWALFileName)
-	}
-	path := filepath.Join(cfg.DataDir, WALFileName)
-	store, err := storage.OpenRaftStorage(path)
-	if err != nil {
-		return nil, fmt.Errorf("server: %w", err)
-	}
-	if rec := store.Recovery(); rec.TruncatedBytes > 0 {
-		log.Warn("cut off damaged end of the Raft log", "bytes", rec.TruncatedBytes, "reason", rec.Reason)
-	}
-	hs, entries := store.InitialState()
-	snap := store.Snapshot()
-	rep, err := replica.New(replica.Config{
-		Raft: raft.Config{
-			ID:               cfg.ID,
-			Peers:            slices.Sorted(maps.Keys(cfg.Peers)),
-			ElectionTick:     cfg.ElectionTick,
-			HeartbeatTick:    cfg.HeartbeatTick,
-			MaxEntriesPerMsg: cfg.MaxEntriesPerMsg,
-			Rand:             rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64())),
-			KeepEntries:      cfg.SnapshotKeep,
-			PreVote:          !cfg.DisablePreVote,
-			CheckQuorum:      !cfg.DisableCheckQuorum,
-			Snapshot:         snap,
-			HardState:        hs,
-			Entries:          entries,
-		},
-		Bugs:          cfg.bugs,
-		SnapshotEvery: cfg.SnapshotEvery,
-		LogReads:      cfg.LogReads,
+	s := &Server{}
+	n, err := newNode(cfg, func(rc replica.Config) (*replica.Machine[kv.Command, kv.Result], error) {
+		rep, err := replica.New(rc)
+		if err != nil {
+			return nil, err
+		}
+		s.kv = rep.Store()
+		return rep.Machine, nil
 	})
 	if err != nil {
-		store.Close()
-		return nil, fmt.Errorf("server: restore raft node from %s: %w", path, err)
+		return nil, err
 	}
-
-	s := &Server{
-		cfg:       cfg,
-		log:       log,
-		storage:   store,
-		kv:        rep.Store(),
-		rep:       rep,
-		persister: store,
-		sender:    noSender{},
-		propc:     make(chan *proposal, 64),
-		recvc:     make(chan raft.Message, 1024),
-		stopc:     make(chan struct{}),
-		done:      make(chan struct{}),
-		waiting:   make(map[replica.Ticket]*proposal),
-	}
-	if len(cfg.Peers) > 1 {
-		t, err := transport.New(transport.Config{
-			ID: cfg.ID, Peers: cfg.Peers, Listener: cfg.RaftListener,
-			Deliver: s.deliver, Logger: log,
-			// Retry a restarted peer well within the shortest election
-			// timeout, so it hears from the leader before it starts a
-			// needless election.
-			MaxRetryDelay: cfg.TickInterval * time.Duration(cfg.ElectionTick) / 2,
-		})
-		if err != nil {
-			store.Close()
-			return nil, fmt.Errorf("server: %w", err)
-		}
-		s.transport, s.sender = t, t
-	}
-	if cfg.wrapPersister != nil {
-		s.persister = cfg.wrapPersister(s.persister)
-	}
-	if cfg.wrapSender != nil {
-		s.sender = cfg.wrapSender(s.sender)
-	}
-	st := rep.Status()
-	s.status.Store(&st)
-	s.metrics.walBytes.Store(store.WALSize())
-	s.lastLeadership = leadership{st.Role, st.Term, st.Lead}
-	log.Info("raft node started", "term", st.Term, "vote", st.Vote, "snapshot", snap.Index,
-		"log_entries", len(entries), "commit", st.Commit, "cluster_size", len(cfg.Peers))
-
-	go s.run()
+	s.node = n
+	n.start()
 	return s, nil
 }
 
@@ -325,9 +191,6 @@ func (c Config) withDefaults() (Config, error) {
 	return c, nil
 }
 
-// ID returns this node's ID.
-func (s *Server) ID() uint64 { return s.cfg.ID }
-
 // Do runs one key-value command through Raft: the leader adds it to the
 // log, and Do returns its result once the entry is committed and applied.
 // On a node that is not the leader it returns a *NotLeaderError at once.
@@ -339,81 +202,11 @@ func (s *Server) Do(ctx context.Context, cmd kv.Command) (kv.Result, error) {
 	if err := cmd.Validate(); err != nil {
 		return kv.Result{}, err
 	}
-	start := time.Now()
-	p := &proposal{cmd: cmd, done: make(chan proposalResult, 1)}
-	select {
-	case s.propc <- p:
-	case <-ctx.Done():
-		return kv.Result{}, fmt.Errorf("server: %w", ctx.Err())
-	case <-s.done:
-		return kv.Result{}, s.stoppedErr()
+	latency := &s.metrics.proposals
+	if cmd.Op == kv.OpGet {
+		latency = &s.metrics.reads
 	}
-	select {
-	case r := <-p.done:
-		if r.err == nil {
-			if cmd.Op == kv.OpGet {
-				s.metrics.reads.observe(time.Since(start))
-			} else {
-				s.metrics.proposals.observe(time.Since(start))
-			}
-		}
-		return r.res, r.err
-	case <-ctx.Done():
-		return kv.Result{}, fmt.Errorf("server: waiting for the request to commit: %w", ctx.Err())
-	case <-s.done:
-		return kv.Result{}, s.stoppedErr()
-	}
-}
-
-// deliver hands a message from another node to the loop. The transport
-// calls it.
-func (s *Server) deliver(ctx context.Context, m raft.Message) error {
-	select {
-	case s.recvc <- m:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-s.done:
-		return s.stoppedErr()
-	}
-}
-
-// Done is closed when the node's loop stops, either because of Close or
-// because of a failure that makes it unsafe to go on (such as a failed
-// fsync). Err says which.
-func (s *Server) Done() <-chan struct{} { return s.done }
-
-// Err returns why the loop stopped, or nil if it is running or was closed
-// normally.
-func (s *Server) Err() error {
-	select {
-	case <-s.done:
-		return s.err
-	default:
-		return nil
-	}
-}
-
-func (s *Server) stoppedErr() error {
-	if s.err != nil {
-		return fmt.Errorf("server: node stopped: %w", s.err)
-	}
-	return ErrClosed
-}
-
-// Close stops the node: the loop first (so nothing new is saved or sent),
-// then the transport, then the storage. Calling it again returns the first
-// result.
-func (s *Server) Close() error {
-	s.closeOnce.Do(func() {
-		close(s.stopc)
-		<-s.done
-		if s.transport != nil {
-			s.transport.Close()
-		}
-		s.closeErr = s.storage.Close()
-	})
-	return s.closeErr
+	return s.do(ctx, cmd, latency)
 }
 
 // ensureDir creates dir if it does not exist and makes its directory entry

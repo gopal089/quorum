@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gopal089/quorum/kv"
 	"github.com/gopal089/quorum/raft"
@@ -42,27 +43,47 @@ const (
 //
 // Every write goes through the Raft log and is answered once its entry is
 // committed and applied; reads are answered with ReadIndex (or through the
-// log, with Config.LogReads). Either way answers are linearizable. A follower answers 307 with a Location on the leader (and
-// the leader's ID in Quorum-Leader); with no leader known it answers 503.
+// log, with Config.LogReads). Either way answers are linearizable. A
+// follower answers 307 with a Location on the leader (and the leader's ID
+// in Quorum-Leader); with no leader known it answers 503.
 // 503 also means "retry": the request timed out or leadership changed
 // before it committed, so it may or may not have been applied, and
 // retrying with the same Quorum-Client-Id and Quorum-Seq is safe.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("PUT /kv/{key...}", s.handleWrite(kv.OpPut))
-	mux.HandleFunc("POST /kv/{key...}", s.handleWrite(kv.OpAppend))
-	mux.HandleFunc("DELETE /kv/{key...}", s.handleWrite(kv.OpDelete))
-	mux.HandleFunc("GET /kv/{key...}", s.handleGet)
-	mux.HandleFunc("GET /status", s.handleStatus)
-	mux.HandleFunc("GET /metrics", s.handleMetrics)
-	mux.HandleFunc("GET /healthz", handleHealth)
+	keyAPI{do: s.Do, timeout: s.cfg.RequestTimeout, fail: func(w http.ResponseWriter, r *http.Request, err error) {
+		s.writeError(w, r, err, keyErrorStatus(err))
+	}}.register(mux)
+	s.registerNodeAPI(mux, s.Status)
 	return mux
 }
 
-func (s *Server) handleWrite(op kv.Op) http.HandlerFunc {
+// registerNodeAPI adds the pages that every kind of server has.
+func (n *node[C, R]) registerNodeAPI(mux *http.ServeMux, status func() NodeStatus) {
+	mux.HandleFunc("GET /status", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, status()) })
+	mux.HandleFunc("GET /metrics", n.handleMetrics)
+	mux.HandleFunc("GET /healthz", handleHealth)
+}
+
+// keyAPI is the part of the client API that reads and writes keys.
+type keyAPI struct {
+	do      func(context.Context, kv.Command) (kv.Result, error)
+	timeout time.Duration // how long do may take
+	fail    func(w http.ResponseWriter, r *http.Request, err error)
+}
+
+func (a keyAPI) register(mux *http.ServeMux) {
+	mux.HandleFunc("PUT /kv/{key...}", a.handleWrite(kv.OpPut))
+	mux.HandleFunc("POST /kv/{key...}", a.handleWrite(kv.OpAppend))
+	mux.HandleFunc("DELETE /kv/{key...}", a.handleWrite(kv.OpDelete))
+	mux.HandleFunc("GET /kv/{key...}", a.handleGet)
+}
+
+func (a keyAPI) handleWrite(op kv.Op) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		cmd := kv.Command{Op: op, Key: r.PathValue("key")}
-		if err := clientHeaders(r, &cmd); err != nil {
+		var err error
+		if cmd.ClientID, cmd.Seq, err = clientHeaders(r); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -79,9 +100,9 @@ func (s *Server) handleWrite(op kv.Op) http.HandlerFunc {
 			}
 			cmd.Value = value
 		}
-		res, err := s.do(r, cmd)
+		res, err := a.run(r, cmd)
 		if err != nil {
-			s.writeError(w, r, err)
+			a.fail(w, r, err)
 			return
 		}
 		if res.Duplicate {
@@ -91,15 +112,16 @@ func (s *Server) handleWrite(op kv.Op) http.HandlerFunc {
 	}
 }
 
-func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
+func (a keyAPI) handleGet(w http.ResponseWriter, r *http.Request) {
 	cmd := kv.Command{Op: kv.OpGet, Key: r.PathValue("key")}
-	if err := clientHeaders(r, &cmd); err != nil {
+	var err error
+	if cmd.ClientID, cmd.Seq, err = clientHeaders(r); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	res, err := s.do(r, cmd)
+	res, err := a.run(r, cmd)
 	if err != nil {
-		s.writeError(w, r, err)
+		a.fail(w, r, err)
 		return
 	}
 	if res.Duplicate {
@@ -118,34 +140,49 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(res.Value) // a failed write means the client went away
 }
 
-// do runs cmd with the configured request timeout.
-func (s *Server) do(r *http.Request, cmd kv.Command) (kv.Result, error) {
-	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.RequestTimeout)
+// run runs cmd with the request timeout.
+func (a keyAPI) run(r *http.Request, cmd kv.Command) (kv.Result, error) {
+	ctx, cancel := context.WithTimeout(r.Context(), a.timeout)
 	defer cancel()
-	return s.Do(ctx, cmd)
+	return a.do(ctx, cmd)
 }
 
-// clientHeaders copies the client ID and sequence number into cmd.
-func clientHeaders(r *http.Request, cmd *kv.Command) error {
-	id, seq := r.Header.Get(HeaderClientID), r.Header.Get(HeaderSeq)
-	if id == "" && seq == "" {
-		return nil
+// keyErrorStatus returns the HTTP status for an error of the key-value
+// store, or 0 for any other error.
+func keyErrorStatus(err error) int {
+	switch {
+	case errors.Is(err, kv.ErrInvalidCommand):
+		return http.StatusBadRequest
+	case errors.Is(err, kv.ErrStaleRequest):
+		return http.StatusConflict
+	default:
+		return 0
 	}
-	if id == "" || seq == "" {
-		return fmt.Errorf("send both %s and %s, or neither", HeaderClientID, HeaderSeq)
-	}
-	var err error
-	if cmd.ClientID, err = strconv.ParseUint(id, 10, 64); err != nil || cmd.ClientID == 0 {
-		return fmt.Errorf("%s must be a non-zero decimal number", HeaderClientID)
-	}
-	if cmd.Seq, err = strconv.ParseUint(seq, 10, 64); err != nil || cmd.Seq == 0 {
-		return fmt.Errorf("%s must be a decimal number from 1 up", HeaderSeq)
-	}
-	return nil
 }
 
-// writeError maps an error from Do to an HTTP response.
-func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
+// clientHeaders returns a request's client ID and sequence number, or two
+// zeros if it has neither.
+func clientHeaders(r *http.Request) (clientID, seq uint64, err error) {
+	id, num := r.Header.Get(HeaderClientID), r.Header.Get(HeaderSeq)
+	if id == "" && num == "" {
+		return 0, 0, nil
+	}
+	if id == "" || num == "" {
+		return 0, 0, fmt.Errorf("send both %s and %s, or neither", HeaderClientID, HeaderSeq)
+	}
+	if clientID, err = strconv.ParseUint(id, 10, 64); err != nil || clientID == 0 {
+		return 0, 0, fmt.Errorf("%s must be a non-zero decimal number", HeaderClientID)
+	}
+	if seq, err = strconv.ParseUint(num, 10, 64); err != nil || seq == 0 {
+		return 0, 0, fmt.Errorf("%s must be a decimal number from 1 up", HeaderSeq)
+	}
+	return clientID, seq, nil
+}
+
+// writeError answers a request that failed with err. If err is one of the
+// service's own errors, status is the HTTP status for it, otherwise 0: the
+// errors that any node can have are handled here.
+func (n *node[C, R]) writeError(w http.ResponseWriter, r *http.Request, err error, status int) {
 	var notLeader *NotLeaderError
 	switch {
 	case errors.As(err, &notLeader):
@@ -164,10 +201,8 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 		w.Header().Set("Location", strings.TrimSuffix(notLeader.LeaderURL, "/")+r.URL.RequestURI())
 		http.Error(w, fmt.Sprintf("not the leader; the leader is n%d at %s", notLeader.Leader, notLeader.LeaderURL),
 			http.StatusTemporaryRedirect)
-	case errors.Is(err, kv.ErrInvalidCommand):
-		http.Error(w, err.Error(), http.StatusBadRequest)
-	case errors.Is(err, kv.ErrStaleRequest):
-		http.Error(w, err.Error(), http.StatusConflict)
+	case status != 0:
+		http.Error(w, err.Error(), status)
 	case errors.Is(err, ErrProposalDropped):
 		http.Error(w, "leadership changed before the request committed; it may or may not have been applied, retry it",
 			http.StatusServiceUnavailable)
@@ -177,7 +212,7 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, ErrClosed):
 		http.Error(w, "server is shutting down", http.StatusServiceUnavailable)
 	default:
-		s.log.Error("request failed", "err", err)
+		n.log.Error("request failed", "err", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
 	}
 }
@@ -213,16 +248,23 @@ type PeerStatus struct {
 
 // Status returns this node's current status.
 func (s *Server) Status() NodeStatus {
-	st := *s.status.Load()
+	ns := s.nodeStatus()
+	ns.Keys, ns.Sessions = s.kv.Len(), s.kv.Sessions()
+	ns.StateHash = fmt.Sprintf("%016x", s.kv.Hash())
+	return ns
+}
+
+// nodeStatus returns the part of a node's status that does not depend on
+// what it replicates.
+func (n *node[C, R]) nodeStatus() NodeStatus {
+	st := *n.status.Load()
 	ns := NodeStatus{
-		ID: s.cfg.ID, Role: st.Role.String(), Term: st.Term, Leader: st.Lead,
-		LeaderURL: s.cfg.ClientURLs[st.Lead], Commit: st.Commit, Applied: st.Applied,
+		ID: n.cfg.ID, Role: st.Role.String(), Term: st.Term, Leader: st.Lead,
+		LeaderURL: n.cfg.ClientURLs[st.Lead], Commit: st.Commit, Applied: st.Applied,
 		LastIndex: st.LastIndex, SnapshotIndex: st.SnapshotIndex, LogEntries: st.LastIndex + 1 - st.FirstIndex,
-		Keys: s.kv.Len(), Sessions: s.kv.Sessions(),
-		StateHash: fmt.Sprintf("%016x", s.kv.Hash()),
 	}
-	if s.transport != nil {
-		stats := s.transport.Stats()
+	if n.transport != nil {
+		stats := n.transport.Stats()
 		ns.Peers = make(map[string]PeerStatus, len(stats))
 		for _, id := range slices.Sorted(maps.Keys(stats)) {
 			p := stats[id]
@@ -233,11 +275,11 @@ func (s *Server) Status() NodeStatus {
 	return ns
 }
 
-func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
+func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
-	_ = enc.Encode(s.Status())
+	_ = enc.Encode(v) // a failed write means the client went away
 }
 
 func handleHealth(w http.ResponseWriter, _ *http.Request) {

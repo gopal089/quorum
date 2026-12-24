@@ -48,14 +48,14 @@ func (h *histogram) observe(d time.Duration) {
 
 // handleMetrics serves the node's metrics in the Prometheus text format,
 // version 0.0.4.
-func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
+func (n *node[C, R]) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-	s.writeMetrics(w)
+	n.writeMetrics(w)
 }
 
-func (s *Server) writeMetrics(w io.Writer) {
-	st := *s.status.Load()
-	m := &s.metrics
+func (n *node[C, R]) writeMetrics(w io.Writer) {
+	st := *n.status.Load()
+	m := &n.metrics
 	gauge := func(name, help string, v float64) {
 		fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s gauge\n%s %s\n", name, help, name, name, formatFloat(v))
 	}
