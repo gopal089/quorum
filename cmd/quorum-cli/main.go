@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gopal089/quorum/client"
+	"github.com/gopal089/quorum/shard"
 )
 
 // defaultServers is where scripts/cluster.sh runs its five nodes.
@@ -44,8 +45,23 @@ commands:
   status             show every node's role, term and progress
   leader             print the leader's node ID
 
+A sharded Quorum divides the keys over several clusters, called data groups.
+With -controllers, the commands above (but not leader) work on all of it, and
+there are three more, for its shard controller:
+  join ID=URL,URL,... [ID=URL,...]
+                     add data groups, with the URLs of their nodes
+  leave ID           remove a data group
+  query [NUMBER]     show which group owns which shards, in the newest
+                     configuration or in configuration NUMBER
+
 flags:
 `
+
+// commands lists the fewest and the most arguments each command takes.
+var commands = map[string]struct{ min, max int }{
+	"put": {2, 2}, "append": {2, 2}, "get": {1, 1}, "delete": {1, 1}, "status": {0, 0}, "leader": {0, 0},
+	"join": {1, shard.MaxJoin}, "leave": {1, 1}, "query": {0, 1},
+}
 
 func run(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("quorum-cli", flag.ContinueOnError)
@@ -55,6 +71,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 		fs.PrintDefaults()
 	}
 	servers := fs.String("servers", envOr("QUORUM_SERVERS", defaultServers), "comma-separated node URLs (also read from $QUORUM_SERVERS)")
+	controllers := fs.String("controllers", os.Getenv("QUORUM_CONTROLLERS"),
+		"for a sharded Quorum, instead of -servers: comma-separated URLs of the shard controller's nodes (also read from $QUORUM_CONTROLLERS)")
 	timeout := fs.Duration("timeout", 15*time.Second, "how long to keep retrying one command")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -62,47 +80,47 @@ func run(args []string, stdout, stderr io.Writer) error {
 		}
 		return errUsage
 	}
+	badUsage := func(format string, a ...any) error {
+		fmt.Fprintf(stderr, format+"\n", a...)
+		fs.Usage()
+		return errUsage
+	}
 	args = fs.Args()
 	if len(args) == 0 {
 		fs.Usage()
 		return errUsage
 	}
+	cmd, rest := args[0], args[1:]
+	switch want, known := commands[cmd]; {
+	case !known:
+		return badUsage("unknown command %q", cmd)
+	case want.min == want.max && len(rest) != want.min:
+		return badUsage("%s takes %d argument(s)", cmd, want.min)
+	case len(rest) < want.min || len(rest) > want.max:
+		return badUsage("%s takes %d to %d arguments", cmd, want.min, want.max)
+	}
+	given := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) { given[f.Name] = true })
+	switch {
+	case given["servers"] && given["controllers"]:
+		return badUsage("use -servers for one cluster or -controllers for a sharded Quorum, not both")
+	case given["servers"]:
+		*controllers = "" // what the command line says counts more than the environment
+	}
+
+	ctx := context.Background()
+	if *controllers != "" {
+		return runSharded(ctx, client.Options{Servers: strings.Split(*controllers, ","), Timeout: *timeout}, cmd, rest, stdout)
+	}
 	c, err := client.New(client.Options{Servers: strings.Split(*servers, ","), Timeout: *timeout})
 	if err != nil {
 		return err
 	}
-	ctx := context.Background()
-
-	cmd, rest := args[0], args[1:]
-	want := map[string]int{"put": 2, "append": 2, "get": 1, "delete": 1, "status": 0, "leader": 0}
-	n, known := want[cmd]
-	if !known || len(rest) != n {
-		if known {
-			fmt.Fprintf(stderr, "%s takes %d argument(s)\n", cmd, n)
-		} else {
-			fmt.Fprintf(stderr, "unknown command %q\n", cmd)
-		}
-		fs.Usage()
-		return errUsage
-	}
-
 	switch cmd {
-	case "put":
-		return ok(stdout, c.Put(ctx, rest[0], []byte(rest[1])))
-	case "append":
-		return ok(stdout, c.Append(ctx, rest[0], []byte(rest[1])))
-	case "delete":
-		return ok(stdout, c.Delete(ctx, rest[0]))
-	case "get":
-		v, found, err := c.Get(ctx, rest[0])
-		if err != nil {
-			return err
-		}
-		if !found {
-			return errNotFound
-		}
-		fmt.Fprintf(stdout, "%s\n", v)
-		return nil
+	case "put", "append", "delete", "get":
+		return runKey(ctx, c, cmd, rest, stdout)
+	case "join", "leave", "query":
+		return fmt.Errorf("%s is a command for a shard controller: give its URLs with -controllers or in $QUORUM_CONTROLLERS", cmd)
 	case "leader":
 		st, err := c.Leader(ctx)
 		if err != nil {
@@ -111,7 +129,38 @@ func run(args []string, stdout, stderr io.Writer) error {
 		fmt.Fprintln(stdout, st.ID)
 		return nil
 	default: // status
-		printStatus(stdout, c.Status(ctx))
+		printStatus(stdout, c.Status(ctx), "KEYS", keys)
+		return nil
+	}
+}
+
+// store is what reads and writes keys: a *client.Client or a
+// *client.Sharded.
+type store interface {
+	Put(ctx context.Context, key string, value []byte) error
+	Append(ctx context.Context, key string, value []byte) error
+	Delete(ctx context.Context, key string) error
+	Get(ctx context.Context, key string) (value []byte, found bool, err error)
+}
+
+// runKey runs one of the commands for a key: put, append, delete or get.
+func runKey(ctx context.Context, s store, cmd string, args []string, stdout io.Writer) error {
+	switch cmd {
+	case "put":
+		return ok(stdout, s.Put(ctx, args[0], []byte(args[1])))
+	case "append":
+		return ok(stdout, s.Append(ctx, args[0], []byte(args[1])))
+	case "delete":
+		return ok(stdout, s.Delete(ctx, args[0]))
+	default: // get
+		v, found, err := s.Get(ctx, args[0])
+		if err != nil {
+			return err
+		}
+		if !found {
+			return errNotFound
+		}
+		fmt.Fprintf(stdout, "%s\n", v)
 		return nil
 	}
 }
@@ -123,10 +172,13 @@ func ok(w io.Writer, err error) error {
 	return err
 }
 
-// printStatus prints one line per node.
-func printStatus(w io.Writer, statuses []client.NodeStatus) {
+func keys(st client.NodeStatus) uint64 { return uint64(st.Keys) }
+
+// printStatus prints one line per node of a cluster. What says how to fill
+// the one column that differs between kinds of clusters, called title.
+func printStatus(w io.Writer, statuses []client.NodeStatus, title string, what func(client.NodeStatus) uint64) {
 	tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "NODE\tROLE\tTERM\tLEADER\tCOMMIT\tAPPLIED\tSNAPSHOT\tLOG\tKEYS\tURL")
+	fmt.Fprintf(tw, "NODE\tROLE\tTERM\tLEADER\tCOMMIT\tAPPLIED\tSNAPSHOT\tLOG\t%s\tURL\n", title)
 	for _, st := range statuses {
 		if st.Err != nil {
 			fmt.Fprintf(tw, "?\tDOWN\t-\t-\t-\t-\t-\t-\t-\t%s\n", st.URL)
@@ -140,7 +192,7 @@ func printStatus(w io.Writer, statuses []client.NodeStatus) {
 			leader = fmt.Sprintf("n%d", st.Leader)
 		}
 		fmt.Fprintf(tw, "n%d\t%s\t%d\t%s\t%d\t%d\t%d\t%d\t%d\t%s\n",
-			st.ID, role, st.Term, leader, st.Commit, st.Applied, st.SnapshotIndex, st.LogEntries, st.Keys, st.URL)
+			st.ID, role, st.Term, leader, st.Commit, st.Applied, st.SnapshotIndex, st.LogEntries, what(st), st.URL)
 	}
 	tw.Flush()
 }
