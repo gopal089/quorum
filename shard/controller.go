@@ -79,8 +79,9 @@ func (c *Controller) add(cfg Config) {
 }
 
 // Apply carries out cmd and returns its answer. An error is an answer too:
-// it wraps ErrGroupExists, ErrUnknownGroup, ErrUnknownConfig,
-// ErrStaleRequest or ErrInvalidCommand, and means that nothing changed.
+// it wraps ErrGroupExists, ErrServerInUse, ErrUnknownGroup,
+// ErrUnknownConfig, ErrStaleRequest or ErrInvalidCommand, and means that
+// nothing changed.
 //
 // A JOIN or LEAVE that repeats the client's latest request returns that
 // request's answer again, success or error, and changes nothing.
@@ -186,6 +187,7 @@ const (
 	outcomeDone byte = iota
 	outcomeGroupExists
 	outcomeUnknownGroup
+	outcomeServerInUse
 )
 
 // Snapshot returns the whole state, encoded so that Restore rebuilds
@@ -204,7 +206,8 @@ const (
 //	        the owner of each of the shards,
 //	        group count, then per group: id, server count, servers
 //	count, then per client:
-//	        id, seq, outcome (1 byte), configuration, and for an error the group
+//	        id, seq, outcome (1 byte), configuration, for an error the group,
+//	        and for a server in use its length and bytes
 func (c *Controller) Snapshot() []byte {
 	b := append([]byte(snapshotMagic), snapshotVersion)
 	b = binary.AppendUvarint(b, uint64(len(c.configs)-1))
@@ -228,6 +231,11 @@ func (c *Controller) appendSessions(b []byte) []byte {
 			b = append(b, outcomeGroupExists)
 			b = binary.AppendUvarint(b, s.err.num)
 			b = binary.AppendUvarint(b, uint64(s.err.group))
+		case s.err.why == ErrServerInUse:
+			b = append(b, outcomeServerInUse)
+			b = binary.AppendUvarint(b, s.err.num)
+			b = binary.AppendUvarint(b, uint64(s.err.group))
+			b = appendServer(b, s.err.server)
 		default:
 			b = append(b, outcomeUnknownGroup)
 			b = binary.AppendUvarint(b, s.err.num)
@@ -254,7 +262,7 @@ func (c *Controller) Restore(snapshot []byte) error {
 	for num := range d.count("configurations", 1<<40) {
 		cfg := d.config()
 		cfg.Num = uint64(num) + 1
-		if err := cfg.validate(); err != nil {
+		if err := cfg.Validate(); err != nil {
 			d.fail("configuration %d: %v", cfg.Num, err)
 		}
 		if d.err != nil {
@@ -294,6 +302,8 @@ func (d *decoder) session() session {
 		s.err = &refusal{why: ErrGroupExists, group: GroupID(d.uvarint("group")), num: num}
 	case outcomeUnknownGroup:
 		s.err = &refusal{why: ErrUnknownGroup, group: GroupID(d.uvarint("group")), num: num}
+	case outcomeServerInUse:
+		s.err = &refusal{why: ErrServerInUse, group: GroupID(d.uvarint("group")), num: num, server: d.server()}
 	default:
 		d.fail("unknown outcome %d", outcome)
 	}

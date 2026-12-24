@@ -93,7 +93,7 @@ var ControllerModel = porcupine.Model{
 			return true, s
 		}
 		h := fnv.New64a()
-		fmt.Fprintf(h, "%x %v %d %q", s.sum, cmd.Op, cmd.Group, cmd.Servers)
+		fmt.Fprintf(h, "%x %v %d %v", s.sum, cmd.Op, cmd.Group, cmd.Groups) // fmt prints maps sorted
 		// Clip: another order of the operations may extend the same history.
 		return true, controllerState{configs: append(slices.Clip(s.configs), want), sum: h.Sum64()}
 	},

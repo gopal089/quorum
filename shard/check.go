@@ -10,7 +10,9 @@ import (
 // prev, or returns nil. The rules are:
 //
 //   - next has the next number;
-//   - one group was added or removed, and the others kept their servers;
+//   - groups were added, or one group was removed, and the others kept their
+//     servers;
+//   - no server is in two groups;
 //   - every shard is owned by a group that exists (or by nobody, if there
 //     are no groups);
 //   - the shards are spread evenly: no group has two more than another;
@@ -32,26 +34,34 @@ func CheckChange(prev, next Config) error {
 	return nil
 }
 
-// checkGroups checks that one group joined or left and nothing else changed.
+// checkGroups checks that groups joined or one left, that nothing else
+// changed, and that no server is in two groups.
 func checkGroups(prev, next Config) error {
-	var changed []GroupID
+	var joined, left []GroupID
+	groupOf := make(map[string]GroupID)
 	for _, id := range slices.Sorted(maps.Keys(next.Groups)) {
 		old, ok := prev.Groups[id]
 		if !ok {
-			changed = append(changed, id)
+			joined = append(joined, id)
 		} else if !slices.Equal(old, next.Groups[id]) {
 			return fmt.Errorf("the servers of group %d changed", id)
+		}
+		for _, s := range next.Groups[id] {
+			if other, ok := groupOf[s]; ok {
+				return fmt.Errorf("server %q is in groups %d and %d", s, other, id)
+			}
+			groupOf[s] = id
 		}
 	}
 	for _, id := range slices.Sorted(maps.Keys(prev.Groups)) {
 		if _, ok := next.Groups[id]; !ok {
-			changed = append(changed, id)
+			left = append(left, id)
 		}
 	}
-	if len(changed) != 1 {
-		return fmt.Errorf("%d groups joined or left at once (%v), want 1", len(changed), changed)
+	if len(joined) > 0 && len(left) == 0 || len(joined) == 0 && len(left) == 1 {
+		return nil
 	}
-	return nil
+	return fmt.Errorf("groups %v joined and groups %v left: want some to join, or one to leave", joined, left)
 }
 
 // checkOwners checks who owns the shards, and how many moved.

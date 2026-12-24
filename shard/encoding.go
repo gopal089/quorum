@@ -2,6 +2,7 @@ package shard
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 )
 
@@ -10,24 +11,62 @@ import (
 func appendServers(b []byte, servers []string) []byte {
 	b = binary.AppendUvarint(b, uint64(len(servers)))
 	for _, s := range servers {
-		b = binary.AppendUvarint(b, uint64(len(s)))
-		b = append(b, s...)
+		b = appendServer(b, s)
 	}
 	return b
 }
 
-// appendConfig encodes everything in cfg but its number. Groups are written
-// in order of their IDs, so equal configurations give equal bytes.
+func appendServer(b []byte, s string) []byte {
+	b = binary.AppendUvarint(b, uint64(len(s)))
+	return append(b, s...)
+}
+
+// appendGroups encodes groups and their servers: how many groups, then the
+// ID and servers of each. They are written in order of their IDs, so equal
+// groups give equal bytes.
+func appendGroups(b []byte, groups map[GroupID][]string) []byte {
+	b = binary.AppendUvarint(b, uint64(len(groups)))
+	for _, id := range byID(groups) {
+		b = binary.AppendUvarint(b, uint64(id))
+		b = appendServers(b, groups[id])
+	}
+	return b
+}
+
+// appendConfig encodes everything in cfg but its number. Equal
+// configurations give equal bytes.
 func appendConfig(b []byte, cfg Config) []byte {
 	for _, g := range cfg.Shards {
 		b = binary.AppendUvarint(b, uint64(g))
 	}
-	b = binary.AppendUvarint(b, uint64(len(cfg.Groups)))
-	for _, id := range byID(cfg.Groups) {
-		b = binary.AppendUvarint(b, uint64(id))
-		b = appendServers(b, cfg.Groups[id])
+	return appendGroups(b, cfg.Groups)
+}
+
+// ErrBadConfig is returned (wrapped) by Config.UnmarshalBinary for data that
+// is not an encoded configuration.
+var ErrBadConfig = errors.New("shard: bad configuration")
+
+// MarshalBinary encodes c: its number, the owner of each shard, and the
+// groups with their servers. Equal configurations give equal bytes.
+func (c Config) MarshalBinary() ([]byte, error) {
+	return appendConfig(binary.AppendUvarint(nil, c.Num), c), nil
+}
+
+// UnmarshalBinary decodes what MarshalBinary wrote, and refuses a
+// configuration that fails Validate.
+func (c *Config) UnmarshalBinary(data []byte) error {
+	d := decoder{b: data, bad: ErrBadConfig}
+	num := d.uvarint("number")
+	cfg := d.config()
+	cfg.Num = num
+	if err := d.finish(); err != nil {
+		return err
 	}
-	return b
+	if err := cfg.Validate(); err != nil {
+		return fmt.Errorf("%w: %w", ErrBadConfig, err)
+	}
+	*c = cfg
+	return nil
 }
 
 // decoder reads encoded values from b one after the other. After the first
@@ -94,32 +133,44 @@ func (d *decoder) servers() []string {
 	n := d.count("servers", MaxServers)
 	servers := make([]string, 0, n)
 	for range n {
-		size := d.uvarint("server length")
-		if size > MaxServerBytes || size > uint64(len(d.b)) {
-			d.fail("server length %d is too large", size)
-			return nil
-		}
-		servers = append(servers, string(d.b[:size]))
-		d.b = d.b[size:]
+		servers = append(servers, d.server())
 	}
 	return servers
 }
 
-// config reads what appendConfig wrote.
-func (d *decoder) config() Config {
-	cfg := Config{Groups: make(map[GroupID][]string)}
-	for i := range cfg.Shards {
-		cfg.Shards[i] = GroupID(d.uvarint("shard owner"))
+func (d *decoder) server() string {
+	size := d.uvarint("server length")
+	if size > MaxServerBytes || size > uint64(len(d.b)) {
+		d.fail("server length %d is too large", size)
+		return ""
 	}
+	s := string(d.b[:size])
+	d.b = d.b[size:]
+	return s
+}
+
+// groups reads what appendGroups wrote.
+func (d *decoder) groups() map[GroupID][]string {
+	groups := make(map[GroupID][]string)
 	for range d.count("groups", 1<<40) {
 		id := GroupID(d.uvarint("group ID"))
-		if _, again := cfg.Groups[id]; again {
+		if _, again := groups[id]; again {
 			d.fail("group %d is listed twice", id)
 		}
-		cfg.Groups[id] = d.servers()
+		groups[id] = d.servers()
 		if d.err != nil {
 			break
 		}
 	}
+	return groups
+}
+
+// config reads what appendConfig wrote.
+func (d *decoder) config() Config {
+	var cfg Config
+	for i := range cfg.Shards {
+		cfg.Shards[i] = GroupID(d.uvarint("shard owner"))
+	}
+	cfg.Groups = d.groups()
 	return cfg
 }

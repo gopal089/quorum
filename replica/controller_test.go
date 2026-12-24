@@ -2,6 +2,7 @@ package replica
 
 import (
 	"errors"
+	"fmt"
 	"math/rand/v2"
 	"testing"
 
@@ -57,7 +58,7 @@ func TestMachineReplicatesTheShardController(t *testing.T) {
 		return out.Responses[0]
 	}
 	join := func(seq uint64, id shard.GroupID) shard.Command {
-		return shard.Command{Op: shard.OpJoin, Group: id, Servers: []string{"a:1", "b:1"}, ClientID: 7, Seq: seq}
+		return shard.Command{Op: shard.OpJoin, Groups: map[shard.GroupID][]string{id: {fmt.Sprintf("g%d-a", id)}}, ClientID: 7, Seq: seq}
 	}
 
 	before := m.Status().LastIndex

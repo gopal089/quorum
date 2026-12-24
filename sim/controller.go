@@ -22,7 +22,8 @@ import (
 // one before it by the rules of shard.CheckChange. (Raft's own properties
 // are checked as for any service.)
 type controllerService struct {
-	groups int // how many different groups there are to add and remove
+	groups  int // how many different groups there are to add and remove
+	maxJoin int // the most groups one JOIN adds
 
 	// configs holds every configuration, as the first node to make it did,
 	// and madeBy that node. checked is how many of them each running node
@@ -34,8 +35,9 @@ type controllerService struct {
 
 type controllerReplica = untyped[shard.Command, shard.Result, *shard.Controller]
 
-func newControllerService(groups int) *controllerService {
-	return &controllerService{groups: groups, configs: shard.NewHistory(), madeBy: []uint64{0}, checked: make(map[uint64]int)}
+func newControllerService(groups, maxJoin int) *controllerService {
+	return &controllerService{groups: groups, maxJoin: maxJoin, configs: shard.NewHistory(), madeBy: []uint64{0},
+		checked: make(map[uint64]int)}
 }
 
 func (s *controllerService) boot(cfg replica.Config) (anyReplica, error) {
@@ -54,11 +56,23 @@ func (s *controllerService) pick(rng *rand.Rand, client, seq uint64) any {
 	cmd := shard.Command{ClientID: client, Seq: seq}
 	switch {
 	case roll < 4:
-		cmd.Op, cmd.Group = shard.OpJoin, id
 		// No two JOINs name the same servers, so the checker can tell which
 		// JOIN put a group into a configuration.
-		for _, letter := range "abc" {
-			cmd.Servers = append(cmd.Servers, fmt.Sprintf("g%d-%d.%d%c", id, client, seq, letter))
+		servers := func(id shard.GroupID) []string {
+			name := fmt.Sprintf("g%d-%d.%d", id, client, seq)
+			return []string{name + "a", name + "b", name + "c"}
+		}
+		cmd.Op, cmd.Groups = shard.OpJoin, map[shard.GroupID][]string{id: servers(id)}
+		if s.maxJoin > 1 {
+			for range rng.IntN(s.maxJoin) {
+				more := shard.GroupID(1 + rng.IntN(s.groups))
+				cmd.Groups[more] = servers(more)
+			}
+			// Now and then, name a server that another group has.
+			there := s.configs[len(s.configs)-1].Groups
+			if ids := slices.Sorted(maps.Keys(there)); len(ids) > 0 && rng.IntN(8) == 0 {
+				cmd.Groups[id][1] = there[ids[rng.IntN(len(ids))]][0]
+			}
 		}
 	case roll < 7:
 		cmd.Op, cmd.Group = shard.OpLeave, id
@@ -88,7 +102,8 @@ func (*controllerService) describeEntry(data []byte) string {
 
 // isAnswer: being refused is an answer too.
 func (*controllerService) isAnswer(err error) bool {
-	return errors.Is(err, shard.ErrGroupExists) || errors.Is(err, shard.ErrUnknownGroup) || errors.Is(err, shard.ErrUnknownConfig)
+	return errors.Is(err, shard.ErrGroupExists) || errors.Is(err, shard.ErrServerInUse) ||
+		errors.Is(err, shard.ErrUnknownGroup) || errors.Is(err, shard.ErrUnknownConfig)
 }
 
 func (*controllerService) sender(data []byte) (client, seq uint64) {
@@ -167,10 +182,14 @@ func describeChange(prev, next shard.Config) string {
 		}
 	}
 	what := "nothing"
+	var joined []string
 	for _, id := range slices.Sorted(maps.Keys(next.Groups)) {
 		if _, ok := prev.Groups[id]; !ok {
-			what = fmt.Sprintf("g%d joins and takes over %d shards", id, moved)
+			joined = append(joined, fmt.Sprintf("g%d", id))
 		}
+	}
+	if len(joined) > 0 {
+		what = fmt.Sprintf("%s %s over %d shards", joinAnd(joined), pick(len(joined) == 1, "joins and takes", "join and take"), moved)
 	}
 	for _, id := range slices.Sorted(maps.Keys(prev.Groups)) {
 		if _, ok := next.Groups[id]; !ok {

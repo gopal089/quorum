@@ -13,7 +13,7 @@ import (
 type Op uint8
 
 const (
-	// OpJoin adds a group and gives it its share of the shards.
+	// OpJoin adds groups and gives them their share of the shards.
 	OpJoin Op = 1
 	// OpLeave removes a group and gives its shards to the others.
 	OpLeave Op = 2
@@ -39,15 +39,18 @@ func (o Op) String() string {
 // configuration, whatever its number is.
 const Latest uint64 = math.MaxUint64
 
-// Limits on a group's servers.
+// Limits on what a JOIN can add.
 const (
-	MaxServers     = 99  // servers in a group
-	MaxServerBytes = 255 // length of one server's address
+	MaxJoin        = Count // groups in one JOIN; more could not all own a shard
+	MaxServers     = 99    // servers in a group
+	MaxServerBytes = 255   // length of one server's address
 )
 
-// commandVersion is the first byte of every encoded command. A change of
-// layout gets a new number.
-const commandVersion = 1
+// commandFormat is the first byte of every encoded command. No other kind
+// of command starts with it (see kv.Command and group.Command), so a node
+// that is started on another service's log notices at once. A change of
+// layout gets a new byte.
+const commandFormat = 'S'
 
 // ErrInvalidCommand is returned (wrapped) for commands that break the rules
 // in Validate and for bytes that are not a valid encoded command.
@@ -65,20 +68,22 @@ var ErrInvalidCommand = errors.New("shard: invalid command")
 //
 // Encoded layout, produced by MarshalBinary (all numbers are uvarints):
 //
-//	version   1 byte    1
+//	format    1 byte    'S'
 //	op        1 byte    1=JOIN, 2=LEAVE, 3=QUERY
 //	clientID
 //	seq
-//	group     JOIN and LEAVE
-//	servers   JOIN: how many, then each one's length and bytes
+//	groups    JOIN: how many, then for each one its ID, the number of its
+//	          servers, and each server's length and bytes
+//	group     LEAVE
 //	num       QUERY
 type Command struct {
 	Op Op
-	// Group is the group that joins or leaves.
+	// Groups are the groups that a JOIN adds, each with the addresses of its
+	// servers. They all come with the same new configuration.
+	Groups map[GroupID][]string
+	// Group is the group that a LEAVE removes.
 	Group GroupID
-	// Servers are the joining group's servers, as addresses.
-	Servers []string
-	// Num is the number of the configuration to read, or Latest.
+	// Num is the number of the configuration that a QUERY reads, or Latest.
 	Num uint64
 
 	ClientID uint64
@@ -93,18 +98,24 @@ func (c Command) Validate() error {
 	}
 	switch c.Op {
 	case OpJoin:
-		if err := validateGroup(c.Group, c.Servers); err != nil {
+		if len(c.Groups) == 0 || len(c.Groups) > MaxJoin {
+			return fail("it must add 1 to %d groups, got %d", MaxJoin, len(c.Groups))
+		}
+		if err := validateGroups(c.Groups); err != nil {
 			return fail("%w", err)
+		}
+		if c.Group != NoGroup {
+			return fail("it must not carry a group to remove")
 		}
 	case OpLeave:
 		if c.Group == NoGroup {
 			return fail("no group given")
 		}
-		if len(c.Servers) != 0 {
-			return fail("it must not carry servers")
+		if len(c.Groups) != 0 {
+			return fail("it must not carry groups to add")
 		}
 	case OpQuery:
-		if c.Group != NoGroup || len(c.Servers) != 0 {
+		if c.Group != NoGroup || len(c.Groups) != 0 {
 			return fail("it must not carry a group")
 		}
 	default:
@@ -116,6 +127,25 @@ func (c Command) Validate() error {
 		}
 		if c.ClientID == 0 || c.Seq == 0 {
 			return fail("it needs a client ID and a sequence number, so that a retry can be recognised")
+		}
+	}
+	return nil
+}
+
+// validateGroups reports what is wrong with a set of groups: an impossible
+// ID, bad servers, or a server that is in two of the groups. A server can
+// only be in one, because it is part of one group's Raft cluster.
+func validateGroups(groups map[GroupID][]string) error {
+	owner := make(map[string]GroupID)
+	for _, id := range byID(groups) {
+		if err := validateGroup(id, groups[id]); err != nil {
+			return err
+		}
+		for _, s := range groups[id] {
+			if other, ok := owner[s]; ok {
+				return fmt.Errorf("server %q is listed in two groups, %d and %d", s, other, id)
+			}
+			owner[s] = id
 		}
 	}
 	return nil
@@ -143,10 +173,17 @@ func validateGroup(id GroupID, servers []string) error {
 // ReadOnly reports whether c changes nothing.
 func (c Command) ReadOnly() bool { return c.Op == OpQuery }
 
-// String describes c in a few words, such as "join(g3)" or "query(latest)".
+// String describes c in a few words, such as "join(g3, g4)", "leave(g3)" or
+// "query(latest)".
 func (c Command) String() string {
 	op := strings.ToLower(c.Op.String())
 	switch {
+	case c.Op == OpJoin:
+		names := make([]string, 0, len(c.Groups))
+		for _, id := range byID(c.Groups) {
+			names = append(names, fmt.Sprintf("g%d", id))
+		}
+		return fmt.Sprintf("%s(%s)", op, strings.Join(names, ", "))
 	case c.Op != OpQuery:
 		return fmt.Sprintf("%s(g%d)", op, c.Group)
 	case c.Num == Latest:
@@ -163,13 +200,12 @@ func (c Command) MarshalBinary() ([]byte, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
-	b := []byte{commandVersion, byte(c.Op)}
+	b := []byte{commandFormat, byte(c.Op)}
 	b = binary.AppendUvarint(b, c.ClientID)
 	b = binary.AppendUvarint(b, c.Seq)
 	switch c.Op {
 	case OpJoin:
-		b = binary.AppendUvarint(b, uint64(c.Group))
-		b = appendServers(b, c.Servers)
+		b = appendGroups(b, c.Groups)
 	case OpLeave:
 		b = binary.AppendUvarint(b, uint64(c.Group))
 	case OpQuery:
@@ -182,8 +218,8 @@ func (c Command) MarshalBinary() ([]byte, error) {
 // it. The decoded command does not share memory with data.
 func (c *Command) UnmarshalBinary(data []byte) error {
 	d := decoder{b: data, bad: ErrInvalidCommand}
-	if v := d.byte("version"); d.err == nil && v != commandVersion {
-		return fmt.Errorf("%w: unsupported version %d", ErrInvalidCommand, v)
+	if f := d.byte("format"); d.err == nil && f != commandFormat {
+		return fmt.Errorf("%w: unknown format %#x: not a command of the shard controller", ErrInvalidCommand, f)
 	}
 	var cmd Command
 	cmd.Op = Op(d.byte("op"))
@@ -191,8 +227,7 @@ func (c *Command) UnmarshalBinary(data []byte) error {
 	cmd.Seq = d.uvarint("sequence number")
 	switch cmd.Op {
 	case OpJoin:
-		cmd.Group = GroupID(d.uvarint("group"))
-		cmd.Servers = d.servers()
+		cmd.Groups = d.groups()
 	case OpLeave:
 		cmd.Group = GroupID(d.uvarint("group"))
 	case OpQuery:

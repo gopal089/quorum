@@ -5,10 +5,12 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/gopal089/quorum/kv"
 )
 
-func join(client, seq uint64, id GroupID) Command {
-	return Command{Op: OpJoin, Group: id, Servers: servers(id), ClientID: client, Seq: seq}
+func join(client, seq uint64, ids ...GroupID) Command {
+	return Command{Op: OpJoin, Groups: groups(ids...), ClientID: client, Seq: seq}
 }
 
 func leave(client, seq uint64, id GroupID) Command {
@@ -20,7 +22,8 @@ func query(num uint64) Command { return Command{Op: OpQuery, Num: num} }
 func TestCommandRoundTrip(t *testing.T) {
 	for _, cmd := range []Command{
 		join(1, 1, 1),
-		{Op: OpJoin, Group: 1 << 60, Servers: []string{"only-one"}, ClientID: 1<<64 - 1, Seq: 1<<64 - 1},
+		join(1, 2, 3, 200, 70000),
+		{Op: OpJoin, Groups: map[GroupID][]string{1 << 60: {"only-one"}}, ClientID: 1<<64 - 1, Seq: 1<<64 - 1},
 		leave(7, 300, 42),
 		query(0),
 		query(Latest),
@@ -54,23 +57,33 @@ func TestInvalidCommands(t *testing.T) {
 	for i := range many {
 		many[i] = strings.Repeat("s", i+1)
 	}
+	crowd := make(map[GroupID][]string)
+	for id := GroupID(1); id <= MaxJoin+1; id++ {
+		crowd[id] = servers(id)
+	}
+	one := func(servers ...string) map[GroupID][]string { return map[GroupID][]string{1: servers} }
 	for name, cmd := range map[string]Command{
 		"no op":                 {},
 		"unknown op":            {Op: 9, ClientID: 1, Seq: 1},
-		"join group 0":          {Op: OpJoin, Servers: servers(1), ClientID: 1, Seq: 1},
-		"join without servers":  {Op: OpJoin, Group: 1, ClientID: 1, Seq: 1},
-		"join, empty server":    {Op: OpJoin, Group: 1, Servers: []string{"a", ""}, ClientID: 1, Seq: 1},
-		"join, long server":     {Op: OpJoin, Group: 1, Servers: []string{long}, ClientID: 1, Seq: 1},
-		"join, same twice":      {Op: OpJoin, Group: 1, Servers: []string{"a", "b", "a"}, ClientID: 1, Seq: 1},
-		"join, too many":        {Op: OpJoin, Group: 1, Servers: many, ClientID: 1, Seq: 1},
-		"join with a number":    {Op: OpJoin, Group: 1, Servers: servers(1), Num: 3, ClientID: 1, Seq: 1},
-		"join without client":   {Op: OpJoin, Group: 1, Servers: servers(1), Seq: 1},
-		"join without sequence": {Op: OpJoin, Group: 1, Servers: servers(1), ClientID: 1},
+		"join nobody":           {Op: OpJoin, ClientID: 1, Seq: 1},
+		"join too many groups":  {Op: OpJoin, Groups: crowd, ClientID: 1, Seq: 1},
+		"join group 0":          {Op: OpJoin, Groups: groups(0), ClientID: 1, Seq: 1},
+		"join 0 and 1":          {Op: OpJoin, Groups: groups(0, 1), ClientID: 1, Seq: 1},
+		"join, server in two":   {Op: OpJoin, Groups: map[GroupID][]string{1: {"a", "b"}, 2: {"c", "b"}}, ClientID: 1, Seq: 1},
+		"join and leave":        {Op: OpJoin, Groups: groups(1), Group: 2, ClientID: 1, Seq: 1},
+		"join without servers":  {Op: OpJoin, Groups: one(), ClientID: 1, Seq: 1},
+		"join, empty server":    {Op: OpJoin, Groups: one("a", ""), ClientID: 1, Seq: 1},
+		"join, long server":     {Op: OpJoin, Groups: one(long), ClientID: 1, Seq: 1},
+		"join, same twice":      {Op: OpJoin, Groups: one("a", "b", "a"), ClientID: 1, Seq: 1},
+		"join, too many":        {Op: OpJoin, Groups: one(many...), ClientID: 1, Seq: 1},
+		"join with a number":    {Op: OpJoin, Groups: groups(1), Num: 3, ClientID: 1, Seq: 1},
+		"join without client":   {Op: OpJoin, Groups: groups(1), Seq: 1},
+		"join without sequence": {Op: OpJoin, Groups: groups(1), ClientID: 1},
 		"leave group 0":         {Op: OpLeave, ClientID: 1, Seq: 1},
-		"leave with servers":    {Op: OpLeave, Group: 1, Servers: servers(1), ClientID: 1, Seq: 1},
+		"leave with groups":     {Op: OpLeave, Group: 1, Groups: groups(1), ClientID: 1, Seq: 1},
 		"leave without client":  {Op: OpLeave, Group: 1},
 		"query with a group":    {Op: OpQuery, Group: 1},
-		"query with servers":    {Op: OpQuery, Servers: servers(1)},
+		"query with groups":     {Op: OpQuery, Groups: groups(1)},
 	} {
 		if err := cmd.Validate(); !errors.Is(err, ErrInvalidCommand) {
 			t.Errorf("%s: Validate = %v, want ErrInvalidCommand", name, err)
@@ -82,14 +95,36 @@ func TestInvalidCommands(t *testing.T) {
 			t.Errorf("%s: Apply = %v, want ErrInvalidCommand", name, err)
 		}
 	}
-	if err := new(Command).UnmarshalBinary([]byte{2, 3, 0, 0, 0}); err == nil || !strings.Contains(err.Error(), "version 2") {
-		t.Errorf("a command of version 2: %v", err)
+}
+
+// TestOtherServicesCommandsAreRefused decodes commands of the key-value
+// store: a node started on the wrong kind of log has to notice.
+func TestOtherServicesCommandsAreRefused(t *testing.T) {
+	for _, cmd := range []kv.Command{
+		{Op: kv.OpPut, Key: "k", Value: []byte("v")},
+		{Op: kv.OpPut, Key: "k", Value: []byte("v"), ClientID: 7, Seq: 1},
+		{Op: kv.OpDelete, Key: "k", ClientID: 7, Seq: 1},
+	} {
+		data, err := cmd.MarshalBinary()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := new(Command).UnmarshalBinary(data); !errors.Is(err, ErrInvalidCommand) || !strings.Contains(err.Error(), "not a command of the shard controller") {
+			t.Errorf("a %v command of the key-value store: %v", cmd.Op, err)
+		}
+	}
+	data, err := join(1, 1, 1).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := new(kv.Command).UnmarshalBinary(data); !errors.Is(err, kv.ErrInvalidCommand) {
+		t.Errorf("the key-value store read a JOIN: %v", err)
 	}
 }
 
 func TestCommandString(t *testing.T) {
 	for want, cmd := range map[string]Command{
-		"join(g3)": join(1, 1, 3), "leave(g3)": leave(1, 1, 3), "query(7)": query(7), "query(latest)": query(Latest),
+		"join(g3)": join(1, 1, 3), "join(g2, g3, g10)": join(1, 1, 10, 2, 3), "leave(g3)": leave(1, 1, 3), "query(7)": query(7), "query(latest)": query(Latest),
 		"op(9)(g0)": {Op: 9},
 	} {
 		if got := cmd.String(); got != want {
@@ -102,7 +137,7 @@ func TestCommandString(t *testing.T) {
 }
 
 func FuzzCommand(f *testing.F) {
-	for _, cmd := range []Command{join(1, 1, 1), leave(2, 9, 300), query(4), query(Latest)} {
+	for _, cmd := range []Command{join(1, 1, 1), join(3, 1, 2, 300), leave(2, 9, 300), query(4), query(Latest)} {
 		data, err := cmd.MarshalBinary()
 		if err != nil {
 			f.Fatal(err)

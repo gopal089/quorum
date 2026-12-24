@@ -169,7 +169,7 @@ func New(cfg Config) (*Sim, error) {
 
 func newService(cfg Config) service {
 	if cfg.Controller {
-		return newControllerService(cfg.Groups)
+		return newControllerService(cfg.Groups, cfg.MaxJoin)
 	}
 	return kvService{keys: cfg.Keys}
 }

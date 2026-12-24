@@ -17,13 +17,22 @@ func servers(id GroupID) []string {
 	return []string{fmt.Sprintf("g%d-a:7000", id), fmt.Sprintf("g%d-b:7000", id), fmt.Sprintf("g%d-c:7000", id)}
 }
 
+// groups returns the given groups with their made-up servers.
+func groups(ids ...GroupID) map[GroupID][]string {
+	out := make(map[GroupID][]string)
+	for _, id := range ids {
+		out[id] = servers(id)
+	}
+	return out
+}
+
 func first() Config { return Config{Groups: map[GroupID][]string{}} }
 
-func mustJoin(t *testing.T, c Config, id GroupID) Config {
+func mustJoin(t *testing.T, c Config, ids ...GroupID) Config {
 	t.Helper()
-	next, err := c.Join(id, servers(id))
+	next, err := c.Join(groups(ids...))
 	if err != nil {
-		t.Fatalf("join %d: %v", id, err)
+		t.Fatalf("join %v: %v", ids, err)
 	}
 	return next
 }
@@ -84,26 +93,75 @@ func TestJoinAndLeave(t *testing.T) {
 	}
 }
 
+// TestJoinSeveralGroups adds groups together: they come with one new
+// configuration, and it is as even and as cheap as adding one.
+func TestJoinSeveralGroups(t *testing.T) {
+	c := first()
+	for i, step := range []struct {
+		join  []GroupID
+		moves int
+		owned map[GroupID]int
+	}{
+		{[]GroupID{1, 2}, 64, map[GroupID]int{1: 32, 2: 32}},
+		{[]GroupID{7, 3, 5}, 38, map[GroupID]int{1: 13, 2: 13, 3: 13, 5: 13, 7: 12}},
+		{[]GroupID{4, 6, 8}, 24, map[GroupID]int{1: 8, 2: 8, 3: 8, 4: 8, 5: 8, 6: 8, 7: 8, 8: 8}},
+	} {
+		next := mustJoin(t, c, step.join...)
+		if err := CheckChange(c, next); err != nil {
+			t.Fatalf("step %d: %v", i, err)
+		}
+		if next.Num != uint64(i+1) || !maps.Equal(next.Owned(), step.owned) || len(moved(c, next)) != step.moves {
+			t.Fatalf("step %d: %v after moving %d shards; want configuration %d, shards per group %v, %d moved",
+				i, next, len(moved(c, next)), i+1, step.owned, step.moves)
+		}
+		c = next
+	}
+	// One by one, the same groups end up with as many shards, but shards
+	// move several times on the way.
+	oneByOne, total := first(), 0
+	for id := GroupID(1); id <= 8; id++ {
+		next := mustJoin(t, oneByOne, id)
+		total += len(moved(oneByOne, next))
+		oneByOne = next
+	}
+	if !maps.Equal(oneByOne.Owned(), c.Owned()) || total <= 64+38+24 {
+		t.Errorf("one by one: %v after %d moves", oneByOne, total)
+	}
+}
+
 func TestJoinAndLeaveRefuse(t *testing.T) {
-	c := mustJoin(t, mustJoin(t, first(), 1), 2)
+	c := mustJoin(t, first(), 1, 2)
 	before := c.Clone()
+	stolen := append(servers(3), servers(2)[1])
 	for name, tc := range map[string]struct {
 		do   func() (Config, error)
 		want error
+		text string
 	}{
-		"join again":        {func() (Config, error) { return c.Join(1, servers(1)) }, ErrGroupExists},
-		"join, new servers": {func() (Config, error) { return c.Join(1, servers(5)) }, ErrGroupExists},
-		"leave twice":       {func() (Config, error) { return c.Leave(3) }, ErrUnknownGroup},
-		"leave nobody":      {func() (Config, error) { return c.Leave(NoGroup) }, ErrUnknownGroup},
-		"join as nobody":    {func() (Config, error) { return c.Join(NoGroup, servers(1)) }, ErrInvalidCommand},
-		"join, no servers":  {func() (Config, error) { return c.Join(3, nil) }, ErrInvalidCommand},
+		"join again":        {func() (Config, error) { return c.Join(groups(1)) }, ErrGroupExists, "group 1, in configuration 1"},
+		"join, new servers": {func() (Config, error) { return c.Join(map[GroupID][]string{1: servers(5)}) }, ErrGroupExists, "group 1"},
+		"join, one is new":  {func() (Config, error) { return c.Join(groups(3, 2)) }, ErrGroupExists, "group 2"},
+		"join, server in use": {func() (Config, error) { return c.Join(map[GroupID][]string{3: stolen}) }, ErrServerInUse,
+			"g2-b:7000 is in group 2, in configuration 1"},
+		"join, second one steals": {func() (Config, error) { return c.Join(map[GroupID][]string{3: servers(3), 4: servers(1)}) }, ErrServerInUse,
+			"g1-a:7000 is in group 1"},
+		"join, server in both": {func() (Config, error) { return c.Join(map[GroupID][]string{3: servers(3), 4: servers(3)}) }, ErrInvalidCommand,
+			`server "g3-a:7000" is listed in two groups, 3 and 4`},
+		"leave twice":      {func() (Config, error) { return c.Leave(3) }, ErrUnknownGroup, "group 3, in configuration 1"},
+		"leave nobody":     {func() (Config, error) { return c.Leave(NoGroup) }, ErrUnknownGroup, "group 0"},
+		"join as nobody":   {func() (Config, error) { return c.Join(groups(3, NoGroup)) }, ErrInvalidCommand, "group ID 0 is reserved"},
+		"join, no servers": {func() (Config, error) { return c.Join(map[GroupID][]string{3: nil}) }, ErrInvalidCommand, "1 to 99 servers"},
 	} {
-		if _, err := tc.do(); !errors.Is(err, tc.want) {
-			t.Errorf("%s: %v, want %v", name, err, tc.want)
+		if _, err := tc.do(); !errors.Is(err, tc.want) || !strings.Contains(err.Error(), tc.text) {
+			t.Errorf("%s: %v, want %v with %q", name, err, tc.want, tc.text)
 		}
 	}
 	if !c.Equal(before) {
 		t.Error("a refused change modified the configuration")
+	}
+	// Once group 2 has left, its servers are free for another group.
+	if _, err := mustLeave(t, c, 2).Join(map[GroupID][]string{3: stolen}); err != nil {
+		t.Errorf("a server whose group has left: %v", err)
 	}
 }
 
@@ -211,8 +269,8 @@ func TestRebalanceAnyStart(t *testing.T) {
 }
 
 // randomChanges makes a chain of n configurations by random joins and
-// leaves of up to 100 groups, and calls visit with each one and the one
-// before it.
+// leaves of up to 100 groups, one at a time, and calls visit with each one
+// and the one before it.
 func randomChanges(t *testing.T, seed uint64, n int, visit func(prev, next Config)) Config {
 	t.Helper()
 	rng := rand.New(rand.NewPCG(seed, 99))
@@ -238,10 +296,48 @@ func TestRandomChanges(t *testing.T) {
 			if err := CheckChange(prev, next); err != nil {
 				t.Fatalf("seed %d: %v", seed, err)
 			}
-			if err := next.validate(); err != nil {
+			if err := next.Validate(); err != nil {
 				t.Fatalf("seed %d: configuration %d: %v", seed, next.Num, err)
 			}
 		})
+	}
+}
+
+// TestRandomJoinsOfSeveralGroups is TestRandomChanges with up to six groups
+// in each join.
+func TestRandomJoinsOfSeveralGroups(t *testing.T) {
+	rng := rand.New(rand.NewPCG(11, 11))
+	for range 200 {
+		c := first()
+		for range 40 {
+			var next Config
+			if ids := byID(c.Groups); len(ids) > 0 && rng.IntN(3) == 0 {
+				next = mustLeave(t, c, ids[rng.IntN(len(ids))])
+			} else {
+				var add []GroupID
+				for range 1 + rng.IntN(6) {
+					if id := GroupID(1 + rng.IntN(90)); c.Groups[id] == nil && !slices.Contains(add, id) {
+						add = append(add, id)
+					}
+				}
+				if len(add) == 0 {
+					continue
+				}
+				next = mustJoin(t, c, add...)
+			}
+			if err := CheckChange(c, next); err != nil {
+				t.Fatal(err)
+			}
+			// Nothing moves between two groups that were there before.
+			for _, s := range moved(c, next) {
+				_, hadOwner := next.Groups[c.Shards[s]]
+				_, wasThere := c.Groups[next.Shards[s]]
+				if hadOwner && wasThere {
+					t.Fatalf("shard %d moved from group %d to group %d, though both were there before and still are", s, c.Shards[s], next.Shards[s])
+				}
+			}
+			c = next
+		}
 	}
 }
 
@@ -277,7 +373,7 @@ func TestRebalancingIsPinned(t *testing.T) {
 func TestConfigsShareNoMemory(t *testing.T) {
 	list := servers(2)
 	c1 := mustJoin(t, first(), 1)
-	c2, err := c1.Join(2, list)
+	c2, err := c1.Join(map[GroupID][]string{2: list})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -341,8 +437,9 @@ func TestCheckChangeCatchesMistakes(t *testing.T) {
 		want   string
 	}{
 		"number skipped":   {func(c *Config) { c.Num++ }, "follows"},
-		"two groups added": {func(c *Config) { c.Groups[5] = servers(5) }, "2 groups joined or left"},
-		"nothing changed":  {func(c *Config) { delete(c.Groups, 4) }, "0 groups joined or left"},
+		"joined and left":  {func(c *Config) { delete(c.Groups, 1) }, "groups [4] joined and groups [1] left"},
+		"nothing changed":  {func(c *Config) { delete(c.Groups, 4) }, "groups [] joined and groups [] left"},
+		"server in two":    {func(c *Config) { c.Groups[4][2] = c.Groups[2][0] }, `server "g2-a:7000" is in groups 2 and 4`},
 		"servers changed":  {func(c *Config) { c.Groups[1][0] = "x" }, "servers of group 1 changed"},
 		"shard for nobody": {func(c *Config) { c.Shards[3] = NoGroup }, "shard 3 is owned by group 0"},
 		"unknown owner":    {func(c *Config) { c.Shards[3] = 77 }, "shard 3 is owned by group 77"},
@@ -357,6 +454,16 @@ func TestCheckChangeCatchesMistakes(t *testing.T) {
 		if err := CheckChange(prev, next); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: CheckChange = %v, want an error with %q", name, err, tc.want)
 		}
+	}
+	// Two groups may join at once, but not leave at once.
+	both := mustJoin(t, prev, 4, 5)
+	if err := CheckChange(prev, both); err != nil {
+		t.Errorf("two groups joined: %v", err)
+	}
+	back := prev.Clone()
+	back.Num = both.Num + 1
+	if err := CheckChange(both, back); err == nil || !strings.Contains(err.Error(), "groups [4 5] left") {
+		t.Errorf("two groups left at once: %v", err)
 	}
 	// After the last group has left, nobody may own anything.
 	last := mustJoin(t, first(), 1)

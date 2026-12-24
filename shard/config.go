@@ -21,6 +21,9 @@ var (
 	// ErrGroupExists is the outcome of a Join for a group that is already
 	// in the configuration.
 	ErrGroupExists = errors.New("shard: the group already exists")
+	// ErrServerInUse is the outcome of a Join for a group with a server that
+	// another group has.
+	ErrServerInUse = errors.New("shard: the server belongs to another group")
 	// ErrUnknownGroup is the outcome of a Leave for a group that is not in
 	// the configuration.
 	ErrUnknownGroup = errors.New("shard: no such group")
@@ -33,12 +36,16 @@ var (
 // holds what its text is made of, so that a snapshot can keep it and a
 // retried request gets exactly the same error again.
 type refusal struct {
-	why   error // ErrGroupExists or ErrUnknownGroup
-	group GroupID
-	num   uint64 // the newest configuration at the time
+	why    error // ErrGroupExists, ErrServerInUse or ErrUnknownGroup
+	group  GroupID
+	server string // ErrServerInUse: the server that group has
+	num    uint64 // the newest configuration at the time
 }
 
 func (r *refusal) Error() string {
+	if r.server != "" {
+		return fmt.Sprintf("%v: %s is in group %d, in configuration %d", r.why, r.server, r.group, r.num)
+	}
 	return fmt.Sprintf("%v: group %d, in configuration %d", r.why, r.group, r.num)
 }
 
@@ -46,29 +53,46 @@ func (r *refusal) Unwrap() error { return r.why }
 
 // Config is one configuration: which groups exist and which of them owns
 // each shard. Configurations are numbered 0, 1, 2, ... and never change;
-// adding or removing a group makes the next one. Configuration 0 has no
-// groups, and nobody owns any shard.
+// adding groups or removing one makes the next one. Configuration 0 has no
+// groups, and nobody owns any shard. No server is ever in two groups.
 type Config struct {
-	Num uint64
+	Num uint64 `json:"num"`
 	// Shards[i] is the group that owns shard i.
-	Shards [Count]GroupID
+	Shards [Count]GroupID `json:"shards"`
 	// Groups lists each group's servers, by group ID.
-	Groups map[GroupID][]string
+	Groups map[GroupID][]string `json:"groups"`
 }
 
-// Join returns the configuration after c in which group id exists too, with
-// the given servers. The new group takes over its fair share of the shards,
-// and no other shard moves. c is not changed. The error wraps
-// ErrGroupExists, or ErrInvalidCommand if id or servers cannot be a group's.
-func (c Config) Join(id GroupID, servers []string) (Config, error) {
-	if err := validateGroup(id, servers); err != nil {
+// Join returns the configuration after c in which the given groups exist
+// too, each with its servers. The new groups take over their fair share of
+// the shards, and no other shard moves. c is not changed.
+//
+// The groups are added all together or, on an error, not at all. The error
+// wraps ErrGroupExists if one of them is there already, ErrServerInUse if
+// one of their servers is in a group that is there already, and
+// ErrInvalidCommand if the groups are impossible in any configuration.
+func (c Config) Join(groups map[GroupID][]string) (Config, error) {
+	if err := validateGroups(groups); err != nil {
 		return Config{}, fmt.Errorf("%w: %w", ErrInvalidCommand, err)
 	}
-	if _, ok := c.Groups[id]; ok {
-		return Config{}, &refusal{ErrGroupExists, id, c.Num}
+	owner := make(map[string]GroupID)
+	for id, servers := range c.Groups {
+		for _, s := range servers {
+			owner[s] = id
+		}
 	}
 	next := c.Clone()
-	next.Groups[id] = slices.Clone(servers)
+	for _, id := range byID(groups) {
+		if _, ok := c.Groups[id]; ok {
+			return Config{}, &refusal{why: ErrGroupExists, group: id, num: c.Num}
+		}
+		for _, s := range groups[id] {
+			if other, ok := owner[s]; ok {
+				return Config{}, &refusal{why: ErrServerInUse, group: other, server: s, num: c.Num}
+			}
+		}
+		next.Groups[id] = slices.Clone(groups[id])
+	}
 	return next.rebalanced(), nil
 }
 
@@ -77,7 +101,7 @@ func (c Config) Join(id GroupID, servers []string) (Config, error) {
 // wraps ErrUnknownGroup.
 func (c Config) Leave(id GroupID) (Config, error) {
 	if _, ok := c.Groups[id]; !ok {
-		return Config{}, &refusal{ErrUnknownGroup, id, c.Num}
+		return Config{}, &refusal{why: ErrUnknownGroup, group: id, num: c.Num}
 	}
 	next := c.Clone()
 	delete(next.Groups, id)
@@ -106,7 +130,7 @@ func (h History) Answer(cmd Command) (Config, error) {
 	newest := h[len(h)-1]
 	switch cmd.Op {
 	case OpJoin:
-		return newest.Join(cmd.Group, cmd.Servers)
+		return newest.Join(cmd.Groups)
 	case OpLeave:
 		return newest.Leave(cmd.Group)
 	case OpQuery:
@@ -181,17 +205,16 @@ func rebalance(owners [Count]GroupID, groups []GroupID) [Count]GroupID {
 	return owners
 }
 
-// validate reports what makes c impossible as a stored configuration. It
-// does not ask for an even spread: how to spread shards is a policy that may
-// change one day, and configurations made before that must stay readable.
-func (c Config) validate() error {
+// Validate reports what makes c impossible as a configuration, for code that
+// gets one from a disk or a network. It does not ask for an even spread: how
+// to spread shards is a policy that may change one day, and configurations
+// made before that must stay readable.
+func (c Config) Validate() error {
 	if len(c.Groups) == 0 && c.Shards != [Count]GroupID{} {
 		return errors.New("shards have owners, but there are no groups")
 	}
-	for _, id := range byID(c.Groups) {
-		if err := validateGroup(id, c.Groups[id]); err != nil {
-			return err
-		}
+	if err := validateGroups(c.Groups); err != nil {
+		return err
 	}
 	for i, g := range c.Shards {
 		if _, ok := c.Groups[g]; !ok && len(c.Groups) > 0 {

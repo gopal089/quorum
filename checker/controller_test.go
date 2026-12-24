@@ -11,8 +11,12 @@ import (
 	"github.com/gopal089/quorum/shard"
 )
 
-func join(id shard.GroupID) shard.Command {
-	return shard.Command{Op: shard.OpJoin, Group: id, Servers: []string{fmt.Sprintf("g%d-a", id)}, ClientID: 1, Seq: 1}
+func join(ids ...shard.GroupID) shard.Command {
+	cmd := shard.Command{Op: shard.OpJoin, Groups: make(map[shard.GroupID][]string), ClientID: 1, Seq: 1}
+	for _, id := range ids {
+		cmd.Groups[id] = []string{fmt.Sprintf("g%d-a", id)}
+	}
+	return cmd
 }
 
 func leave(id shard.GroupID) shard.Command {
@@ -105,6 +109,23 @@ func TestCheckController(t *testing.T) {
 				asked(oneTwo, 2, query(shard.Latest), 20, 30),
 			},
 			true,
+		},
+		{
+			"two groups in one join come together",
+			[]ControllerOperation{
+				asked(none, 0, join(1, 2), 0, 10),
+				asked(after(t, join(1, 2)), 1, query(shard.Latest), 20, 30),
+			},
+			true,
+		},
+		{
+			// Somebody saw a configuration with only one of the two.
+			"two groups in one join come one by one",
+			[]ControllerOperation{
+				asked(none, 0, join(1, 2), 0, 50),
+				asked(one, 1, query(shard.Latest), 20, 30),
+			},
+			false,
 		},
 		{
 			// Client 0's JOIN is resent and carried out again after client 1 has

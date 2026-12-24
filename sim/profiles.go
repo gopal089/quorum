@@ -83,10 +83,11 @@ func CheckConfig(seed int64) Config {
 
 // ControllerConfig is CheckConfig for the shard controller: five clients
 // adding, removing and reading groups while the network keeps splitting,
-// nodes crash and power cuts hit.
+// nodes crash and power cuts hit. One JOIN adds up to three groups.
 func ControllerConfig(seed int64) Config {
 	c := CheckConfig(seed)
 	c.Controller = true
+	c.MaxJoin = 3
 	return c
 }
 

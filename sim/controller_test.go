@@ -34,6 +34,31 @@ func TestControllerStory(t *testing.T) {
 	}
 }
 
+// TestJoinsOfSeveralGroups checks that the runs of the controller profile
+// contain what Config.MaxJoin is for: JOINs of two and three groups, and
+// JOINs refused because another group has one of their servers.
+func TestJoinsOfSeveralGroups(t *testing.T) {
+	found := make(map[string]int)
+	for seed := int64(1); seed <= 20; seed++ {
+		s := mustNew(t, ControllerConfig(seed))
+		s.Run(CheckTicks)
+		log := s.EventLog()
+		for _, want := range []string{" join and take over ", "refused, the server belongs to another group: g", ", g"} {
+			found[want] += strings.Count(log, want)
+		}
+		for _, cfg := range s.service.(*controllerService).configs {
+			if err := cfg.Validate(); err != nil {
+				t.Fatalf("seed %d: configuration %d: %v", seed, cfg.Num, err)
+			}
+		}
+	}
+	for want, n := range found {
+		if n < 20 {
+			t.Errorf("%q appears only %d times in 20 runs", want, n)
+		}
+	}
+}
+
 // TestControllersConverge stops the chaos after 300 ticks and expects every
 // node to end up with the same configurations and the same session table.
 func TestControllersConverge(t *testing.T) {

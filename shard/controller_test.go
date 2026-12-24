@@ -78,6 +78,10 @@ func TestControllerRefuses(t *testing.T) {
 	if _, err := c.Apply(leave(2, 2, 9)); !errors.Is(err, ErrUnknownGroup) {
 		t.Errorf("removing group 9, which never joined: %v, want ErrUnknownGroup", err)
 	}
+	steal := Command{Op: OpJoin, Groups: map[GroupID][]string{5: servers(5), 6: {"g1-b:7000"}}, ClientID: 3, Seq: 1}
+	if _, err := c.Apply(steal); !errors.Is(err, ErrServerInUse) {
+		t.Errorf("joining with a server of group 1: %v, want ErrServerInUse", err)
+	}
 	if n := newest(t, c).Num; n != 1 {
 		t.Errorf("refused requests made configurations up to %d", n)
 	}
@@ -165,7 +169,8 @@ func TestAnswersShareNoMemory(t *testing.T) {
 	cmd := join(1, 1, 1)
 	res := mustApply(t, c, cmd)
 	want := newest(t, c)
-	cmd.Servers[0] = "changed"
+	cmd.Groups[1][0] = "changed"
+	cmd.Groups[9] = servers(9)
 	for _, cfg := range []Config{res.Config, newest(t, c), mustApply(t, c, join(1, 1, 1)).Config} {
 		cfg.Groups[1][0] = "changed"
 		cfg.Groups[2] = servers(2)
@@ -197,7 +202,15 @@ func busyController(t testing.TB) *Controller {
 	if _, err := c.Apply(leave(52, 1, 501)); !errors.Is(err, ErrUnknownGroup) {
 		t.Fatal(err)
 	}
+	if _, err := c.Apply(steal(53, 1)); !errors.Is(err, ErrServerInUse) {
+		t.Fatal(err)
+	}
 	return c
+}
+
+// steal is a JOIN of group 900 with a server of group 500.
+func steal(client, seq uint64) Command {
+	return Command{Op: OpJoin, Groups: map[GroupID][]string{900: {"new", servers(500)[2]}}, ClientID: client, Seq: seq}
 }
 
 func TestSnapshotRestoresTheSameState(t *testing.T) {
@@ -225,6 +238,7 @@ func TestSnapshotRestoresTheSameState(t *testing.T) {
 		join(50, 1, 500),  // a retry of a JOIN that worked
 		join(51, 1, 500),  // a retry of a refused JOIN
 		leave(52, 1, 501), // a retry of a refused LEAVE
+		steal(53, 1),      // a retry of a JOIN refused for its server
 		join(51, 2, 500),  // refused again, as a new request
 		leave(50, 2, 500), // new
 		join(50, 1, 500),  // stale by now
@@ -236,7 +250,7 @@ func TestSnapshotRestoresTheSameState(t *testing.T) {
 		if !r1.Config.Equal(r2.Config) || r1.Duplicate != r2.Duplicate || text(err1) != text(err2) {
 			t.Errorf("%v: the original says %+v, %v; the restored one %+v, %v", cmd, r1, err1, r2, err2)
 		}
-		for _, target := range []error{ErrGroupExists, ErrUnknownGroup, ErrStaleRequest} {
+		for _, target := range []error{ErrGroupExists, ErrServerInUse, ErrUnknownGroup, ErrStaleRequest} {
 			if errors.Is(err1, target) != errors.Is(err2, target) {
 				t.Errorf("%v: errors.Is(%v) differs between %v and %v", cmd, target, err1, err2)
 			}
@@ -262,7 +276,8 @@ func TestHashSeesEveryPart(t *testing.T) {
 		"group 2":              {join(1, 1, 2)},
 		"another client":       {join(2, 1, 1)},
 		"another number":       {join(1, 2, 1)},
-		"other servers":        {{Op: OpJoin, Group: 1, Servers: []string{"x"}, ClientID: 1, Seq: 1}},
+		"groups 1 and 2":       {join(1, 1, 1, 2)},
+		"other servers":        {{Op: OpJoin, Groups: map[GroupID][]string{1: {"x"}}, ClientID: 1, Seq: 1}},
 		"a refused request":    {leave(1, 1, 1)},
 		"refused, other group": {leave(1, 1, 2)},
 		"left again":           {join(1, 1, 1), leave(1, 2, 1)},
@@ -298,10 +313,12 @@ func TestRestoreRejectsBadSnapshots(t *testing.T) {
 		"owner that does not exist": {cat(header, []byte{1}, owners(2), []byte{1}, group1, []byte{0}), "shard 0 is owned by group 2"},
 		"owners without groups":     {cat(header, []byte{1}, owners(1), []byte{0}, []byte{0}), "there are no groups"},
 		"group listed twice":        {cat(header, []byte{1}, owners(1), []byte{2}, group1, group1, []byte{0}), "group 1 is listed twice"},
+		"server in two groups":      {cat(header, []byte{1}, owners(1), []byte{2}, group1, []byte("\x02\x01\x01a"), []byte{0}), `server "a" is listed in two groups, 1 and 2`},
 		"group without servers":     {cat(header, []byte{1}, owners(1), []byte{1}, []byte{1, 0}, []byte{0}), "got 0"},
 		"client 0":                  {cat(header, []byte{0}, []byte{1}, []byte{0, 1, 0, 0}), "client 0"},
 		"sequence number 0":         {cat(header, []byte{0}, []byte{1}, []byte{5, 0, 0, 0}), "sequence number 0"},
 		"client listed twice":       {cat(header, []byte{0}, []byte{2}, []byte{5, 1, 0, 0, 5, 1, 0, 0}), "repeated client 5"},
+		"refusal cut short":         {cat(header, []byte{0}, []byte{1}, []byte{5, 1, 3, 0, 1, 4, 'a'}), "server length 4 is too large"},
 		"unknown outcome":           {cat(header, []byte{0}, []byte{1}, []byte{5, 1, 9, 0}), "unknown outcome 9"},
 		"answer from the future":    {cat(header, []byte{0}, []byte{1}, []byte{5, 1, 0, 1}), "does not exist"},
 		"refusal from the future":   {cat(header, []byte{0}, []byte{1}, []byte{5, 1, 1, 1, 1}), "does not exist"},
