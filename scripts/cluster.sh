@@ -22,6 +22,9 @@ cd "$(dirname "$0")/.."
 DIR=.cluster
 BIN=bin
 NODES=5
+# This cluster is where bin/quorum-cli looks by itself, unless it was told of
+# another one.
+unset QUORUM_SERVERS QUORUM_CONTROLLERS
 
 http_port() { echo $((8080 + $1)); }
 raft_port() { echo $((9080 + $1)); }
