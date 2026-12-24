@@ -29,8 +29,18 @@
 //	go run ./cmd/quorum-sim -controller -seed 7 -check
 //	go run ./cmd/quorum-sim -controller -seed 1 -check -bugs unstable-rebalance
 //
+// With -data-groups N it simulates a whole sharded Quorum: a shard
+// controller and N data groups, each a cluster of its own. The story then
+// says before every line which cluster it is about. It shows how groups join
+// and get their configuration, and how clients find the group that owns a
+// key, or are sent away by one that does not.
+//
+//	go run ./cmd/quorum-sim -data-groups 2 -seed 10 -ops 8
+//	go run ./cmd/quorum-sim -data-groups 3 -seed 7 -check
+//	go run ./cmd/quorum-sim -data-groups 3 -seed 1 -check -bugs serve-unowned
+//
 // -profile picks named settings (story, chaos, leader-churn, check,
-// controller); any other flag overrides one setting. The tests print a
-// quorum-sim command that replays any failing run. The exit status is 1 if
-// the run broke anything.
+// controller, sharded); any other flag overrides one setting. The tests
+// print a quorum-sim command that replays any failing run. The exit status
+// is 1 if the run broke anything.
 package main

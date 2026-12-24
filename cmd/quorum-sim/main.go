@@ -5,8 +5,10 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -60,8 +62,8 @@ func profileNames() string {
 	return strings.Join(names, ", ")
 }
 
-// run simulates one cluster and prints its story, or with -check, a
-// verdict.
+// run simulates one cluster, or a whole sharded Quorum, and prints its
+// story, or with -check, a verdict.
 func run(args []string, stdout, stderr io.Writer) error {
 	cfg, p, opts, err := parseFlags(args, stderr)
 	if errors.Is(err, flag.ErrHelp) {
@@ -70,7 +72,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	s, err := sim.New(cfg)
+	s, err := sim.Start(cfg)
 	if err != nil {
 		return err
 	}
@@ -119,8 +121,11 @@ func parseFlags(args []string, stderr io.Writer) (sim.Config, sim.Profile, optio
 		name = "story"
 		if opts.check {
 			name = "check"
-			if scratch.Controller {
+			switch {
+			case scratch.Controller:
 				name = "controller"
+			case scratch.DataGroups > 0:
+				name = "sharded"
 			}
 		}
 	}
@@ -161,7 +166,7 @@ func parseFlags(args []string, stderr io.Writer) (sim.Config, sim.Profile, optio
 }
 
 // printCheck checks a finished run and prints the verdict.
-func printCheck(w io.Writer, s *sim.Sim, p sim.Profile, opts options) error {
+func printCheck(w io.Writer, s sim.Simulation, p sim.Profile, opts options) error {
 	cfg := s.Config()
 	st := s.Stats()
 	fmt.Fprintf(w, "Checking seed %d with the %s profile (%s), %d ticks.\n", cfg.Seed, p.Name, p.About, opts.ticks)
@@ -170,8 +175,13 @@ func printCheck(w io.Writer, s *sim.Sim, p sim.Profile, opts options) error {
 	}
 	fmt.Fprintf(w, "\nWhat happened: %d elections, %d network partitions, %d crashes (%d of them power cuts),\n",
 		st.Elections, st.Partitions, st.Crashes, st.PowerCuts)
-	fmt.Fprintf(w, "and %d client operations: %d answered, %d given up on (outcome unknown).\n\n",
+	fmt.Fprintf(w, "and %d client operations: %d answered, %d given up on (outcome unknown).\n",
 		st.Ops, st.OpsDone, st.OpsUnknown)
+	if cfg.DataGroups > 0 {
+		fmt.Fprintf(w, "The shard controller made %d configurations, and the data groups refused %d requests\n", st.Configs, st.WrongGroup)
+		fmt.Fprintf(w, "for keys that belong to another group.\n")
+	}
+	fmt.Fprintln(w)
 	if opts.events {
 		fmt.Fprint(w, s.EventLog(), "\n")
 	}
@@ -194,15 +204,25 @@ func printCheck(w io.Writer, s *sim.Sim, p sim.Profile, opts options) error {
 			fmt.Fprintf(w, "  All nodes made the same %d shard configurations, each one evenly spread and with as\n", st.Configs)
 			fmt.Fprintf(w, "  few shards moved as possible.\n")
 		}
+		if cfg.DataGroups > 0 {
+			fmt.Fprintf(w, "  The shard controller's nodes made the same %d configurations, each one evenly spread\n", st.Configs)
+			fmt.Fprintf(w, "  and with as few shards moved as possible.\n")
+			fmt.Fprintf(w, "  Every data group served and stored only the keys of its own shards.\n")
+		}
 	}
 
+	res := s.CheckLinearizable(time.Minute)
 	what, perKey := "the data", ", per key,"
 	how := "(A read returning a value that a finished write had already replaced is one\n  way this happens.)"
-	if cfg.Controller {
+	switch {
+	case cfg.DataGroups > 0 && res.Linearizable:
+		what = "the data and of the shard controller"
+	case cfg.Controller || cfg.DataGroups > 0 && len(res.BadKeys) == 0:
 		what, perKey = "the shard controller", ""
 		how = "(Nodes that disagree on who owns a shard, or a retried join carried out\n  twice, are two ways this happens.)"
+	case cfg.DataGroups > 0:
+		how = "(Two groups that both serve a key, each with data of its own, are one way\n  this happens.)"
 	}
-	res := s.CheckLinearizable(time.Minute)
 	switch {
 	case res.TimedOut:
 		fmt.Fprintf(w, "\nLinearizability (Porcupine): UNKNOWN. The check took too long and gave up;\n")
@@ -234,12 +254,15 @@ func printCheck(w io.Writer, s *sim.Sim, p sim.Profile, opts options) error {
 	}
 
 	if failed {
-		controller := ""
-		if cfg.Controller && !p.Config(cfg.Seed).Controller {
-			controller = " -controller"
+		service, base := "", p.Config(cfg.Seed)
+		if cfg.Controller && !base.Controller {
+			service = " -controller"
+		}
+		if cfg.DataGroups != base.DataGroups {
+			service = fmt.Sprintf(" -data-groups %d", cfg.DataGroups)
 		}
 		fmt.Fprintf(w, "\nRESULT: FAIL (seed %d). Replay: go run ./cmd/quorum-sim -profile %s%s -seed %d -check%s\n",
-			cfg.Seed, p.Name, controller, cfg.Seed, bugsFlag(cfg))
+			cfg.Seed, p.Name, service, cfg.Seed, bugsFlag(cfg))
 		if !opts.events {
 			fmt.Fprintf(w, "Add -events to see everything that happened.\n")
 		}
@@ -258,7 +281,12 @@ func bugsFlag(cfg sim.Config) string {
 }
 
 func printHeader(w io.Writer, cfg sim.Config, p sim.Profile, ticks int) {
-	fmt.Fprintf(w, "Simulating %d Raft nodes for %d ticks with seed %d (%s profile).\n", cfg.Nodes, ticks, cfg.Seed, p.Name)
+	what, where := fmt.Sprintf("%d Raft nodes", cfg.Nodes), ""
+	if cfg.DataGroups > 0 {
+		what = fmt.Sprintf("a shard controller and %d data groups, of %d Raft nodes each,", cfg.DataGroups, cfg.Nodes)
+		where = "in every cluster, "
+	}
+	fmt.Fprintf(w, "Simulating %s for %d ticks with seed %d (%s profile).\n", what, ticks, cfg.Seed, p.Name)
 	fmt.Fprintf(w, "  Clock:    one tick is one step of the fake clock. Each node waits a random %d-%d ticks\n",
 		cfg.ElectionTick, 2*cfg.ElectionTick-1)
 	fmt.Fprintf(w, "            without hearing from a leader before it starts an election.\n")
@@ -279,12 +307,12 @@ func printHeader(w io.Writer, cfg sim.Config, p sim.Profile, ticks int) {
 		faults = append(faults, fmt.Sprintf("each tick a %s chance the network splits", percent(cfg.PartitionRate)))
 	}
 	if len(faults) == 0 {
-		faults = append(faults, "none")
+		faults, where = append(faults, "none"), ""
 	} else {
 		faults = append(faults, fmt.Sprintf("crashed nodes restart after %d-%d ticks, at most %d down at once",
 			cfg.MinDowntime, cfg.MaxDowntime, cfg.MaxDown))
 	}
-	fmt.Fprintf(w, "  Faults:   %s.\n", strings.Join(faults, "; "))
+	fmt.Fprintf(w, "  Faults:   %s%s.\n", where, strings.Join(faults, "; "))
 	switch {
 	case cfg.Clients == 0:
 		fmt.Fprintln(w, "  Clients:  none (add -ops 20 to see client requests replicated).")
@@ -293,8 +321,12 @@ func printHeader(w io.Writer, cfg sim.Config, p sim.Profile, ticks int) {
 		if cfg.Controller {
 			what = "join, leave, query"
 		}
-		fmt.Fprintf(w, "  Clients:  %d clients, %d operations in all (%s), each sent to whoever they think leads.\n",
-			cfg.Clients, cfg.MaxOps, what)
+		who := "whoever they think leads"
+		if cfg.DataGroups > 0 {
+			who = "the group they think owns the key"
+		}
+		fmt.Fprintf(w, "  Clients:  %d clients, %d operations in all (%s), each sent to %s.\n",
+			cfg.Clients, cfg.MaxOps, what, who)
 	default:
 		fmt.Fprintf(w, "  Clients:  %d clients, each starting a new operation with a %s chance per tick.\n", cfg.Clients, percent(cfg.OpRate))
 	}
@@ -312,6 +344,10 @@ func printHeader(w io.Writer, cfg sim.Config, p sim.Profile, ticks int) {
 	if cfg.Controller {
 		fmt.Fprintf(w, "  Service:  the shard controller, with %d shards. Clients add and remove %d different groups.\n", shard.Count, cfg.Groups)
 	}
+	if cfg.DataGroups > 0 {
+		fmt.Fprintf(w, "  Shards:   %d, divided over the groups g1 to g%d. %d admins (a1, ...) add and remove groups, up to g%d.\n",
+			shard.Count, cfg.DataGroups, cfg.Admins, cfg.Groups)
+	}
 	if cfg.Bugs != 0 {
 		fmt.Fprintf(w, "  BUG:      planted bug %s (%s).\n", cfg.Bugs, cfg.Bugs.Describe())
 	}
@@ -325,19 +361,25 @@ func onOff(on bool) string {
 	return "off"
 }
 
-func printSummary(w io.Writer, s *sim.Sim, cfg sim.Config) {
+func printSummary(w io.Writer, s sim.Simulation, cfg sim.Config) {
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Summary")
-	var leaders []string
-	for _, e := range s.Events() {
-		if e.Kind == sim.EvLeader {
-			leaders = append(leaders, fmt.Sprintf("term %d: n%d (tick %d)", e.Term, e.Node, e.Tick))
+	for i, c := range s.Clusters() {
+		var leaders []string
+		for _, e := range c.Events() {
+			if e.Kind == sim.EvLeader {
+				leaders = append(leaders, fmt.Sprintf("term %d: n%d (tick %d)", e.Term, e.Node, e.Tick))
+			}
 		}
+		if len(leaders) == 0 {
+			leaders = append(leaders, "nobody was elected")
+		}
+		title := pick(i == 0, "Leaders:", "")
+		if cfg.DataGroups > 0 {
+			leaders[0] = pick(i == 0, "controller, ", fmt.Sprintf("g%d, ", i)) + leaders[0]
+		}
+		fmt.Fprintf(w, "  %-9s  %s\n", title, strings.Join(leaders, ", "))
 	}
-	if len(leaders) == 0 {
-		leaders = append(leaders, "nobody was elected")
-	}
-	fmt.Fprintf(w, "  Leaders:   %s\n", strings.Join(leaders, ", "))
 	st := s.Stats()
 	fmt.Fprintf(w, "  Elections: %d started, %d crashes (%d power cuts), %d partitions\n",
 		st.Elections, st.Crashes, st.PowerCuts, st.Partitions)
@@ -349,10 +391,18 @@ func printSummary(w io.Writer, s *sim.Sim, cfg sim.Config) {
 	if st.Ops > 0 {
 		fmt.Fprintf(w, "  Clients:   %d operations: %d answered, %d given up on (outcome unknown), %d requests resent\n",
 			st.Ops, st.OpsDone, st.OpsUnknown, st.Retries)
+	}
+	if st.WrongGroup > 0 {
+		fmt.Fprintf(w, "             %d requests reached a group that does not own the key, and were refused\n", st.WrongGroup)
+	}
+	if sharded, ok := s.(*sim.Sharded); ok {
+		printGroups(w, sharded)
+	} else if st.Ops > 0 {
+		one := s.Clusters()[0]
 		if cfg.Controller {
-			fmt.Fprintf(w, "  Shards:    %s\n", finalConfig(s, cfg))
+			fmt.Fprintf(w, "  Shards:    %s\n", finalConfig(one, cfg))
 		} else {
-			fmt.Fprintf(w, "  Data:      %s\n", finalData(s, cfg))
+			fmt.Fprintf(w, "  Data:      %s\n", finalData(one, cfg))
 		}
 	}
 	if v := s.Violations(); len(v) > 0 {
@@ -361,13 +411,56 @@ func printSummary(w io.Writer, s *sim.Sim, cfg sim.Config) {
 		fmt.Fprintln(w, "  Safety:    OK. One leader per term at most, all logs agree wherever they overlap,")
 		fmt.Fprintln(w, "             every leader had every committed entry, and every node applied the same")
 		fmt.Fprintln(w, "             commands in the same order.")
+		if cfg.DataGroups > 0 {
+			fmt.Fprintln(w, "             Every group served and stored only the keys of its own shards.")
+		}
 	}
 	flags := ""
 	if cfg.Controller {
 		flags = "-controller "
 	}
+	if cfg.DataGroups > 0 {
+		flags = fmt.Sprintf("-data-groups %d ", cfg.DataGroups)
+	}
 	fmt.Fprintf(w, "\nThe same seed always tells the same story. Try another one: go run ./cmd/quorum-sim %s-seed %d\n", flags, cfg.Seed+1)
 	fmt.Fprintf(w, "Or check a harsher run for linearizability: go run ./cmd/quorum-sim %s-seed %d -check\n", flags, cfg.Seed)
+}
+
+// printGroups says which configurations a sharded Quorum ended with, and
+// what each group stores.
+func printGroups(w io.Writer, s *sim.Sharded) {
+	configs := s.Configs()
+	if len(configs) <= int(shard.InUse) {
+		fmt.Fprintln(w, "  Shards:    no group ever joined, so nothing could be stored")
+		return
+	}
+	fmt.Fprintf(w, "  Shards:    in use is %v\n", configs[shard.InUse])
+	if newest := configs[len(configs)-1]; newest.Num > shard.InUse {
+		fmt.Fprintf(w, "             the newest is %v; groups stay on %d until data can move\n", newest, shard.InUse)
+	}
+	data := s.Data()
+	for i, id := range slices.Sorted(maps.Keys(data)) {
+		fmt.Fprintf(w, "  %-9s  g%d stores %s\n", pick(i == 0, "Data:", ""), id, listData(data[id]))
+	}
+}
+
+func listData(data map[string]string) string {
+	if len(data) == 0 {
+		return "nothing"
+	}
+	var pairs []string
+	for _, k := range slices.Sorted(maps.Keys(data)) {
+		pairs = append(pairs, fmt.Sprintf("%s=%q", k, data[k]))
+	}
+	return strings.Join(pairs, " ")
+}
+
+// pick returns a if cond is true, else b.
+func pick(cond bool, a, b string) string {
+	if cond {
+		return a
+	}
+	return b
 }
 
 // finalData lists the keys in the store of the running node that has

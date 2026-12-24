@@ -144,6 +144,68 @@ func TestControllerCheck(t *testing.T) {
 	}
 }
 
+func TestShardedStory(t *testing.T) {
+	args := []string{"-data-groups", "2", "-seed", "10", "-ops", "8"}
+	story, err := runSim(t, args...)
+	if err != nil {
+		t.Fatalf("run: %v\n%s", err, story)
+	}
+	for _, want := range []string{
+		"Simulating a shard controller and 2 data groups, of 3 Raft nodes each, for 300 ticks with seed 10 (story profile)",
+		"8 operations in all (put, get, append, delete), each sent to the group they think owns the key",
+		"64, divided over the groups g1 to g2. 2 admins (a1, ...) add and remove groups, up to g3",
+		"in every cluster, the leader crashes every 100 ticks",
+		"goes by configuration 1 ", "  Leaders:   controller, term 1: n", "             g2, term 1: n",
+		"requests reached a group that does not own the key, and were refused",
+		"  Shards:    in use is configuration 1 (shards per group: g1 32, g2 32)", "groups stay on 1 until data can move",
+		"  Data:      g1 stores k", "             g2 stores k", "Every group served and stored only the keys of its own shards",
+		"go run ./cmd/quorum-sim -data-groups 2 -seed 11",
+	} {
+		if !strings.Contains(story, want) {
+			t.Errorf("output has no %q:\n%s", want, story)
+		}
+	}
+	if again, _ := runSim(t, args...); again != story {
+		t.Error("the same seed printed a different story")
+	}
+	short, err := runSim(t, "-data-groups", "2", "-seed", "10", "-ticks", "20")
+	if err != nil || !strings.Contains(short, "no group ever joined") || !strings.Contains(short, "Safety:    OK") {
+		t.Errorf("a run that ends before anything happens: %v\n%s", err, short)
+	}
+}
+
+func TestShardedCheck(t *testing.T) {
+	out, err := runSim(t, "-data-groups", "3", "-seed", "7", "-check")
+	if err != nil {
+		t.Fatalf("-check on correct code: %v\n%s", err, out)
+	}
+	for _, want := range []string{"sharded profile", "the data groups refused ", "The shard controller's nodes made the same",
+		"Every data group served and stored only the keys of its own shards", "one copy of the data and of the shard controller", "RESULT: PASS"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output has no %q:\n%s", want, out)
+		}
+	}
+	// A failing run is explained and can be replayed, whichever way it was
+	// asked for.
+	for _, args := range [][]string{{"-data-groups", "3"}, {"-profile", "sharded"}, {"-profile", "check", "-data-groups", "2"}} {
+		viz := filepath.Join(t.TempDir(), "viz.html")
+		out, err := runSim(t, append(args, "-seed", "1", "-check", "-bugs", "serve-unowned", "-viz", viz)...)
+		if !errors.Is(err, errFail) {
+			t.Fatalf("%v with a planted bug: %v, want a failure\n%s", args, err, out)
+		}
+		for _, want := range []string{"SAFETY VIOLATION (Shard Ownership)", "belongs to g", "Linearizability (Porcupine): FAIL", "Two groups that both serve a key"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("%v: output has no %q:\n%s", args, want, out)
+			}
+		}
+		_, replay, _ := strings.Cut(out, "Replay: go run ./cmd/quorum-sim ")
+		replay, _, _ = strings.Cut(replay, "\n")
+		if again, err := runSim(t, append(strings.Fields(replay), "-viz", viz)...); !errors.Is(err, errFail) || again != out {
+			t.Errorf("the replay command of %v, %q, printed something else (%v)", args, replay, err)
+		}
+	}
+}
+
 func TestFlags(t *testing.T) {
 	if out, err := runSim(t, "-help"); err != nil || !strings.Contains(out, "-profile") {
 		t.Fatalf("-help = %v\n%s", err, out)
