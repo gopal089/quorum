@@ -77,6 +77,35 @@ curl -s localhost:8084/metrics | grep snapshots_total
 scripts/cluster.sh clean
 ```
 
+### Several groups (sharding)
+
+One cluster stores every key on every node. To grow, divide the keys over
+several clusters, called data groups. One more small cluster, the shard
+controller, decides which group stores which keys:
+
+```bash
+scripts/shards.sh start           # a shard controller and two groups, 3 nodes each
+```
+
+```bash
+scripts/shards.sh cli put color blue     # goes to the group that owns the key
+scripts/shards.sh cli get color
+scripts/shards.sh cli query              # which group owns which of the 64 shards
+scripts/shards.sh fill 200
+scripts/shards.sh status                 # about half of the keys in each group
+curl -i 127.0.0.1:8711/kv/color          # group 1: "wrong group: shard 41 belongs to group 2"
+scripts/shards.sh kill-leader g2         # also c (the controller) and g1
+scripts/shards.sh cli get color          # still there
+scripts/shards.sh clean
+```
+
+**Limit: data cannot move between groups yet.** So the groups of the first
+`join` store everything, for good. You can add and remove groups after that,
+and `query` shows the result, but all groups and clients stay on the first
+configuration. Otherwise a shard's new owner would answer from an empty
+store, and data would seem lost. Name all your groups in one `join` (the
+script does), and keep a group running even after it has left.
+
 ### With Docker
 
 ```bash
@@ -104,6 +133,10 @@ docker compose -f deploy/docker-compose.yml down -v         # stop and delete th
   even a power cut, never makes it break a promise.
 - Clients tag requests with a client ID and sequence number. A retried
   request is applied at most once.
+- With several data groups, each key belongs to one of 64 shards, and each
+  shard to one group. A group refuses keys of other groups' shards ("wrong
+  group"), so a client with an old list cannot read or write in the wrong
+  place: it reads the list again and retries.
 - The Raft and key-value logic (`raft/`, `replica/`) is pure: no network,
   disk or clock inside. So a deterministic simulator can run the very same
   code with simulated clients, through partitions, crashes and power cuts.
@@ -120,6 +153,8 @@ make race                                                # every test, with the 
 go run ./cmd/quorum-sim -seed 7 -check                   # one simulated run, fully checked: PASS
 go run ./cmd/quorum-sim -seed 133 -check -bugs stale-read # a planted bug that Porcupine catches: FAIL
 go run ./cmd/quorum-sim -controller -seed 31 -ops 14      # the story of a run of the shard controller
+go run ./cmd/quorum-sim -data-groups 2 -seed 10 -ops 8    # ... and of a shard controller with two data groups
+go run ./cmd/quorum-sim -data-groups 3 -seed 7 -check     # four clusters under crashes and partitions: PASS
 go test -v -run PlantedBugs ./sim                        # each planted bug is caught
 make sim-seeds SEEDS=10000                               # 10,000 seeds per profile
 ```
@@ -136,8 +171,9 @@ A failing run prints its seed and the command that replays it exactly.
 | `kv/` | Key-value map and exactly-once client sessions |
 | `replica/` | Pure core that replicates a state machine with Raft; shared by the server and the simulator |
 | `shard/` | Which group owns which keys: the shard controller's state machine and its rebalancing |
-| `server/` | Runs one node: the Raft loop and the HTTP API |
-| `client/` | Go client library |
+| `group/` | The state machine of a data group: a key-value store that serves only the shards it owns |
+| `server/` | Runs one node (key-value store, shard controller or data group): the Raft loop and the HTTP API |
+| `client/` | Go client library: for one cluster, for a shard controller, and for a sharded Quorum |
 | `sim/` | Deterministic simulator (fake network, disks, clock and clients; one seed) |
 | `checker/` | Linearizability checks with Porcupine |
 | `demo/` | Browser demo: a static page around the simulator, compiled to WebAssembly |
@@ -149,7 +185,7 @@ A failing run prints its seed and the command that replays it exactly.
 | `internal/demo/` | The browser demo's cluster and controls, in plain Go |
 | `cmd/quorum-wasm/` | The bridge between that Go code and JavaScript |
 | `cmd/quorum-sim/` | Runs a simulated cluster: prints its story, or checks it (`-check`) |
-| `scripts/` | `cluster.sh`: a local five-node cluster |
+| `scripts/` | `cluster.sh`: a local five-node cluster; `shards.sh`: a local shard controller and two data groups |
 | `deploy/` | Dockerfile and docker-compose |
 | `docs/` | Documentation, including `LEARN.md` |
 

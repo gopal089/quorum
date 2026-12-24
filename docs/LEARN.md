@@ -2483,3 +2483,302 @@ go test -v -run 'ShardController|PlantedBugs' ./sim
 
 The first command is the run from the table. The third one fails on purpose:
 it's planted bug (g).
+
+## 9. Sharding, part 2: several groups
+
+### What we built
+
+- **Data groups.** Several Raft clusters now share the keys. Each group stores
+  only the shards it owns. Asked for any other key, it answers **"wrong
+  group"**.
+- **A shard controller you can start.** The program from part 1 now runs on
+  real servers, with `quorum-cli join`, `leave` and `query`.
+- **A client that finds its way.** It looks up which group owns a key, asks
+  that group, and looks again if the answer is "wrong group".
+- **Several groups in one Join,** and a check that no server is in two groups.
+- **A script** that starts a controller and two groups on one computer.
+- **A simulator for the whole thing,** with four clusters at once, a new rule
+  to watch, and planted bug (h).
+
+One thing is still missing, and it's a big one: data can't move from one group
+to another. More on that below.
+
+### The parts
+
+```
+                    ┌──────────────────────┐
+  who owns what?    │   shard controller   │    what is mine?
+ ┌─────────────────►│  configuration 1:    │◄──────────────────┐
+ │                  │  shards  0-31 → g1   │                   │
+ │                  │  shards 32-63 → g2   │                   │
+ │                  └──────────────────────┘                   │
+client                                                         │
+ ├── "dog"   is in shard 61, so ask ──►  group 2  (3 nodes) ───┤
+ └── "fruit" is in shard 23, so ask ──►  group 1  (3 nodes) ───┘
+```
+
+That's nine nodes in three clusters. Each cluster elects its own leader and
+keeps its own log. Group 1 knows nothing about group 2's keys, and doesn't
+need to.
+
+It's all one program, `quorum-server`, with three jobs:
+
+| Start it with | It is |
+|---|---|
+| nothing special | one cluster that stores everything, exactly as before |
+| `-controller` | a node of the shard controller |
+| `-group 2 -controllers http://...` | a node of data group 2 |
+
+The three only differ in *what* they replicate. The loop around it (disk,
+network, clock, elections) is the same Go code for all of them. Go's
+**generics** make that possible: `node[C, R]` is a node for commands of any
+type `C` with answers of any type `R`.
+
+### "Wrong group"
+
+Why does a group have to check at all, if clients look up the right one? A
+client can be wrong. Its list may be old, or it may have a bug.
+
+Imagine that group 1 doesn't check, and somebody asks it for "dog", which
+group 2 has. Group 1 looks into its own store and says "no such key". That
+sounds like a normal answer, and it's a lie. A write is even worse: group 1
+would say "saved", and nobody who asks the right group will ever see it.
+
+So the group says no:
+
+```
+$ curl -i 127.0.0.1:8711/kv/color
+HTTP/1.1 421 Misdirected Request
+Quorum-Wrong-Group: 1
+
+wrong group: shard 41 belongs to group 2 in configuration 1
+```
+
+The number in the header says which configuration the group goes by. The
+client then reads the configuration again, and sends the *same* request, with
+the same request number, to the group it finds there.
+
+### How a group learns what it owns
+
+A new group knows nothing, so it refuses everything. Its leader asks the shard
+controller ten times a second: is there a configuration yet? Once there is, it
+doesn't just start to serve. It first puts the configuration **into the
+group's own log**, like a write.
+
+Why the log? All nodes of a group must agree on every single request: carry it
+out, or refuse it? If each node learned the configuration at some moment of
+its own, one node could carry out a write that another one refused, and their
+data would differ. The log gives them one order for everything:
+
+```
+entry 1   (a new leader's empty entry)
+entry 2   put color blue      refused: no configuration yet
+entry 3   configuration 1     from here on, shards 32-63 are ours
+entry 4   put color blue      carried out
+```
+
+That's why the check comes when an entry's turn has come, and not only when
+the request arrives.
+
+A nice extra: the configuration is now saved in the group's log and
+snapshots. The group doesn't need the controller any more, and keeps working
+when the whole controller is down.
+
+### A refusal must leave no trace
+
+Entry 2 and entry 4 above are the *same request*, sent twice. This really
+happens. Here it is in the simulator (you can repeat it, see the end):
+
+```
+tick   36  g2       n2 COMMITS entry 2: c1's put(k0, "1.1;"). ...
+tick   37  g2       client c1 gets its answer: put(k0, "1.1;") → refused, wrong
+                    group: this group has no configuration yet, so it owns no shards
+tick   46  g1       client c1 sends put(k0, "1.1;") (request #1) to n1
+tick   51  g2       n2 goes by configuration 1 (...) from now on: g2 serves 32 shards
+tick   58  g1       client c1 gets its answer: put(k0, "1.1;") → refused, wrong
+                    group: shard 63 belongs to group 2 in configuration 1
+tick   65  g2       client c1 sends put(k0, "1.1;") (request #1) to n2
+tick   90  g2       n2 COMMITS entry 4: c1's put(k0, "1.1;"). ...
+tick   92  g2       client c1 gets its answer: put(k0, "1.1;") → ok
+```
+
+Remember how a store recognises a retry: it keeps the number of each client's
+latest request. In tick 37 it must *not* do that. If g2 noted "I have seen
+request 1 of c1", it would think in tick 90 that this is only a retry, and
+skip it. The client would hear "ok", and the write would be gone. We tried
+that on purpose, and it broke more than half of all simulated runs.
+
+In part 1 it was the other way round: the controller *must* remember its
+refusals. The difference is what a refusal means. "The group already exists" is
+the final answer to that request. "Wrong group" says: I haven't dealt with
+this, ask somebody else.
+
+**One counter for all groups.** The client numbers its requests 1, 2, 3, ...
+no matter which group they go to. Group 1 may see 1, 2 and 5, and group 2 sees
+3 and 4. That's fine. The rule only needs numbers that go up.
+
+### The big limit: everybody stays on the first configuration
+
+Say g1 and g2 have been storing data for a week. Now g3 joins. The controller
+makes configuration 2, and gives g3 a third of the shards. What happens if
+everybody uses it right away?
+
+```
+configuration 1:   shard 61 → g2      "dog" is in g2's store
+configuration 2:   shard 61 → g3      g3's store is empty: "no such key"
+```
+
+The data isn't lost, it's still at g2. But nobody asks g2 any more, so it
+*looks* lost. Before g3 may take over, g2 has to hand over its data. That is
+part 3.
+
+Until then there is one simple rule: **every group and every client stays on
+the first configuration that has groups.** That's always number 1. In the code
+it's one constant, `shard.InUse`, with this explanation next to it.
+
+What that means for you:
+
+- **The groups of the first Join store everything, for good.** So name all of
+  them in one Join.
+- You can still add and remove groups. The controller makes configurations 2,
+  3, 4 ..., and `query` shows them. But a group that joins later gets nothing
+  to do.
+- **A group that has left still has its data. Keep it running.** `quorum-cli`
+  reminds you.
+- If the first Join was a mistake, there is no way back, except stopping
+  everything, deleting the data of the controller *and* the groups, and
+  starting again. That's why `quorum-cli join` first asks the nodes which
+  group they are in, and refuses if you mixed them up.
+
+### Why one Join must take several groups
+
+With one group per Join, the first configuration would have a single group. It
+would own all 64 shards, and with the rule above, every other group would
+never get any. So now a Join can name several:
+
+```bash
+quorum-cli join 1=http://...,http://...,http://... 2=http://...,http://...,http://...
+```
+
+It's all or nothing. If one of the groups can't be added, none is.
+
+### One server, one group
+
+A Join is refused if a server is listed twice, or already belongs to another
+group. That is almost always a copy-and-paste mistake, and a nasty one:
+requests for group 2 would arrive at a node of group 1.
+
+To compare addresses, the controller first writes them all in one way:
+`HTTP://Host:8711/` and `http://host:8711` are the same server. It can't see
+everything, though. `localhost` and `127.0.0.1` are the same computer, but two
+different names, and it takes them for two servers.
+
+### How it's tested
+
+**On real servers.** One test starts nine programs, a controller and two
+groups. While three clients write to both groups, it kills the leader of each
+of the three clusters with SIGKILL, and adds a third group that doesn't even
+run. At the end every write that was answered "ok" must be there exactly once,
+in the right group.
+
+**In the simulator.** Four clusters run together: a controller and three
+groups, each with its own crashes, power cuts and network splits. Two admins
+add and remove groups all the time. Five clients read and write.
+
+The clients have a deliberate flaw. Half of the time they take the *newest*
+configuration instead of number 1. A correct client would hardly ever ask the
+wrong group, so the check would almost never be needed, and a test that never
+needs it proves nothing. With these clients it's needed about ten times per
+run.
+
+The referee has a new rule, **Shard Ownership**: every group must go by the
+real configuration 1, and may only answer for, and store, keys of its own
+shards. And Porcupine looks at the answers of *all* groups together: do they
+fit one single copy of the data?
+
+| Seeds | Crashes (power cuts) | Partitions | "Wrong group" answers | Repeated requests in the logs | Operations checked | Violations |
+|---|---|---|---|---|---|---|
+| 1,000 (every push) | 22,350 (2,884) | 29,621 | 10,396 | 9,435 | 116,235 | 0 |
+| 20,000 (one run on a laptop) | 445,979 (57,293) | 592,406 | 206,372 | 186,433 | 2,329,413 | 0 |
+
+**Planted bug (h), serve-unowned.** A group skips the check and serves
+whatever it is asked for. The first seed catches it:
+
+```
+tick  152  g1  SAFETY VIOLATION (Shard Ownership): n2 of g1 stores k0, but
+               shard 63 belongs to g3 in configuration 1
+```
+
+Is that rule only about tidiness? No. Without the referee, the clients' answers
+alone give the bug away in 37 of 40 runs, because data really seems to get
+lost.
+
+**More bugs, just to be sure.** As in part 1, we broke the code in other ways,
+ran 1,000 seeds, and threw the changes away again:
+
+| The mistake | Seeds that failed | Caught by |
+|---|---|---|
+| a "wrong group" answer is remembered as the client's latest request | 588 | Porcupine |
+| writes are checked only when they arrive, not when their turn comes | 56 | the referee, 35 also by Porcupine |
+| a group serves everything until it has a configuration | 44 | the referee, 28 also by Porcupine |
+| reads are checked only when they arrive | 13 | the referee, 4 also by Porcupine |
+| a snapshot leaves out the configuration | 1,000 | the referee: nodes disagree |
+| a group is off by one when it works out a key's shard | 341 | the referee |
+
+The smaller numbers are the interesting ones. These mistakes only matter if a
+request arrives in the short moment before a group has its configuration.
+That's hard to hit by hand, and easy to miss in a normal test.
+
+**The old behaviour.** We ran the tests of release v1.0 against the new code,
+replaced the nodes of a running v1.0 cluster one by one with new ones while
+writing to it, and let a script click through the browser demo. The simulator
+prints exactly the same as before for 1,320 runs with a single cluster.
+
+### Two small finds along the way
+
+- **The Mac was faster.** The script first put group 2 on port 8021. One node
+  didn't start: macOS itself listens there, for an old helper program for file
+  transfers (`ftp-proxy`). Now the ports are 8701 to 8723. And if a node stops
+  right after the start, the script says so and shows you why.
+- **"key not found" was a value.** For a missing key, the Go client returned
+  "not found", which is right, and next to it the text of the error page as
+  the value. Now there's no value.
+
+### What isn't there yet
+
+- **Moving data** (part 3). The big limit above goes away with it.
+- **Operations on several keys at once.** Two keys can be in two groups, and
+  no group can do something for both of them.
+- **Bigger shares for bigger machines.** Every group gets equally many shards.
+
+### Try it
+
+```bash
+scripts/shards.sh start
+scripts/shards.sh cli put color blue
+scripts/shards.sh cli query
+scripts/shards.sh fill 200
+scripts/shards.sh status
+curl -i 127.0.0.1:8711/kv/color
+scripts/shards.sh kill-leader g2
+scripts/shards.sh cli get color
+scripts/shards.sh cli join 3=http://127.0.0.1:8731
+scripts/shards.sh cli get color
+scripts/shards.sh clean
+```
+
+"color" is in shard 41, which belongs to group 2. So the `curl` line asks the
+wrong group on purpose. The `join` adds a group that isn't running. Nothing
+breaks, because everybody stays on configuration 1.
+
+In the simulator:
+
+```bash
+go run ./cmd/quorum-sim -data-groups 2 -seed 10 -ops 8
+go run ./cmd/quorum-sim -data-groups 3 -seed 7 -check
+go run ./cmd/quorum-sim -data-groups 3 -seed 1 -check -bugs serve-unowned
+go test -v -run 'Sharded|PlantedBugs|Unowned' ./sim
+```
+
+The first command is the run with the refused request from above. The third
+one fails on purpose: it's planted bug (h).
