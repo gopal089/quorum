@@ -47,8 +47,8 @@ func TestOperations(t *testing.T) {
 		if err := c.Delete(ctx, key); err != nil {
 			t.Fatalf("Delete(%q): %v", key, err)
 		}
-		if _, found, err := c.Get(ctx, key); err != nil || found {
-			t.Fatalf("Get(%q) after Delete: found=%v err=%v", key, found, err)
+		if v, found, err := c.Get(ctx, key); err != nil || found || v != nil {
+			t.Fatalf("Get(%q) after Delete = %q, %v, %v", key, v, found, err)
 		}
 	}
 }

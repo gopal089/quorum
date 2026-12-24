@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"maps"
 	"math/rand/v2"
@@ -48,10 +49,15 @@ type node[C, R any] struct {
 	nextTicket     replica.Ticket
 	lastLeadership leadership
 
-	// changed, if set, is called by the loop whenever the replicated state
-	// may have changed, and once before it starts. It may read the state,
-	// which belongs to the loop. An error stops the node.
-	changed func() error
+	// What makes one kind of server different from another, set before start.
+	//
+	// replicates says what the state is, for the help text of a metric.
+	// changed, if set, is called by the loop whenever the state may have
+	// changed; it may read the state, which belongs to the loop, and an
+	// error stops the node. ownMetrics, if set, adds to the metrics page.
+	replicates string
+	changed    func() error
+	ownMetrics func(io.Writer)
 
 	status  atomic.Pointer[raft.Status] // published by the loop for readers
 	metrics metrics
@@ -150,6 +156,8 @@ func newNode[C, R any](cfg Config, build func(replica.Config) (*replica.Machine[
 		stopc:     make(chan struct{}),
 		done:      make(chan struct{}),
 		waiting:   make(map[replica.Ticket]*proposal[C, R]),
+
+		replicates: "key-value store",
 	}
 	if len(cfg.Peers) > 1 {
 		t, err := transport.New(transport.Config{
@@ -184,6 +192,14 @@ func newNode[C, R any](cfg Config, build func(replica.Config) (*replica.Machine[
 // start starts the node's loop.
 func (n *node[C, R]) start() { go n.run() }
 
+// abandon closes a node that was never started.
+func (n *node[C, R]) abandon() {
+	if n.transport != nil {
+		n.transport.Close()
+	}
+	n.storage.Close()
+}
+
 // run is the node's loop. It is the only goroutine that touches the
 // machine. Each turn it handles one event (a tick, a message from another
 // node, or a client request), then any further events that are already
@@ -197,9 +213,6 @@ func (n *node[C, R]) run() {
 	defer close(n.done)
 	ticker := time.NewTicker(n.cfg.TickInterval)
 	defer ticker.Stop()
-	if !n.stateChanged() {
-		return
-	}
 	for {
 		select {
 		case <-ticker.C:
@@ -229,10 +242,13 @@ func (n *node[C, R]) run() {
 			n.fail(err)
 			return
 		}
-		n.afterReady()
-		if (len(out.Applied) > 0 || !out.Installed.IsEmpty()) && !n.stateChanged() {
-			return
+		if n.changed != nil && (len(out.Applied) > 0 || !out.Installed.IsEmpty()) {
+			if err := n.changed(); err != nil {
+				n.fail(err)
+				return
+			}
 		}
+		n.afterReady()
 	}
 }
 
@@ -241,19 +257,6 @@ func (n *node[C, R]) fail(err error) {
 	n.log.Error("raft node stopped: it is not safe to continue", "err", err)
 	n.err = err
 	n.failWaiting(fmt.Errorf("server: node stopped: %w", err))
-}
-
-// stateChanged calls the changed hook, and reports whether the node may go
-// on.
-func (n *node[C, R]) stateChanged() bool {
-	if n.changed == nil {
-		return true
-	}
-	if err := n.changed(); err != nil {
-		n.fail(err)
-		return false
-	}
-	return true
 }
 
 // drain handles events that are already waiting, without blocking.

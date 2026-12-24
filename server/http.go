@@ -29,6 +29,10 @@ const (
 	// HeaderDuplicate is "true" when the request had already been applied
 	// and the saved result was returned.
 	HeaderDuplicate = "Quorum-Duplicate"
+	// HeaderWrongGroup is on the answer of a data group that does not own
+	// the key's shard. Its value is the number of the configuration that the
+	// group serves by, or 0 if it has none yet.
+	HeaderWrongGroup = "Quorum-Wrong-Group"
 )
 
 // Handler returns the client API:
@@ -235,6 +239,14 @@ type NodeStatus struct {
 	Sessions      int                   `json:"sessions"`
 	StateHash     string                `json:"state_hash"`
 	Peers         map[string]PeerStatus `json:"peers,omitempty"`
+
+	// Group is the ID of a data group's node, and Shards how many shards the
+	// group owns. Config is the number of the configuration it serves by or,
+	// for a node of the shard controller, of the newest one it has made. An
+	// unsharded node has none of these.
+	Group  uint64 `json:"group,omitempty"`
+	Shards int    `json:"shards,omitempty"`
+	Config uint64 `json:"config,omitempty"`
 }
 
 // PeerStatus is this node's view of one other node.

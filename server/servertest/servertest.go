@@ -1,7 +1,8 @@
 // Package servertest starts real Quorum clusters inside a test process, for
 // testing code that talks to a cluster, such as the client library and the
-// CLI. Each node is a real server.Server with its own Raft log on disk,
-// talking gRPC to the others and HTTP to clients on localhost.
+// CLI. Each node is a real server.Server (or, in a sharded Quorum, a
+// server.Controller or server.Group) with its own Raft log on disk, talking
+// gRPC to the others and HTTP to clients on localhost.
 package servertest
 
 import (
@@ -16,9 +17,20 @@ import (
 	"github.com/gopal089/quorum/server"
 )
 
+// Node is a running node of any kind: a *server.Server, *server.Controller
+// or *server.Group.
+type Node interface {
+	Handler() http.Handler
+	Status() server.NodeStatus
+	Done() <-chan struct{}
+	Err() error
+	Close() error
+}
+
 // Cluster is a running test cluster.
 type Cluster struct {
 	t     testing.TB
+	open  func(server.Config) (Node, error)
 	nodes []*node // nodes[i] has ID i+1
 	peers map[uint64]string
 	urls  map[uint64]string
@@ -28,7 +40,7 @@ type node struct {
 	id                 uint64
 	dir                string
 	raftAddr, httpAddr string
-	srv                *server.Server
+	srv                Node
 	httpSrv            *http.Server
 }
 
@@ -36,7 +48,18 @@ type node struct {
 // ticks are 5 ms, so elections take tens of milliseconds.
 func Start(t testing.TB, n int) *Cluster {
 	t.Helper()
-	c := &Cluster{t: t, peers: make(map[uint64]string), urls: make(map[uint64]string)}
+	return start(t, n, func(cfg server.Config) (Node, error) { return server.Open(cfg) })
+}
+
+// StartController is Start for a shard controller.
+func StartController(t testing.TB, n int) *Cluster {
+	t.Helper()
+	return start(t, n, func(cfg server.Config) (Node, error) { return server.OpenController(cfg) })
+}
+
+func start(t testing.TB, n int, open func(server.Config) (Node, error)) *Cluster {
+	t.Helper()
+	c := &Cluster{t: t, open: open, peers: make(map[uint64]string), urls: make(map[uint64]string)}
 	root := t.TempDir()
 	for id := uint64(1); id <= uint64(n); id++ {
 		nd := &node{id: id, dir: filepath.Join(root, fmt.Sprintf("n%d", id)), raftAddr: freeAddr(t), httpAddr: freeAddr(t)}
@@ -77,8 +100,11 @@ func (c *Cluster) URLs() []string {
 // URL returns node id's client URL.
 func (c *Cluster) URL(id uint64) string { return c.urls[id] }
 
-// Server returns node id's server, or nil while it is stopped.
-func (c *Cluster) Server(id uint64) *server.Server { return c.nodes[id-1].srv }
+// Node returns node id, or nil while it is stopped.
+func (c *Cluster) Node(id uint64) Node { return c.nodes[id-1].srv }
+
+// Dir returns node id's data directory.
+func (c *Cluster) Dir(id uint64) string { return c.nodes[id-1].dir }
 
 // StartNode starts (or restarts) node id from its data directory.
 func (c *Cluster) StartNode(id uint64) {
@@ -95,7 +121,7 @@ func (c *Cluster) StartNode(id uint64) {
 		}
 		cfg.Peers, cfg.RaftListener = c.peers, l
 	}
-	srv, err := server.Open(cfg)
+	srv, err := c.open(cfg)
 	if err != nil {
 		c.t.Fatalf("start n%d: %v", id, err)
 	}
