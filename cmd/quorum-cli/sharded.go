@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"github.com/gopal089/quorum/client"
 	"github.com/gopal089/quorum/shard"
@@ -37,19 +38,23 @@ func runSharded(ctx context.Context, opts client.Options, cmd string, args []str
 		return fmt.Errorf("find the groups: %w", err)
 	}
 	for _, id := range slices.Sorted(maps.Keys(st.Groups)) {
-		fmt.Fprintf(stdout, "\ngroup %d: %s\n", id, role(st.InUse, id))
+		fmt.Fprintf(stdout, "\ngroup %d: %s\n", id, role(st, id))
 		printStatus(stdout, st.Groups[id], "KEYS", keys)
 	}
 	fmt.Fprintf(stdout, "\n%s\n", inUse(st.Newest))
 	return nil
 }
 
-// role says what a group does in the configuration in use.
-func role(inUse shard.Config, id shard.GroupID) string {
-	if _, ok := inUse.Groups[id]; !ok {
+// role says what a group does.
+func role(st client.ShardedStatus, id shard.GroupID) string {
+	if _, ok := st.InUse.Groups[id]; !ok {
 		return "serves nothing, because it joined later than the first groups"
 	}
-	return fmt.Sprintf("serves %d of the %d shards", inUse.Owned()[id], shard.Count)
+	serves := fmt.Sprintf("serves %d of the %d shards", st.InUse.Owned()[id], shard.Count)
+	if _, ok := st.Newest.Groups[id]; !ok {
+		serves += ", although it has left: its data cannot move yet"
+	}
+	return serves
 }
 
 // inUse says what it means that newest is the newest configuration.
@@ -79,6 +84,9 @@ func runController(ctx context.Context, opts client.Options, cmd string, args []
 		if err != nil {
 			return err
 		}
+		if err := checkNodes(ctx, groups); err != nil {
+			return err
+		}
 		if cfg, err = c.Join(ctx, groups); err != nil {
 			return err
 		}
@@ -90,6 +98,12 @@ func runController(ctx context.Context, opts client.Options, cmd string, args []
 		if cfg, err = c.Leave(ctx, id); err != nil {
 			return err
 		}
+		printConfig(stdout, cfg)
+		fmt.Fprintln(stdout, inUse(cfg))
+		if used, err := c.Query(ctx, shard.InUse); err == nil && len(used.Groups[id]) > 0 {
+			fmt.Fprintf(stdout, "So keep the nodes of group %d running: they still store its %d shards.\n", id, used.Owned()[id])
+		}
+		return nil
 	default: // query
 		num := shard.Latest
 		if len(args) > 0 {
@@ -128,6 +142,31 @@ func parseGroups(args []string) (map[shard.GroupID][]string, error) {
 		groups[id] = strings.Split(servers, ",")
 	}
 	return groups, nil
+}
+
+// checkNodes asks the nodes that are about to join which group they are part
+// of. It returns an error if one of them names another group than it is
+// listed under. The shard controller does not notice such a mix-up, and
+// after the first join it could not be put right any more: the groups in it
+// are the ones that store everything. Nodes that do not answer are fine:
+// they may be started later.
+func checkNodes(ctx context.Context, groups map[shard.GroupID][]string) error {
+	for _, id := range slices.Sorted(maps.Keys(groups)) {
+		c, err := client.New(client.Options{Servers: groups[id], AttemptTimeout: time.Second})
+		if err != nil {
+			return err
+		}
+		for _, st := range c.Status(ctx) {
+			switch {
+			case st.Err != nil || st.Group == uint64(id):
+			case st.Group == 0:
+				return fmt.Errorf("%s is not a node of a data group: start it with -group %d", st.URL, id)
+			default:
+				return fmt.Errorf("%s is a node of group %d, not of group %d", st.URL, st.Group, id)
+			}
+		}
+	}
+	return nil
 }
 
 func parseGroupID(s string) (shard.GroupID, error) {

@@ -65,14 +65,39 @@ func TestShardedCommands(t *testing.T) {
 		}
 	}
 
-	check(fmt.Sprintf("configuration 3\nGROUP SHARDS WHICH NODES\n2 32 0-10,32-52 %s\n3 32 11-31,53-63 http://127.0.0.1:1 http://127.0.0.1:2\n"+later, urls(2), 3), "leave", "1")
+	check(fmt.Sprintf("configuration 3\nGROUP SHARDS WHICH NODES\n2 32 0-10,32-52 %s\n3 32 11-31,53-63 http://127.0.0.1:1 http://127.0.0.1:2\n"+later+
+		"So keep the nodes of group 1 running: they still store its 32 shards.\n", urls(2), 3), "leave", "1")
 	check("blue and green\n", "get", "color")
+	if out, err := shardedCLI(t, controllers, "status"); err != nil || !strings.Contains(out, "\ngroup 1: serves 32 of the 64 shards, although it has left") {
+		t.Errorf("status after group 1 left: %v\n%s", err, out)
+	}
+	check(fmt.Sprintf("configuration 4\nGROUP SHARDS WHICH NODES\n2 64 0-63 %s\n"+later, urls(2), 4), "leave", "3") // it never stored anything
+}
+
+// TestJoinChecksTheNodes mixes up the nodes of a join. The shard controller
+// would believe it, and then the mistake could not be put right.
+func TestJoinChecksTheNodes(t *testing.T) {
+	q := servertest.StartSharded(t, 1, 1, 2)
+	plain := servertest.Start(t, 1)
+	controllers := q.Controller.URL(1)
+	for _, tc := range []struct{ args, want string }{
+		{"1=" + q.Groups[2].URL(1) + " 2=" + q.Groups[1].URL(1), q.Groups[2].URL(1) + " is a node of group 2, not of group 1"},
+		{"1=" + q.Groups[1].URL(1) + " 2=" + plain.URL(1), plain.URL(1) + " is not a node of a data group"},
+		{"1=" + q.Groups[1].URL(1) + "," + controllers, controllers + " is not a node of a data group"},
+	} {
+		if out, err := shardedCLI(t, controllers, append([]string{"join"}, strings.Fields(tc.args)...)...); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("join %s = %q, %v; want %q", tc.args, out, err, tc.want)
+		}
+	}
+	if out, err := shardedCLI(t, controllers, "query"); err != nil || !strings.HasPrefix(out, "configuration 0\n") {
+		t.Errorf("a join that was refused left %q, %v", out, err)
+	}
 }
 
 func TestShardedErrors(t *testing.T) {
 	ctl := servertest.StartController(t, 1)
 	controllers := ctl.URL(1)
-	if out, err := shardedCLI(t, controllers, "join", "1=http://a:1"); err != nil {
+	if out, err := shardedCLI(t, controllers, "join", "1=http://127.0.0.1:1"); err != nil {
 		t.Fatalf("join: %q, %v", out, err)
 	}
 	for _, tc := range []struct {
@@ -84,9 +109,9 @@ func TestShardedErrors(t *testing.T) {
 		{[]string{"join", "0=http://a:1"}, "is not a group ID"},
 		{[]string{"join", "2=http://b:1", "2=http://c:1"}, "listed twice"},
 		{[]string{"join", "2=b:1"}, "not an http(s) URL"},
-		{[]string{"join", "2=http://b:1", "3=http://b:1"}, "two groups"},
-		{[]string{"join", "2=http://a:1"}, "http://a:1 is in group 1"},
-		{[]string{"join", "1=http://b:1"}, "already exists"},
+		{[]string{"join", "2=http://127.0.0.1:2", "3=http://127.0.0.1:2"}, "two groups"},
+		{[]string{"join", "2=http://127.0.0.1:1"}, "http://127.0.0.1:1 is in group 1"},
+		{[]string{"join", "1=http://127.0.0.1:2"}, "already exists"},
 		{[]string{"leave", "2"}, "no such group"},
 		{[]string{"leave", "two"}, "is not a group ID"},
 		{[]string{"query", "2"}, "no such configuration"},
