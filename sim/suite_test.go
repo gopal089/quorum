@@ -467,6 +467,7 @@ func TestShardedQuorum(t *testing.T) {
 // groups in the sharded profile. A run that was caught must also go the same
 // way again, or its seed would be of no use.
 func TestPlantedBugsAreCaught(t *testing.T) {
+	t.Parallel()
 	const maxSeeds = 300
 	dir, err := failureDir()
 	if err != nil {
@@ -481,6 +482,7 @@ func TestPlantedBugsAreCaught(t *testing.T) {
 			suite = []string{"sharded"}
 		}
 		t.Run(b.String(), func(t *testing.T) {
+			t.Parallel()
 			for seed := int64(1); seed <= maxSeeds; seed++ {
 				for _, name := range suite {
 					p, _ := ProfileByName(name)

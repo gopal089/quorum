@@ -54,6 +54,7 @@ const electionBound = 200
 // TestLiveness crashes the leader again and again and checks that the
 // remaining majority always elects a new leader within electionBound ticks.
 func TestLiveness(t *testing.T) {
+	t.Parallel()
 	seeds := 300
 	if testing.Short() {
 		seeds = 50
@@ -110,6 +111,7 @@ const convergeBound = 400
 // and checks that all five nodes end up with the same log, fully committed
 // and applied, and the same key-value data.
 func TestConvergesAfterChaosStops(t *testing.T) {
+	t.Parallel()
 	seeds := 300
 	if testing.Short() {
 		seeds = 50
@@ -140,6 +142,7 @@ func TestConvergesAfterChaosStops(t *testing.T) {
 // operations while it is down, restarts it, and checks that it receives and
 // applies all of them.
 func TestCrashedNodeCatchesUp(t *testing.T) {
+	t.Parallel()
 	const ops, bound = 200, 300
 	slowest := 0
 	for seed := int64(1); seed <= 20; seed++ {
@@ -177,6 +180,7 @@ func TestCrashedNodeCatchesUp(t *testing.T) {
 
 // TestSameSeedSameRun runs each seed twice and expects identical histories.
 func TestSameSeedSameRun(t *testing.T) {
+	t.Parallel()
 	histories := func(s Simulation) string {
 		out := fmt.Sprint(s.Stats())
 		if sharded, ok := s.(*Sharded); ok {
@@ -546,6 +550,7 @@ func TestIsolatedLeaderStepsDown(t *testing.T) {
 // messages are lost and nodes crash, and checks on every tick that no
 // node's log, saved or in memory, grows past what snapshots allow.
 func TestLogStaysBoundedInSim(t *testing.T) {
+	t.Parallel()
 	const every, keep = 20, 10
 	for seed := int64(1); seed <= 5; seed++ {
 		s := mustNew(t, Config{Seed: seed, Clients: 5, OpRate: 1, DropRate: 0.05, CrashRate: 0.005,
@@ -587,6 +592,7 @@ func TestLogStaysBoundedInSim(t *testing.T) {
 // converges, and the clients' history is linearizable. The first 100 seeds
 // run the key-value store, the rest the shard controller.
 func TestPowerCutsWhileSnapshotting(t *testing.T) {
+	t.Parallel()
 	cuts := 0
 	for seed := int64(1); seed <= 140; seed++ {
 		s := mustNew(t, Config{Seed: seed, Clients: 3, OpRate: 1, DropRate: 0.05, CrashRate: 0.01,

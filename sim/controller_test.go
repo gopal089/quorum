@@ -38,6 +38,7 @@ func TestControllerStory(t *testing.T) {
 // contain what Config.MaxJoin is for: JOINs of two and three groups, and
 // JOINs refused because another group has one of their servers.
 func TestJoinsOfSeveralGroups(t *testing.T) {
+	t.Parallel()
 	found := make(map[string]int)
 	for seed := int64(1); seed <= 20; seed++ {
 		s := mustNew(t, ControllerConfig(seed))
@@ -62,6 +63,7 @@ func TestJoinsOfSeveralGroups(t *testing.T) {
 // TestControllersConverge stops the chaos after 300 ticks and expects every
 // node to end up with the same configurations and the same session table.
 func TestControllersConverge(t *testing.T) {
+	t.Parallel()
 	configs := uint64(0)
 	for seed := int64(1); seed <= 150; seed++ {
 		cfg := ControllerConfig(seed)
@@ -102,6 +104,7 @@ func newestConfig(t *testing.T, s *Sim, id uint64) shard.Config {
 // back it needs the leader's snapshot, and must then have every single
 // configuration, the ones it slept through included.
 func TestCrashedControllerCatchesUp(t *testing.T) {
+	t.Parallel()
 	for seed := int64(1); seed <= 20; seed++ {
 		s := mustNew(t, Config{Seed: seed, Controller: true, DropRate: 0.05, Clients: 3, OpRate: 1, MaxOps: 200, SnapshotEvery: 10, KeepEntries: 5})
 		if !s.RunUntil(func() bool { return s.Stats().Configs >= 3 }, 1000) {
@@ -143,6 +146,7 @@ func TestCrashedControllerCatchesUp(t *testing.T) {
 // where a QUERY becomes a log entry instead of being answered with
 // ReadIndex. The answers must be just as good.
 func TestQueriesThroughTheLog(t *testing.T) {
+	t.Parallel()
 	logged := 0
 	for seed := int64(1); seed <= 60; seed++ {
 		cfg := ControllerConfig(seed)

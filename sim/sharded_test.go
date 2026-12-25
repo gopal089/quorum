@@ -63,6 +63,7 @@ func TestShardedStory(t *testing.T) {
 // must get its answer, every group must go by the configuration in use, even
 // when there are newer ones, and every key must be where it belongs.
 func TestShardedConverges(t *testing.T) {
+	t.Parallel()
 	const seeds, bound = 150, 600
 	newer, keys, slowest := 0, 0, 0
 	for seed := int64(1); seed <= seeds; seed++ {
@@ -116,6 +117,7 @@ func TestShardedConverges(t *testing.T) {
 // leader right after it has made a configuration and handed it out, before
 // any other node has made it (seed 135 is such a run).
 func TestShardedPowerCuts(t *testing.T) {
+	t.Parallel()
 	cuts := 0
 	for seed := int64(101); seed <= 180; seed++ {
 		cfg := ShardedConfig(seed)
@@ -140,6 +142,7 @@ func TestShardedPowerCuts(t *testing.T) {
 // itself, but the harm is real too: the group answers from a store of its
 // own, so data seems lost, and the clients' history alone gives it away.
 func TestUnownedShardsLoseData(t *testing.T) {
+	t.Parallel()
 	const seeds = 40
 	noticed := 0
 	for seed := int64(1); seed <= seeds; seed++ {
