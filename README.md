@@ -123,9 +123,10 @@ scripts/shards.sh show-move
 What you can rely on:
 
 - **Never do two groups serve the same shard.** The old owner stops before the
-  new one starts. In between, the shard is away for a moment: on a laptop about
-  0.06 seconds with little data in it, and 0.2 seconds with 1 MB. All other
-  shards keep working.
+  new one starts. In between, the shard is away for a moment. We measured the
+  slowest read of each shard that moved, with all nodes on one laptop: typically
+  0.06 seconds with little data in it (at most 0.1), and 0.2 seconds with 1 MB
+  (at most 0.7). All other shards keep working.
 - **Nothing is lost, and nothing is done twice.** A shard moves with all of its
   keys, and with what recognises retried requests. The old owner deletes its
   copy only after the new one has saved it on a majority of its nodes.
@@ -137,8 +138,13 @@ What you can rely on:
 
 What to know before you use it: a new group must be running before it joins
 (`quorum-cli join` checks that), because the next change has to wait until
-every shard has moved. The last group cannot leave. And every group gets an
-equal share, however big its machines are.
+every shard has moved. The last group cannot leave. Every group gets an equal
+share, however big its machines are. And no operation can cover several keys.
+
+One known weakness is not only about sharding: reads slow down writes, and the
+other way round. Every read makes the leader send again all log entries that are
+still on their way to its followers. The answers stay correct, but the bigger
+the values and the more clients, the slower it gets.
 
 ### With Docker
 
@@ -207,7 +213,7 @@ A failing run prints its seed and the command that replays it exactly.
 | Path | Purpose |
 |------|---------|
 | `raft/` | Pure Raft logic: no network, disk or clock inside |
-| `storage/` | Write-ahead log, Raft persistence, and (later) snapshots |
+| `storage/` | Write-ahead log, Raft persistence and snapshots |
 | `transport/` | gRPC between nodes |
 | `kv/` | Key-value map and exactly-once client sessions |
 | `replica/` | Pure core that replicates a state machine with Raft; shared by the server and the simulator |
@@ -222,7 +228,7 @@ A failing run prints its seed and the command that replays it exactly.
 | `proto/` | Protobuf definitions and generated gRPC code |
 | `cmd/quorum-server/` | Server binary |
 | `cmd/quorum-cli/` | Command-line client |
-| `cmd/quorum-bench/` | Benchmark tool |
+| `cmd/quorum-bench/` | Benchmark tool: a placeholder, not written yet |
 | `internal/demo/` | The browser demo's cluster and controls, in plain Go |
 | `cmd/quorum-wasm/` | The bridge between that Go code and JavaScript |
 | `cmd/quorum-sim/` | Runs a simulated cluster: prints its story, or checks it (`-check`) |
