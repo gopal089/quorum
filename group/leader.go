@@ -16,8 +16,10 @@ import (
 // group that has left can come back, on new servers with empty disks. Then
 // it must not go through its predecessor's life again, and take over shards
 // that were its own back then. After that, the group asks for the next
-// configuration again and again, and each time it has finished one, it says
-// so.
+// configuration again and again. Each time it has finished one, it first says
+// so. So the controller's records are never more than one configuration
+// behind, and it can tell clients where a group is that does not answer them
+// (see shard.Finder).
 //
 // The zero value is ready to use. It keeps nothing that would have to
 // survive a crash: the next leader of the group starts with a new one.

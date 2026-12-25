@@ -207,9 +207,9 @@ type member struct {
 }
 
 // follow lets a group go to the next configuration, if there is one and it
-// has finished with the last one.
+// has finished with the last one, and has said so.
 func (w *world) follow(id GroupID, m *member) {
-	if len(m.in)+len(m.out) != 0 || m.at+1 >= uint64(len(w.r.configs)) {
+	if len(m.in)+len(m.out) != 0 || w.r.finished[id] < m.at || m.at+1 >= uint64(len(w.r.configs)) {
 		return
 	}
 	old, cfg := w.r.configs[m.at], w.r.configs[m.at+1]
@@ -262,6 +262,30 @@ func (w *world) stop(id GroupID) {
 		}
 	}
 	delete(w.members, id)
+}
+
+// serves reports whether a group answers for shard s.
+func (w *world) serves(id GroupID, s int) bool {
+	m := w.members[id]
+	if m == nil || !m.has[s] {
+		return false
+	}
+	to, leaves := m.out[s]
+	if !leaves {
+		return true
+	}
+	next := w.members[to] // it may have the shard already, although the old owner does not know
+	return next == nil || next.at < m.at || slices.Contains(next.in, s)
+}
+
+// at returns the configuration that a group names when it refuses a request
+// for shard s.
+func (w *world) at(id GroupID, s int) uint64 {
+	m := w.members[id]
+	if slices.Contains(m.in, s) {
+		return m.at - 1
+	}
+	return m.at
 }
 
 // settled reports whether every group has finished the newest configuration
