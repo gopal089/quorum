@@ -135,7 +135,8 @@ type Config struct {
 	// time; default 60, so that a shard with a few keys takes several pieces.
 	PieceSize int
 	// MovesAtOnce is how many shards a group hands over to another one at the
-	// same time; default 4.
+	// same time; default 4. Real servers do it one after the other. More of
+	// them at once is harder, so that is what gets tested.
 	MovesAtOnce int
 
 	// Bugs switches on planted bugs in every node, for tests that check the

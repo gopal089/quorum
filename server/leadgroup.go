@@ -7,18 +7,12 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/gopal089/quorum/client"
 	"github.com/gopal089/quorum/group"
 	"github.com/gopal089/quorum/shard"
 )
-
-// movesAtOnce is how many shards a group hands over to another one at the
-// same time. Nobody serves these shards for the moment it takes to send
-// them, so this should not be many. All others keep working.
-const movesAtOnce = 4
 
 // leadGroup runs for as long as the node does. While the node is the leader
 // of its group, it does what a leader has to do on top of answering
@@ -46,11 +40,16 @@ func (g *Group) leadGroup(ctx context.Context) {
 			if err == nil {
 				more, err = g.follow(ctx, follower)
 			}
-			if problem := fmt.Sprint(err); err != nil && ctx.Err() == nil && problem != said {
-				said = problem // once is enough: this goes on until it works
-				g.log.Info("cannot follow the shard controller right now; trying again until it works", "err", err)
-			} else if err == nil {
+			switch problem := fmt.Sprint(err); {
+			case err == nil:
 				said = ""
+			case problem == said || ctx.Err() != nil: // once is enough: this goes on until it works
+			case errors.Is(err, errNotReady):
+				said = problem
+				g.log.Info("waiting until other groups are ready to take their shards", "for", err)
+			default:
+				said = problem
+				g.log.Warn("cannot go on with moving shards right now; trying again until it works", "err", err)
 			}
 		}
 		if more {
@@ -93,79 +92,71 @@ func (g *Group) follow(ctx context.Context, f *group.Follower) (more bool, err e
 }
 
 // errNotReady means that another group has not reached the configuration yet
-// that gives it a shard.
-var errNotReady = errors.New("it is still at an earlier configuration")
+// that gives it a shard. That is nothing unusual: groups do not all go to a
+// configuration at the same moment.
+var errNotReady = errors.New("still at an earlier configuration")
 
 // handOverAll tries to hand over every shard that has to go to another
-// group. It returns an error if that did not work for some of them.
+// group. It returns an error if that did not work for some of them, which
+// wraps errNotReady if that is the only reason.
 func (g *Group) handOverAll(ctx context.Context, peers map[string]*client.Peer) error {
 	moves := make(map[shard.GroupID][]group.Move)
 	for _, m := range g.view.Load().Moves {
 		moves[m.To] = append(moves[m.To], m)
 	}
 	var (
-		wg   sync.WaitGroup
-		mu   sync.Mutex
-		errs []string
+		wg     sync.WaitGroup
+		mu     sync.Mutex
+		failed []error
 	)
+	fail := func(to shard.GroupID, err error) {
+		mu.Lock()
+		defer mu.Unlock()
+		failed = append(failed, fmt.Errorf("group %d: %w", to, err))
+	}
 	for to, moves := range moves {
 		servers := strings.Join(moves[0].Servers, " ")
 		if peers[servers] == nil {
 			peer, err := client.NewPeer(client.Options{Servers: moves[0].Servers, Timeout: DefaultRequestTimeout, AttemptTimeout: DefaultRequestTimeout / 2})
 			if err != nil {
-				return fmt.Errorf("group %d: %w", to, err)
+				fail(to, err)
+				continue
 			}
 			peers[servers] = peer
 		}
 		peer := peers[servers]
 		wg.Go(func() {
 			if err := g.handOverTo(ctx, peer, moves); err != nil {
-				mu.Lock()
-				defer mu.Unlock()
-				errs = append(errs, fmt.Sprintf("group %d: %v", to, err))
+				fail(to, err)
 			}
 		})
 	}
 	wg.Wait()
-	if len(errs) == 0 {
-		return nil
+	// What went wrong is more interesting than who is only late.
+	if wrong := slices.DeleteFunc(slices.Clone(failed), func(err error) bool { return errors.Is(err, errNotReady) }); len(wrong) > 0 {
+		failed = wrong
 	}
-	slices.Sort(errs)
-	return fmt.Errorf("hand over shards to %s", strings.Join(errs, "; to "))
+	slices.SortFunc(failed, func(a, b error) int { return strings.Compare(a.Error(), b.Error()) })
+	return errors.Join(failed...)
 }
 
-// handOverTo hands over shards to one group, a few at a time. After an error
-// it stops, since the next shards would not fare any better.
+// handOverTo hands over shards to one group, one after the other. Nobody
+// serves a shard while it is on its way, and several at once would only slow
+// each other down. The others keep working until it is their turn. After an
+// error it stops, since the next shards would not fare any better.
 func (g *Group) handOverTo(ctx context.Context, peer *client.Peer, moves []group.Move) error {
-	var (
-		wg      sync.WaitGroup
-		next    atomic.Int64
-		reached atomic.Uint64 // the configuration that the other group is at, as far as it has said
-		failed  atomic.Pointer[error]
-	)
-	for range min(movesAtOnce, len(moves)) {
-		wg.Go(func() {
-			for failed.Load() == nil {
-				i := int(next.Add(1)) - 1
-				if i >= len(moves) {
-					return
-				}
-				if err := g.handOver(ctx, peer, moves[i], &reached); err != nil {
-					failed.CompareAndSwap(nil, &err)
-				}
-			}
-		})
-	}
-	wg.Wait()
-	if err := failed.Load(); err != nil {
-		return *err
+	var reached uint64 // the configuration that the other group is at, as far as it has said
+	for _, m := range moves {
+		if err := g.handOver(ctx, peer, m, &reached); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
 // handOver hands over one shard. It returns nil once the shard has moved.
-func (g *Group) handOver(ctx context.Context, peer *client.Peer, m group.Move, reached *atomic.Uint64) error {
-	h := group.Handover{Reached: reached.Load()}
+func (g *Group) handOver(ctx context.Context, peer *client.Peer, m group.Move, reached *uint64) error {
+	h := group.Handover{Reached: *reached}
 	for {
 		send, propose := h.Next(m, g.pieceSize)
 		switch {
@@ -190,9 +181,9 @@ func (g *Group) handOver(ctx context.Context, peer *client.Peer, m group.Move, r
 			if !h.Ready(m) {
 				return errNotReady
 			}
-			reached.Store(max(reached.Load(), r.Config))
+			*reached = max(*reached, r.Config)
 		default:
-			return fmt.Errorf("it says that it has shard %d already, but this group still serves it", m.Shard)
+			return fmt.Errorf("claims to have shard %d already, but this group still serves it", m.Shard)
 		}
 	}
 }
