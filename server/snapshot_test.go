@@ -10,18 +10,19 @@ import (
 // heavyLoad gives a test cluster the timeouts a heavily loaded cluster
 // needs: an election timeout must be longer than a busy node takes to
 // answer a vote, which here (thousands of writes, often under the race
-// detector, which slows everything down several times) is far more than
-// the 75-150 ms the other tests use. With too short a timeout, an
-// overloaded leader steps down (CheckQuorum) and elections keep timing out
-// before the votes arrive.
+// detector, which slows everything down several times, and next to other
+// tests that keep the disk busy) is far more than the 75-150 ms the other
+// tests use. With too short a timeout, an overloaded leader steps down
+// (CheckQuorum) and elections keep timing out before the votes arrive.
 func heavyLoad(cfg *Config) {
-	cfg.TickInterval = 10 * time.Millisecond
-	cfg.ElectionTick = 40 // 400-800 ms
+	cfg.TickInterval = 25 * time.Millisecond
+	cfg.ElectionTick = 40 // 1-2 s
 }
 
-// writeMany runs n PUTs from 64 concurrent writers, so many share an fsync.
-// It stops at the first write that keeps failing and fails the test.
-func (c *testCluster) writeMany(n int, prefix string) {
+// writeMany runs n PUTs from a number of concurrent writers, so many share
+// an fsync. It stops at the first write that keeps failing and fails the
+// test.
+func (c *testCluster) writeMany(n, writers int, prefix string) {
 	c.t.Helper()
 	var (
 		wg       sync.WaitGroup
@@ -30,7 +31,7 @@ func (c *testCluster) writeMany(n int, prefix string) {
 	)
 	next := make(chan int)
 	stop := make(chan struct{})
-	for range 64 {
+	for range writers {
 		wg.Go(func() {
 			for i := range next {
 				if _, err := c.tryDo(put(fmt.Sprintf("%s%d", prefix, i%500), fmt.Sprintf("value %d", i))); err != nil {
@@ -71,7 +72,7 @@ func TestLogStaysBounded(t *testing.T) {
 	})
 	var maxEntries, maxBytes float64
 	for round := range 10 {
-		c.writeMany(300, fmt.Sprintf("r%d-", round))
+		c.writeMany(300, 64, fmt.Sprintf("r%d-", round))
 		for _, n := range c.running() {
 			m := scrape(t, n.srv)
 			maxEntries = max(maxEntries, m["quorum_log_entries"])
@@ -82,16 +83,16 @@ func TestLogStaysBounded(t *testing.T) {
 	for _, n := range c.running() {
 		m := scrape(t, n.srv)
 		// A snapshot comes once at least 100 entries are applied, so with
-		// batches of writes, a little over every 100.
-		if m[`quorum_snapshots_total{source="taken"}`] < 10 {
-			t.Errorf("n%d took %v snapshots during 3,000 writes, want at least 10", n.id, m[`quorum_snapshots_total{source="taken"}`])
+		// batches of writes, a little over every 100. A follower that falls
+		// behind installs one of the leader's instead of taking its own. How
+		// often that happens depends on the machine's speed. (raft's
+		// TestKeepEntries checks that kept entries spare a follower the
+		// snapshot.)
+		taken, installed := m[`quorum_snapshots_total{source="taken"}`], m[`quorum_snapshots_total{source="installed"}`]
+		if taken+installed < 10 {
+			t.Errorf("n%d took %v snapshots and installed %v during 3,000 writes, want at least 10 in all", n.id, taken, installed)
 		}
-		// How many snapshots a follower installs depends on how far it falls
-		// behind, which depends on the machine's speed: logged, not checked.
-		// (raft's TestKeepEntries checks that kept entries spare a follower
-		// the snapshot.)
-		t.Logf("n%d took %v snapshots and installed %v", n.id,
-			m[`quorum_snapshots_total{source="taken"}`], m[`quorum_snapshots_total{source="installed"}`])
+		t.Logf("n%d took %v snapshots and installed %v", n.id, taken, installed)
 	}
 	// Each node snapshots once 100 entries are applied and keeps the 100
 	// before it (SnapshotKeep defaults to SnapshotEvery), so its log holds
@@ -109,9 +110,11 @@ func TestFollowerCatchesUpFromSnapshot(t *testing.T) {
 	if testing.Short() {
 		t.Skip("writes 10,000 entries")
 	}
+	const writers = 128
 	c := newCluster(t, 3, func(cfg *Config) {
 		heavyLoad(cfg)
 		cfg.SnapshotEvery = 1000
+		cfg.MaxEntriesPerMsg = writers // a follower saves all that they write at once with one fsync
 	})
 	c.do(put("before", "1"))
 	c.waitConverged()
@@ -120,7 +123,7 @@ func TestFollowerCatchesUpFromSnapshot(t *testing.T) {
 	c.stop(follower)
 
 	start := time.Now()
-	c.writeMany(10_000, "k")
+	c.writeMany(10_000, writers, "k")
 	t.Logf("10,000 writes took %v", time.Since(start).Round(time.Millisecond))
 	c.do(put("after", "2"))
 

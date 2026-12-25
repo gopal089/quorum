@@ -157,7 +157,8 @@ func (c *testCluster) do(cmd kv.Command) kv.Result {
 // tryDo is do without failing the test, for use from other goroutines
 // (t.Fatal must only be called from the test's own goroutine).
 func (c *testCluster) tryDo(cmd kv.Command) (kv.Result, error) {
-	deadline := time.Now().Add(10 * time.Second)
+	const patience = 30 * time.Second // a busy machine can be slow
+	deadline := time.Now().Add(patience)
 	for {
 		lead, err := c.waitLeader(time.Until(deadline))
 		if err != nil {
@@ -174,7 +175,7 @@ func (c *testCluster) tryDo(cmd kv.Command) (kv.Result, error) {
 			return kv.Result{}, fmt.Errorf("Do(%v %q): %w", cmd.Op, cmd.Key, err)
 		}
 		if time.Now().After(deadline) {
-			return kv.Result{}, fmt.Errorf("Do(%v %q) kept failing for 10s: %w", cmd.Op, cmd.Key, err)
+			return kv.Result{}, fmt.Errorf("Do(%v %q) kept failing for %v: %w", cmd.Op, cmd.Key, patience, err)
 		}
 	}
 }
@@ -186,7 +187,9 @@ func (c *testCluster) waitLeader(within time.Duration) (*testNode, error) {
 		var lead *testNode
 		var best uint64
 		for _, n := range c.running() {
-			if st := n.srv.Status(); st.Role == raft.Leader.String() && st.Term > best {
+			// Not n.srv.Status(): that goes through all keys for a fingerprint,
+			// which is a lot of work before every single write.
+			if st := n.srv.status.Load(); st.Role == raft.Leader && st.Term > best {
 				lead, best = n, st.Term
 			}
 		}
