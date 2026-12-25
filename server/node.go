@@ -228,6 +228,11 @@ func (n *node[C, R]) run() {
 		}
 		n.drain()
 		out, err := n.machine.HandleReady(n.persister, n.sender)
+		if err == nil && n.changed != nil && (len(out.Applied) > 0 || !out.Installed.IsEmpty()) {
+			// Before anybody gets an answer, so that whoever has asked for a
+			// change sees it.
+			err = n.changed()
+		}
 		n.answer(out.Responses)
 		if !out.Taken.IsEmpty() {
 			n.metrics.snapshotsTaken.Add(1)
@@ -241,12 +246,6 @@ func (n *node[C, R]) run() {
 		if err != nil {
 			n.fail(err)
 			return
-		}
-		if n.changed != nil && (len(out.Applied) > 0 || !out.Installed.IsEmpty()) {
-			if err := n.changed(); err != nil {
-				n.fail(err)
-				return
-			}
 		}
 		n.afterReady()
 	}

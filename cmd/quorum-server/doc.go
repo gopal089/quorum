@@ -36,7 +36,9 @@
 // has the same API as above, but answers "421 wrong group" for a key that
 // another group stores. quorum-cli and the client library know where to go.
 //
-// Data cannot move from one group to another yet. So the groups that are
-// added first, with one "quorum-cli join", are the ones that store
-// everything; groups added later get nothing to do.
+// When a group joins or leaves, shards of the keys move from one group to
+// another, while clients go on reading and writing. The groups do that among
+// themselves: their leaders ask the shard controller for new configurations
+// all the time. A group that leaves has to keep running until "quorum-cli
+// leave" or "quorum-cli status" says that it is safe to shut it down.
 package main

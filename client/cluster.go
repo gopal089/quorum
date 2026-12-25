@@ -53,8 +53,14 @@ type reply struct {
 func (r reply) message() string { return strings.TrimSpace(string(r.body)) }
 
 // wrongGroup reports whether a data group refused the request because it
-// does not own the key's shard.
+// does not serve the key's shard. goBy is then the number of the
+// configuration to go by for this shard, 0 if the group does not know any.
 func (r reply) wrongGroup() bool { return r.header.Get(headerWrongGroup) != "" }
+
+func (r reply) goBy() uint64 {
+	num, _ := strconv.ParseUint(r.header.Get(headerWrongGroup), 10, 64)
+	return num
+}
 
 func (r reply) err() error { return &StatusError{Code: r.status, Message: r.message()} }
 
@@ -83,18 +89,42 @@ func getResult(r reply, err error) (value []byte, found bool, _ error) {
 // do sends req until a node gives a final answer, good or bad, or ctx ends.
 // While there is no leader, or nobody answers, it keeps trying.
 func (c *cluster) do(ctx context.Context, req request) (reply, error) {
+	return c.try(ctx, req, 0)
+}
+
+// doOrGone is do for a cluster that may have been shut down for good. It
+// gives up after the given time, or as soon as none of the nodes can be
+// reached.
+func (c *cluster) doOrGone(ctx context.Context, req request, patience time.Duration) (reply, error) {
+	ctx, cancel := context.WithTimeout(ctx, patience)
+	defer cancel()
+	return c.try(ctx, req, len(c.servers))
+}
+
+// try is do, but if maxDead is not 0, it gives up after that many nodes in a
+// row could not be reached.
+func (c *cluster) try(ctx context.Context, req request, maxDead int) (reply, error) {
 	var lastErr error
 	var wait backoff
-	redirects := 0
+	redirects, dead := 0, 0
 	for attempt := 1; ; attempt++ {
 		target := c.target()
 		r, err := c.attempt(ctx, target, req)
+		if dead++; err == nil {
+			dead = 0
+		}
 		switch {
 		case err != nil:
 			lastErr = err
 			c.forget(target)
+			if dead == maxDead {
+				return reply{}, fmt.Errorf("quorum: %s: none of the nodes can be reached: %w", req.what, err)
+			}
 		case r.wrongGroup():
-			return r, nil // final, though not necessarily from the leader
+			// It may come from a leader that has been replaced without knowing it,
+			// so the next request had better ask around again.
+			c.forget(target)
+			return r, nil
 		case r.status == http.StatusTemporaryRedirect || r.status == http.StatusMisdirectedRequest:
 			lastErr = fmt.Errorf("%s is not the leader", target)
 			if leader := baseURL(r.header.Get("Location")); leader != "" && redirects < 5 {

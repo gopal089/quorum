@@ -9,7 +9,10 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -95,12 +98,12 @@ func TestShardedOperations(t *testing.T) {
 		if err != nil {
 			return err.Error()
 		}
-		if !st.InUse.Equal(cfg) || !st.Newest.Equal(cfg) || len(st.Controller) != 3 || len(st.Groups) != 2 {
+		if !st.Newest.Equal(cfg) || len(st.Controller) != 3 || len(st.Groups) != 2 {
 			return fmt.Sprintf("Status = %+v", st)
 		}
-		for id, nodes := range st.Groups {
+		for id, g := range st.Groups {
 			leaders := 0
-			for _, n := range nodes {
+			for _, n := range g.Nodes {
 				if n.Err != nil || n.Group != uint64(id) || n.Shards != 32 || n.Config != 1 || n.Keys != owned[id] || n.Keys == 0 {
 					return fmt.Sprintf("group %d should hold %d keys: %+v", id, owned[id], n)
 				}
@@ -108,8 +111,8 @@ func TestShardedOperations(t *testing.T) {
 					leaders++
 				}
 			}
-			if len(nodes) != 3 || leaders != 1 {
-				return fmt.Sprintf("group %d has %d nodes and %d leaders", id, len(nodes), leaders)
+			if len(g.Nodes) != 3 || leaders != 1 || g.Finished != 1 || g.Left != 0 {
+				return fmt.Sprintf("group %d has %d leaders: %+v", id, leaders, g)
 			}
 		}
 		return ""
@@ -126,7 +129,7 @@ func TestShardedWaitsForTheFirstGroups(t *testing.T) {
 	if err := hasty.Put(ctx, "color", []byte("red")); err == nil || !strings.Contains(err.Error(), "no group has joined yet") {
 		t.Fatalf("Put without any group: %v", err)
 	}
-	if st, err := hasty.Status(ctx); err != nil || st.Newest.Num != 0 || st.InUse.Num != 0 || len(st.Groups) != 0 || st.Controller[0].Err != nil {
+	if st, err := hasty.Status(ctx); err != nil || st.Newest.Num != 0 || len(st.Groups) != 0 || st.Controller[0].Err != nil {
 		t.Fatalf("Status without any group: %+v, %v", st, err)
 	}
 
@@ -145,101 +148,198 @@ func TestShardedWaitsForTheFirstGroups(t *testing.T) {
 	}
 }
 
-// fakeController answers every GET /configs/... with the next of its
-// configurations, and keeps answering with the last one.
-type fakeController struct {
-	mu      sync.Mutex
-	configs []shard.Config
-	asked   int
+// countingController passes requests on to a shard controller and counts
+// them. If wrong is set, it answers with these owners whenever it is asked
+// for a configuration.
+type countingController struct {
+	http.Handler
+	wrong *shard.Config
+	asked atomic.Int32
 }
 
-func (f *fakeController) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if want := fmt.Sprintf("/configs/%d", shard.InUse); r.Method != http.MethodGet || r.URL.Path != want {
-		http.Error(w, "this test expects only GET "+want, http.StatusBadRequest)
+func newCountingController(t *testing.T, target string) *countingController {
+	t.Helper()
+	u, err := url.Parse(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &countingController{Handler: httputil.NewSingleHostReverseProxy(u)}
+}
+
+func (c *countingController) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	c.asked.Add(1)
+	if name, ok := strings.CutPrefix(r.URL.Path, "/configs/"); ok && c.wrong != nil {
+		cfg := *c.wrong
+		if num, err := strconv.ParseUint(name, 10, 64); err == nil {
+			cfg.Num = num
+		}
+		json.NewEncoder(w).Encode(cfg)
 		return
 	}
-	cfg := f.configs[min(f.asked, len(f.configs)-1)]
-	f.asked++
-	json.NewEncoder(w).Encode(cfg)
+	c.Handler.ServeHTTP(w, r)
 }
 
-// TestShardedRefreshesOnWrongGroup gives the client a configuration that
-// sends it to the wrong group, twice, and then the right one.
-func TestShardedRefreshesOnWrongGroup(t *testing.T) {
-	q, cfg := startSharded(t, 3, 1, 2)
-	swapped := cfg.Clone()
-	for i, g := range swapped.Shards {
-		swapped.Shards[i] = 3 - g
+// change adds or removes groups and waits until all shards have moved.
+func change(t *testing.T, q *servertest.Sharded, join map[shard.GroupID][]string, leave ...shard.GroupID) shard.Config {
+	t.Helper()
+	ctl := newController(t, client.Options{Servers: q.Controller.URLs()})
+	var cfg shard.Config
+	var err error
+	if join != nil {
+		cfg, err = ctl.Join(ctx, join)
 	}
-	ready := newSharded(t, client.Options{Servers: q.Controller.URLs()})
-	for i := range 20 { // from now on, no group refuses its own keys
-		if err := ready.Put(ctx, fmt.Sprintf("k%d", i), nil); err != nil {
-			t.Fatal(err)
+	for _, id := range leave {
+		if err == nil {
+			cfg, err = ctl.Leave(ctx, id)
 		}
 	}
-	fake := &fakeController{configs: []shard.Config{swapped, swapped, cfg}}
-	front := httptest.NewServer(fake)
-	defer front.Close()
-	s := newSharded(t, client.Options{Servers: []string{front.URL}})
-	if err := s.Append(ctx, "color", []byte("blue;")); err != nil {
-		t.Fatalf("Append: %v", err)
+	if err != nil {
+		t.Fatal(err)
 	}
-	asked := fake.asked
-	if asked < 3 {
-		t.Errorf("the client read the configuration %d times, want 3", asked)
-	}
-	for i := range 20 { // the good configuration is kept
-		if err := s.Append(ctx, fmt.Sprintf("k%d", i), []byte("v")); err != nil {
-			t.Fatal(err)
+	eventually(t, func() string {
+		groups, err := ctl.Groups(ctx)
+		if err != nil {
+			return err.Error()
 		}
+		for id := range cfg.Groups {
+			if groups[id].Finished < cfg.Num {
+				return fmt.Sprintf("group %d has only finished configuration %d, not %d", id, groups[id].Finished, cfg.Num)
+			}
+		}
+		return ""
+	})
+	return cfg
+}
+
+// TestShardedFollowsTheShards moves shards away from under a client that has
+// read the configuration before. It finds them again, and asks the shard
+// controller only when it has to.
+func TestShardedFollowsTheShards(t *testing.T) {
+	q := servertest.StartSharded(t, 1, 1, 2, 3)
+	change(t, q, q.Join(1, 2))
+	front := newCountingController(t, q.Controller.URL(1))
+	srv := httptest.NewServer(front)
+	defer srv.Close()
+	s := newSharded(t, client.Options{Servers: []string{srv.URL}})
+	const keys = 40
+	round := func(n int) (asked int32) {
+		t.Helper()
+		before := front.asked.Load()
+		for i := range keys {
+			key := fmt.Sprintf("k%d", i)
+			if err := s.Append(ctx, key, []byte("x")); err != nil {
+				t.Fatalf("Append(%s): %v", key, err)
+			}
+			if v, _, err := s.Get(ctx, key); err != nil || string(v) != strings.Repeat("x", n) {
+				t.Fatalf("Get(%s) = %q, %v; want %d times x", key, v, err, n)
+			}
+		}
+		return front.asked.Load() - before
 	}
-	if fake.asked != asked {
-		t.Errorf("the client read the configuration %d times more, although it was good", fake.asked-asked)
+	round(1)
+	if n := round(2); n != 0 {
+		t.Errorf("the client asked the shard controller %d times, although nothing had changed", n)
 	}
-	if v, _, err := ready.Get(ctx, "color"); err != nil || string(v) != "blue;" {
-		t.Fatalf("color = %q, %v", v, err)
+	change(t, q, q.Join(3))
+	if n := round(3); n == 0 || n > 3 {
+		t.Errorf("after one change, the client asked the shard controller %d times", n)
+	}
+	change(t, q, nil, 1)
+	q.Groups[1].StopNode(1) // it has nothing left, and does not even answer any more
+	if n := round(4); n == 0 || n > 10 {
+		t.Errorf("after a group was shut down, the client asked the shard controller %d times", n)
+	}
+	if n := round(5); n != 0 {
+		t.Errorf("the client asked the shard controller %d times more", n)
 	}
 
-	// If the configuration never gets better, the client gives up.
-	stuck := httptest.NewServer(&fakeController{configs: []shard.Config{swapped}})
-	defer stuck.Close()
-	s = newSharded(t, client.Options{Servers: []string{stuck.URL}, Timeout: 300 * time.Millisecond})
-	if err := s.Put(ctx, "color", nil); err == nil || !strings.Contains(err.Error(), "wrong group: shard") {
+	// If the controller always names the other group, the client gives up.
+	wrong, err := newController(t, client.Options{Servers: q.Controller.URLs()}).Query(ctx, shard.Latest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, id := range wrong.Shards {
+		wrong.Shards[i] = 5 - id
+	}
+	front.wrong = &wrong
+	lost := newSharded(t, client.Options{Servers: []string{srv.URL}, Timeout: 300 * time.Millisecond})
+	if err := lost.Put(ctx, "color", nil); err == nil || !strings.Contains(err.Error(), "wrong group: shard") {
 		t.Errorf("Put with a configuration that is always wrong: %v", err)
 	}
 }
 
-// TestShardedStaysOnTheConfigurationInUse adds a group that is not even
-// running, and removes one that has data. No key may seem lost: until data
-// can move, clients and groups stay on the first configuration.
-func TestShardedStaysOnTheConfigurationInUse(t *testing.T) {
-	q, first := startSharded(t, 1, 1, 2)
-	writer := newSharded(t, client.Options{Servers: q.Controller.URLs()})
-	for i := range 30 {
-		if err := writer.Put(ctx, fmt.Sprint("k", i), []byte(fmt.Sprint("v", i))); err != nil {
-			t.Fatal(err)
-		}
+// TestShardedWhileGroupsJoinAndLeave keeps three clients busy, which lose
+// every fifth answer, while groups join, leave, are shut down, and come back
+// with empty disks. Every append must be there exactly once, in order.
+func TestShardedWhileGroupsJoinAndLeave(t *testing.T) {
+	q := servertest.StartSharded(t, 3, 1, 2, 3)
+	change(t, q, q.Join(1, 2))
+	const writers, keys = 3, 9
+	var (
+		wg   sync.WaitGroup
+		stop atomic.Bool
+		sent [writers][keys]int
+	)
+	key := func(w, k int) string { return fmt.Sprintf("w%d/k%d", w, k) }
+	for w := range writers {
+		s := newSharded(t, client.Options{Servers: q.Controller.URLs(), Transport: &flakyTransport{next: &http.Transport{}, every: 5}, Timeout: 30 * time.Second})
+		wg.Go(func() {
+			for n := 0; !stop.Load(); n++ {
+				k := n % keys
+				if err := s.Append(ctx, key(w, k), []byte(fmt.Sprintf("%d;", sent[w][k]))); err != nil {
+					t.Errorf("writer %d: %v", w, err)
+					return
+				}
+				sent[w][k]++
+			}
+		})
 	}
+	change(t, q, q.Join(3))
+	change(t, q, nil, 1)
 	ctl := newController(t, client.Options{Servers: q.Controller.URLs()})
-	if _, err := ctl.Join(ctx, map[shard.GroupID][]string{3: {"http://127.0.0.1:1"}}); err != nil {
-		t.Fatal(err)
+	eventually(t, func() string {
+		groups, err := ctl.Groups(ctx)
+		if err != nil || !groups[1].SafeToStop {
+			return fmt.Sprintf("group 1 is still needed: %+v, %v", groups[1], err)
+		}
+		return ""
+	})
+	for id := uint64(1); id <= 3; id++ {
+		q.Groups[1].StopNode(id)
 	}
-	if newest, err := ctl.Leave(ctx, 1); err != nil || newest.Num != 3 {
-		t.Fatalf("Leave: %v, %v", newest, err)
-	}
-	fresh := newSharded(t, client.Options{Servers: q.Controller.URLs()})
-	for _, c := range []*client.Sharded{writer, fresh} {
-		for i := range 30 {
-			if v, _, err := c.Get(ctx, fmt.Sprint("k", i)); err != nil || string(v) != fmt.Sprint("v", i) {
-				t.Fatalf("k%d = %q, %v", i, v, err)
+	q.Groups[1] = servertest.StartGroup(t, 3, 1, q.Controller.URLs()) // new servers, empty disks
+	change(t, q, q.Join(1))
+	change(t, q, nil, 2)
+	change(t, q, q.Join(2))
+	stop.Store(true)
+	wg.Wait()
+
+	reader := newSharded(t, client.Options{Servers: q.Controller.URLs()})
+	total := 0
+	for w := range writers {
+		for k := range keys {
+			var want strings.Builder
+			for n := range sent[w][k] {
+				fmt.Fprintf(&want, "%d;", n)
+			}
+			total += sent[w][k]
+			if v, _, err := reader.Get(ctx, key(w, k)); err != nil || string(v) != want.String() {
+				t.Errorf("%s = %q, %v; want %q", key(w, k), v, err, want.String())
 			}
 		}
 	}
-	st, err := fresh.Status(ctx)
-	if err != nil || st.Newest.Num != 3 || !st.InUse.Equal(first) || len(st.Groups) != 3 || st.Groups[3][0].Err == nil || st.Groups[1][0].Config != 1 {
-		t.Errorf("Status = %+v, %v", st, err)
+	if total < 100 {
+		t.Errorf("only %d appends happened; the test shows little", total)
+	}
+	t.Logf("%d appends, each there exactly once, while the shards moved five times", total)
+	st, err := reader.Status(ctx)
+	if err != nil || st.Newest.Num != 6 || len(st.Groups) != 3 {
+		t.Fatalf("Status = %+v, %v", st, err)
+	}
+	for id, g := range st.Groups {
+		if node, ok := g.Latest(); !ok || g.Left != 0 || node.Config != 6 || node.Shards != st.Newest.Owned()[id] || node.Arriving+node.Leaving != 0 {
+			t.Errorf("group %d: %+v", id, g)
+		}
 	}
 }
 
@@ -286,16 +386,17 @@ func TestShardedKeepsWorkingWhenLeadersStop(t *testing.T) {
 	}
 }
 
-// flakyTransport loses the answer to every third request that changes a
-// key, after the node has carried it out.
+// flakyTransport loses the answer to one in every so many requests that
+// change a key, after the node has carried it out.
 type flakyTransport struct {
-	next http.RoundTripper
-	n    atomic.Int32
+	next  http.RoundTripper
+	every int32
+	n     atomic.Int32
 }
 
 func (f *flakyTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	resp, err := f.next.RoundTrip(r)
-	if err == nil && resp.StatusCode == http.StatusNoContent && f.n.Add(1)%3 == 0 {
+	if err == nil && resp.StatusCode == http.StatusNoContent && f.n.Add(1)%f.every == 0 {
 		resp.Body.Close()
 		return nil, errors.New("the answer got lost")
 	}
@@ -307,7 +408,7 @@ func (f *flakyTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 // each sees only some of them, and must still recognise every retry.
 func TestShardedAppliesOnce(t *testing.T) {
 	q, cfg := startSharded(t, 3, 1, 2)
-	transport := &flakyTransport{next: &http.Transport{}}
+	transport := &flakyTransport{next: &http.Transport{}, every: 3}
 	s := newSharded(t, client.Options{Servers: q.Controller.URLs(), Transport: transport})
 	want := make(map[string]*bytes.Buffer)
 	used := make(map[shard.GroupID]bool)

@@ -351,13 +351,12 @@ func TestRandomJoinsOfSeveralGroups(t *testing.T) {
 	}
 }
 
-// TestInUseIsTheFirstWithGroups tries everything that can be done to a new
-// history: whatever makes the first change, configuration InUse has groups,
-// and nothing before it has.
-func TestInUseIsTheFirstWithGroups(t *testing.T) {
+// TestHistoryStartsWithAJoin tries everything that can be done to a new
+// history: only a JOIN of some groups makes configuration 1.
+func TestHistoryStartsWithAJoin(t *testing.T) {
 	h := NewHistory()
-	if len(h) != int(InUse) || len(h[0].Groups) != 0 {
-		t.Fatalf("a new history has %d configurations, the last with %d groups", len(h), len(h[0].Groups))
+	if len(h) != 1 || h[0].Num != 0 || len(h[0].Groups) != 0 {
+		t.Fatalf("a new history is %v", h)
 	}
 	for _, cmd := range []Command{leave(1, 1, 1), leave(1, 1, 2), {Op: OpJoin, ClientID: 1, Seq: 1}} {
 		if _, err := h.Answer(cmd); err == nil {
@@ -365,8 +364,8 @@ func TestInUseIsTheFirstWithGroups(t *testing.T) {
 		}
 	}
 	next, err := h.Answer(join(1, 1, 5, 9))
-	if err != nil || next.Num != InUse || len(next.Groups) != 2 {
-		t.Fatalf("the first JOIN made %v, %v; want configuration %d with 2 groups", next, err, InUse)
+	if err != nil || next.Num != 1 || len(next.Groups) != 2 {
+		t.Fatalf("the first JOIN made %v, %v; want configuration 1 with 2 groups", next, err)
 	}
 }
 

@@ -49,8 +49,10 @@ A sharded Quorum divides the keys over several clusters, called data groups.
 With -controllers, the commands above (but not leader) work on all of it, and
 there are three more, for its shard controller:
   join ID=URL,URL,... [ID=URL,...]
-                     add data groups, with the URLs of their nodes
-  leave ID           remove a data group
+                     add data groups, with the URLs of their nodes, and wait
+                     until they have got their shards
+  leave ID           remove a data group, and wait until it has handed over
+                     its shards and is safe to shut down
   query [NUMBER]     show which group owns which shards, in the newest
                      configuration or in configuration NUMBER
 
@@ -73,7 +75,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 	servers := fs.String("servers", envOr("QUORUM_SERVERS", defaultServers), "comma-separated node URLs (also read from $QUORUM_SERVERS)")
 	controllers := fs.String("controllers", os.Getenv("QUORUM_CONTROLLERS"),
 		"for a sharded Quorum, instead of -servers: comma-separated URLs of the shard controller's nodes (also read from $QUORUM_CONTROLLERS)")
-	timeout := fs.Duration("timeout", 15*time.Second, "how long to keep retrying one command")
+	timeout := fs.Duration("timeout", 15*time.Second, "how long to keep retrying one command, or to wait for shards that do not move")
+	wait := fs.Bool("wait", true, "join and leave: wait until the shards have moved")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -110,7 +113,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 
 	ctx := context.Background()
 	if *controllers != "" {
-		return runSharded(ctx, client.Options{Servers: strings.Split(*controllers, ","), Timeout: *timeout}, cmd, rest, stdout)
+		return runSharded(ctx, client.Options{Servers: strings.Split(*controllers, ","), Timeout: *timeout}, cmd, rest, *wait, stdout)
 	}
 	c, err := client.New(client.Options{Servers: strings.Split(*servers, ","), Timeout: *timeout})
 	if err != nil {

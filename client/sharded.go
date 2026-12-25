@@ -4,27 +4,32 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"net/http"
-	"slices"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/gopal089/quorum/shard"
 )
 
+// groupPatience is how long a Sharded waits for a data group, or for the
+// shard controller, before it looks elsewhere. That is long enough for a
+// group to elect a new leader.
+const groupPatience = 2 * time.Second
+
 // Sharded talks to a sharded Quorum, in which several data groups each
 // store some of the shards. It reads the configuration from the shard
-// controller, sends each request to the group that owns the key's shard,
-// and, if that group answers that it does not own it, reads the
-// configuration again and retries.
+// controller and sends each request to the group that serves the key's
+// shard. Shards move when groups join or leave, so that group can be another
+// one than before: then the group that is asked says so, and Sharded looks
+// for the right one (see shard.Finder) and retries.
 //
 // It has the same operations as a Client, and the same promises: a write is
 // carried out at most once, and operations run one at a time. Its client ID
 // and sequence numbers are the same for all groups. A group that refuses a
-// request forgets it, so the request can be sent to another one unchanged.
-//
-// All requests go by the configuration in use (shard.InUse), which is not
-// always the newest one.
+// request forgets it, and a shard that moves takes along what recognises
+// retried requests. So a request can be sent to one group after the other
+// unchanged, whether or not an earlier one has carried it out.
 type Sharded struct {
 	opts Options
 	id   uint64
@@ -33,8 +38,8 @@ type Sharded struct {
 	mu         sync.Mutex // serializes operations; guards the fields below
 	seq        uint64
 	controller *cluster
-	config     shard.Config // number 0 until it has been read
-	groups     map[shard.GroupID]*cluster
+	finder     shard.Finder
+	groups     map[string]*cluster // by the addresses of their servers
 }
 
 // NewSharded returns a client for the sharded Quorum whose shard controller
@@ -44,7 +49,8 @@ func NewSharded(opts Options) (*Sharded, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Sharded{opts: opts, id: opts.ClientID, hc: hc, controller: newCluster(hc, opts.AttemptTimeout, opts.Servers)}, nil
+	return &Sharded{opts: opts, id: opts.ClientID, hc: hc, controller: newCluster(hc, opts.AttemptTimeout, opts.Servers),
+		groups: make(map[string]*cluster)}, nil
 }
 
 // ID returns the client's ID.
@@ -83,107 +89,116 @@ func (s *Sharded) do(ctx context.Context, method, key string, body []byte) (repl
 	req := keyRequest(method, key, body, s.id, s.seq)
 	ctx, cancel := context.WithTimeout(ctx, s.opts.Timeout)
 	defer cancel()
+
+	i := shard.Of(key)
+	s.finder.Look(i)
 	var wait backoff
+	var obstacle error // what has been in the way
 	for {
-		group, err := s.groupOf(ctx, key)
-		if err != nil {
-			return reply{}, fmt.Errorf("quorum: %s: find the group for shard %d: %w", req.what, shard.Of(key), err)
+		step := s.finder.Next()
+		if step.Wait && !wait.pause(ctx) || ctx.Err() != nil {
+			return reply{}, fmt.Errorf("quorum: %s: gave up: %w (%v)", req.what, ctx.Err(), obstacle)
 		}
-		r, err := group.do(ctx, req)
-		if err != nil {
-			return reply{}, err
+		if step.Group == shard.NoGroup {
+			res, err := s.ask(ctx, step.Ask)
+			switch {
+			case err != nil:
+				obstacle = fmt.Errorf("find the group for shard %d: %w", i, err)
+			case step.Ask.Op == shard.OpQuery && res.Config.Num == 0:
+				obstacle = errors.New("no group has joined yet")
+			}
+			s.finder.Heard(step.Ask, res, err)
+			continue
 		}
-		if !r.wrongGroup() {
+		r, err := s.group(step.Servers).doOrGone(ctx, req, groupPatience)
+		switch {
+		case err != nil:
+			obstacle = fmt.Errorf("group %d: %w", step.Group, err)
+			s.finder.Silent()
+		case r.wrongGroup():
+			obstacle = fmt.Errorf("group %d: %s", step.Group, r.message())
+			s.finder.Refused(r.goBy())
+		default:
 			return r, keyError(method, r)
 		}
-		// The configuration this client has is not the one the group serves
-		// by, or the group has not read it yet. Nothing was carried out.
-		s.config = shard.Config{}
-		if !wait.pause(ctx) {
-			return reply{}, fmt.Errorf("quorum: %s: gave up: %w (last answer: %s)", req.what, ctx.Err(), r.message())
-		}
 	}
 }
 
-// groupOf returns the group that owns key's shard. If it does not have a
-// configuration, it reads the one in use from the shard controller, waiting
-// for the first groups to join if there are none yet.
-func (s *Sharded) groupOf(ctx context.Context, key string) (*cluster, error) {
-	var wait backoff
-	for s.config.Num == 0 {
-		cfg, err := s.askConfig(ctx, shard.InUse)
-		switch {
-		case err == nil:
-			s.use(cfg)
-		case !errors.Is(err, shard.ErrUnknownConfig):
-			return nil, err
-		case !wait.pause(ctx):
-			return nil, fmt.Errorf("no group has joined yet: %w", ctx.Err())
-		}
-	}
-	return s.groups[s.config.Shards[shard.Of(key)]], nil
+// ask sends a question to the shard controller.
+func (s *Sharded) ask(ctx context.Context, cmd shard.Command) (shard.Result, error) {
+	ctx, cancel := context.WithTimeout(ctx, groupPatience)
+	defer cancel()
+	cmd.ClientID, cmd.Seq = s.id, max(s.seq, 1)
+	return askController(ctx, s.controller, cmd)
 }
 
-// askConfig reads configuration num from the shard controller.
-func (s *Sharded) askConfig(ctx context.Context, num uint64) (shard.Config, error) {
-	res, err := askController(ctx, s.controller, shard.Command{Op: shard.OpQuery, Num: num, ClientID: s.id, Seq: max(s.seq, 1)})
-	return res.Config, err
-}
-
-// use makes cfg the configuration that requests are sent by. Groups that
-// have the same servers as before keep their known leader.
-func (s *Sharded) use(cfg shard.Config) {
-	groups := make(map[shard.GroupID]*cluster, len(cfg.Groups))
-	for id, servers := range cfg.Groups {
-		if g, ok := s.groups[id]; ok && slices.Equal(g.servers, servers) {
-			groups[id] = g
-		} else {
-			groups[id] = newCluster(s.hc, s.opts.AttemptTimeout, servers)
-		}
+// group returns the cluster with the given servers. It remembers those it
+// has used, and who their leader is.
+func (s *Sharded) group(servers []string) *cluster {
+	name := strings.Join(servers, " ")
+	if s.groups[name] == nil {
+		s.groups[name] = newCluster(s.hc, s.opts.AttemptTimeout, servers)
 	}
-	s.config, s.groups = cfg, groups
+	return s.groups[name]
 }
 
 // ShardedStatus describes a whole sharded Quorum.
 type ShardedStatus struct {
-	// Newest is the newest configuration, and InUse the one that groups and
-	// clients go by, with number 0 if there is none yet.
-	Newest, InUse shard.Config
+	// Newest is the newest configuration.
+	Newest shard.Config
 	// Controller is the status of each of the shard controller's nodes.
 	Controller []NodeStatus
-	// Groups is the status of the nodes of every group in InUse or Newest,
-	// by group ID.
-	Groups map[shard.GroupID][]NodeStatus
+	// Groups are all groups that ever joined, by group ID.
+	Groups map[shard.GroupID]GroupStatus
 }
 
-// Status asks the shard controller for its configurations, and every node
-// for its status. Nodes that cannot be reached have Err set. The error says
-// why the configurations could not be read; the status of the controller's
-// nodes is there even then.
+// GroupStatus describes a data group: what the shard controller knows about
+// it, and what its nodes say.
+type GroupStatus struct {
+	shard.Progress
+	Nodes []NodeStatus
+}
+
+// Latest returns the status of the node that has come furthest, or false if
+// no node answers.
+func (g GroupStatus) Latest() (NodeStatus, bool) {
+	var best NodeStatus
+	found := false
+	for _, st := range g.Nodes {
+		if st.Err == nil && (!found || st.Applied > best.Applied) {
+			best, found = st, true
+		}
+	}
+	return best, found
+}
+
+// Status asks the shard controller for the newest configuration and the
+// groups, and every node for its status. Nodes that cannot be reached have
+// Err set. The error says why the controller's records could not be read;
+// the status of its nodes is there even then.
 func (s *Sharded) Status(ctx context.Context) (ShardedStatus, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	st := ShardedStatus{Controller: s.controller.status(ctx), Groups: make(map[shard.GroupID][]NodeStatus)}
+	st := ShardedStatus{Controller: s.controller.status(ctx), Groups: make(map[shard.GroupID]GroupStatus)}
 	ctx, cancel := context.WithTimeout(ctx, s.opts.Timeout)
 	defer cancel()
-	var err error
-	if st.Newest, err = s.askConfig(ctx, shard.Latest); err != nil {
+	newest, err := s.ask(ctx, shard.Command{Op: shard.OpQuery, Num: shard.Latest})
+	if err != nil {
 		return st, err
 	}
-	if st.InUse, err = s.askConfig(ctx, shard.InUse); err != nil && !errors.Is(err, shard.ErrUnknownConfig) {
+	st.Newest = newest.Config
+	groups, err := s.ask(ctx, shard.Command{Op: shard.OpGroups})
+	if err != nil {
 		return st, err
 	}
-	groups := make(map[shard.GroupID][]string)
-	maps.Copy(groups, st.Newest.Groups)
-	maps.Copy(groups, st.InUse.Groups) // if they differ about a group, this one counts
 	var mu sync.Mutex
 	var wg sync.WaitGroup
-	for id, servers := range groups {
+	for id, p := range groups.Groups {
 		wg.Go(func() {
-			nodes := newCluster(s.hc, s.opts.AttemptTimeout, servers).status(ctx)
+			nodes := newCluster(s.hc, s.opts.AttemptTimeout, p.Servers).status(ctx)
 			mu.Lock()
 			defer mu.Unlock()
-			st.Groups[id] = nodes
+			st.Groups[id] = GroupStatus{Progress: p, Nodes: nodes}
 		})
 	}
 	wg.Wait()

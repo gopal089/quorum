@@ -120,6 +120,9 @@ func askController(ctx context.Context, controller *cluster, cmd shard.Command) 
 	if err := res.Config.Validate(); err != nil {
 		return shard.Result{}, fmt.Errorf("quorum: %s: the answer is not a possible configuration: %w", req.what, err)
 	}
+	if cmd.Op == shard.OpQuery && cmd.Num != shard.Latest && cmd.Num != res.Config.Num {
+		return shard.Result{}, fmt.Errorf("quorum: %s: the answer is configuration %d", req.what, res.Config.Num)
+	}
 	return res, nil
 }
 

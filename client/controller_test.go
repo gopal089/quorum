@@ -136,6 +136,11 @@ func TestBadAnswersFromTheController(t *testing.T) {
 		}
 		srv.Close()
 	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { json.NewEncoder(w).Encode(good) }))
+	defer srv.Close()
+	if _, err := newController(t, client.Options{Servers: []string{srv.URL}}).Query(ctx, 5); err == nil || !strings.Contains(err.Error(), "the answer is configuration 1") {
+		t.Errorf("another configuration than asked for: %v", err)
+	}
 	if _, err := newController(t, client.Options{Servers: []string{"http://127.0.0.1:1"}}).Do(ctx, shard.Command{Op: 99}); !errors.Is(err, shard.ErrInvalidCommand) {
 		t.Errorf("a command that does not exist: %v", err)
 	}

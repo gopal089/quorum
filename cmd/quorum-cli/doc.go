@@ -22,7 +22,8 @@
 //	quorum-cli leave 2                                                        # remove one
 //	quorum-cli query                                                          # who owns which shards
 //
-// The groups of the first join store everything. Data cannot move to another
-// group yet, so later joins and leaves make new configurations, but groups
-// and clients stay on the first one.
+// When a group joins or leaves, shards move, with everything in them, while
+// clients go on reading and writing. join and leave wait for that (unless
+// -wait=false is given). A group that leaves has to keep running until
+// "leave" or "status" says that it is safe to shut it down.
 package main

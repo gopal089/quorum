@@ -29,9 +29,10 @@ const (
 	// HeaderDuplicate is "true" when the request had already been applied
 	// and the saved result was returned.
 	HeaderDuplicate = "Quorum-Duplicate"
-	// HeaderWrongGroup is on the answer of a data group that does not own
-	// the key's shard. Its value is the number of the configuration that the
-	// group serves by, or 0 if it has none yet.
+	// HeaderWrongGroup is on the answer of a data group that does not serve
+	// the key's shard. Its value is the number of the configuration to go by
+	// for this shard, as far as the group knows, or 0 if it knows none. See
+	// group.WrongGroupError and shard.Finder.
 	HeaderWrongGroup = "Quorum-Wrong-Group"
 )
 
@@ -240,13 +241,20 @@ type NodeStatus struct {
 	StateHash     string                `json:"state_hash"`
 	Peers         map[string]PeerStatus `json:"peers,omitempty"`
 
-	// Group is the ID of a data group's node, and Shards how many shards the
-	// group owns. Config is the number of the configuration it serves by or,
-	// for a node of the shard controller, of the newest one it has made. An
-	// unsharded node has none of these.
-	Group  uint64 `json:"group,omitempty"`
-	Shards int    `json:"shards,omitempty"`
-	Config uint64 `json:"config,omitempty"`
+	// Group is the ID of a data group's node. Shards is how many shards the
+	// group serves, Arriving how many it still waits for, and Leaving how
+	// many it still has to hand over; it goes on serving some of the last
+	// ones until their new owner is ready. ArrivedBytes is how much of the
+	// arriving shards is there already. Config is the number of the
+	// configuration that the group is at or, for a node of the shard
+	// controller, of the newest one it has made. An unsharded node has none
+	// of these.
+	Group        uint64 `json:"group,omitempty"`
+	Shards       int    `json:"shards,omitempty"`
+	Arriving     int    `json:"arriving,omitempty"`
+	ArrivedBytes uint64 `json:"arrived_bytes,omitempty"`
+	Leaving      int    `json:"leaving,omitempty"`
+	Config       uint64 `json:"config,omitempty"`
 }
 
 // PeerStatus is this node's view of one other node.

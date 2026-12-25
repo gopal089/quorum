@@ -178,13 +178,20 @@ type NodeStatus struct {
 	StateHash     string                `json:"state_hash"`
 	Peers         map[string]PeerStatus `json:"peers"`
 
-	// Group is the ID of a data group's node, Shards how many shards the
-	// group owns. Config is the number of the configuration it serves by, or
-	// for a node of the shard controller, of the newest one it has made. All
-	// are 0 for a node of an unsharded cluster.
-	Group  uint64 `json:"group"`
-	Shards int    `json:"shards"`
-	Config uint64 `json:"config"`
+	// Group is the ID of a data group's node. Shards is how many shards the
+	// group serves, Arriving how many it still waits for, and Leaving how
+	// many it still has to hand over; it goes on serving some of the last
+	// ones until their new owner is ready. ArrivedBytes is how much of the
+	// arriving shards is there already. Config is the number of the
+	// configuration that the group is at or, for a node of the shard
+	// controller, of the newest one it has made. All are 0 for a node of an
+	// unsharded cluster.
+	Group        uint64 `json:"group"`
+	Shards       int    `json:"shards"`
+	Arriving     int    `json:"arriving"`
+	ArrivedBytes uint64 `json:"arrived_bytes"`
+	Leaving      int    `json:"leaving"`
+	Config       uint64 `json:"config"`
 }
 
 // PeerStatus is one node's view of another.

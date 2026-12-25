@@ -125,18 +125,6 @@ func (c Config) rebalanced() Config {
 	return c
 }
 
-// InUse is the number of the configuration that every data group serves by
-// and every client sends its requests by: the first one that has groups. It
-// is always configuration 1, because configuration 0 has no groups, and the
-// only change it allows is a JOIN.
-//
-// This is a limit of today's Quorum: data cannot move from one group to
-// another yet. If the groups followed a later configuration, a shard's new
-// owner would answer from an empty store, and the shard's data would appear
-// to be lost. So a JOIN or LEAVE makes a new configuration, but everybody
-// stays on this one.
-const InUse uint64 = 1
-
 // History is every configuration so far, by number: History[i].Num == i. It
 // is never empty, since configuration 0 always exists.
 type History []Config
