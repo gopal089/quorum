@@ -87,6 +87,10 @@ func (f *Follower) Heard(id shard.GroupID, asked shard.Command, res shard.Result
 // leader of the group starts a new one: the log says whether the group has
 // stopped serving the shard, and the new owner says how much of it it has.
 type Handover struct {
+	// Reached, if set, is a configuration that the new owner has reached, as
+	// it has said before about another shard. That saves the first question.
+	Reached uint64
+
 	heard   bool
 	receipt Receipt // the new owner's latest answer, if heard
 
@@ -105,6 +109,11 @@ func (h *Handover) Next(m Move, size int) (send *Piece, propose *Command) {
 	if m.Stopped && h.encoded == nil {
 		h.encoded = m.encode()
 		h.sum = fingerprint(h.encoded)
+	}
+	if !h.heard && !m.Stopped && h.Reached >= m.Config {
+		// The new owner is ready, and as this group is still serving the shard,
+		// nobody can have sent any of it yet.
+		h.Heard(Receipt{Config: h.Reached})
 	}
 	total := uint64(len(h.encoded))
 	piece := &Piece{MoveID: m.MoveID, From: m.From, To: m.To, Sum: h.sum, Total: total}

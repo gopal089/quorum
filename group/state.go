@@ -127,6 +127,9 @@ func (s *State) ID() shard.GroupID { return s.id }
 // it has none yet.
 func (s *State) Config() shard.Config { return s.config.Clone() }
 
+// ConfigNum returns the number of that configuration.
+func (s *State) ConfigNum() uint64 { return s.config.Num }
+
 // Serves reports whether the group answers for the keys of shard i.
 func (s *State) Serves(i int) bool {
 	return s.slots[i].phase == serving || s.slots[i].phase == leaving

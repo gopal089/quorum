@@ -54,6 +54,7 @@ type Sim struct {
 	cfg     Config
 	name    string      // which cluster of a sharded Quorum this is, or ""
 	tell    func(Event) // if set, gets every event too
+	off     bool        // the whole cluster is shut down; see shutDown
 	service service
 	rng     *rand.Rand
 	now     int
@@ -61,6 +62,7 @@ type Sim struct {
 
 	nodes      []*simNode // nodes[i] has ID i+1
 	queue      []envelope // messages in flight
+	due        []envelope // the ones that deliverDue works on; kept to save memory
 	seq        uint64     // tie-breaker so equal delivery times keep send order
 	nextTicket replica.Ticket
 	part       *partition // the current network partition, if any
@@ -100,7 +102,6 @@ type Stats struct {
 	OpsDone     int // ... answered
 	OpsUnknown  int // ... given up on (outcome unknown)
 	Retries     int // requests resent after a timeout
-	WrongGroup  int // requests that a data group refused because another one owns the key
 	Repeated    int // log entries with a request that an earlier entry had already carried out
 	Configs     int // configurations the shard controller made
 	Snapshots   int // snapshots nodes took of their own state
@@ -108,6 +109,14 @@ type Stats struct {
 	// SnapshotPowerCuts counts power cuts that hit while a node was saving
 	// a snapshot, its own or the leader's.
 	SnapshotPowerCuts int
+
+	// These are about the data groups of a sharded Quorum (see Sharded).
+	WrongGroup   int // requests that a group refused because it does not serve the key's shard
+	LateRefusals int // ... when their turn in the log came: the shard was the group's own when they arrived
+	Moves        int // shards that a new owner has got from the old one
+	DataMoves    int // ... with something in them
+	Recognised   int // retried requests that another group had carried out before the shard moved
+	Retired      int // groups that were shut down for good after they had left
 }
 
 type simNode struct {
@@ -125,6 +134,7 @@ type simNode struct {
 type ticketInfo struct {
 	client int
 	seq    uint64
+	cmd    any
 }
 
 // AppliedEntry is one entry a node's state machine has applied.
@@ -153,32 +163,60 @@ func New(cfg Config) (*Sim, error) {
 // newCluster creates a simulator of one cluster that replicates service.
 // cfg must be complete.
 func newCluster(cfg Config, service service) (*Sim, error) {
-	s := &Sim{
-		cfg:        cfg,
-		service:    service,
-		rng:        rand.New(rand.NewPCG(uint64(cfg.Seed), 0x9E3779B97F4A7C15)),
-		leaders:    make(map[uint64]uint64),
-		grants:     make(map[voteKey]uint64),
-		received:   make(map[voteKey][]uint64),
-		entries:    make(map[entryKey]entryRecord),
-		committed:  make(map[uint64]commitRecord),
-		appliedAt:  make(map[uint64]appliedRecord),
-		snapshots:  make(map[uint64]snapRecord),
-		states:     make(map[uint64]snapRecord),
-		requests:   make(map[requestKey]bool),
-		lastReject: make(map[uint64]rejectKey),
-	}
-	for i := range cfg.Nodes {
-		sn := &simNode{id: uint64(i + 1)}
-		if err := s.boot(sn); err != nil {
-			return nil, err
-		}
-		s.nodes = append(s.nodes, sn)
+	s := &Sim{cfg: cfg, service: service, rng: rand.New(rand.NewPCG(uint64(cfg.Seed), 0x9E3779B97F4A7C15))}
+	if err := s.newNodes(); err != nil {
+		return nil, err
 	}
 	for i := range cfg.Clients {
 		s.clients = append(s.clients, &simClient{idx: i, next: i})
 	}
 	return s, nil
+}
+
+// newNodes sets up nodes with empty disks. What the referee has written down
+// about earlier ones does not concern them.
+func (s *Sim) newNodes() error {
+	s.leaders = make(map[uint64]uint64)
+	s.grants = make(map[voteKey]uint64)
+	s.received = make(map[voteKey][]uint64)
+	s.entries = make(map[entryKey]entryRecord)
+	s.committed = make(map[uint64]commitRecord)
+	s.appliedAt = make(map[uint64]appliedRecord)
+	s.snapshots = make(map[uint64]snapRecord)
+	s.states = make(map[uint64]snapRecord)
+	s.requests = make(map[requestKey]bool)
+	s.lastReject = make(map[uint64]rejectKey)
+	s.nodes = nil
+	for i := range s.cfg.Nodes {
+		sn := &simNode{id: uint64(i + 1)}
+		if err := s.boot(sn); err != nil {
+			return err
+		}
+		s.nodes = append(s.nodes, sn)
+	}
+	return nil
+}
+
+// shutDown stops the whole cluster for good. Its nodes do not come back, and
+// their disks are thrown away. The cluster's clients do not know that.
+func (s *Sim) shutDown(why string) {
+	for _, sn := range s.nodes {
+		sn.rep, sn.applied, sn.appliedBase, sn.tickets, sn.crashAfterReady = nil, nil, 0, nil, ""
+	}
+	s.queue = slices.DeleteFunc(s.queue, func(e envelope) bool { return e.raft != nil })
+	s.off, s.part = true, nil
+	s.record(Event{Kind: EvShutDown, Detail: why})
+}
+
+// startNew sets up a new cluster in the place of one that was shut down. It
+// has the same addresses, but its nodes know nothing.
+func (s *Sim) startNew() {
+	s.off = false
+	if err := s.newNodes(); err != nil {
+		s.violation(Simulator, fmt.Sprintf("new nodes could not start: %v", err))
+		return
+	}
+	s.record(Event{Kind: EvNewServers})
 }
 
 func newService(cfg Config) service {
@@ -369,6 +407,9 @@ func (s *Sim) Stats() Stats { return s.stats }
 // ---- faults ----
 
 func (s *Sim) injectFaults() {
+	if s.off {
+		return
+	}
 	for _, sn := range s.nodes {
 		if sn.rep == nil && (sn.downUntil <= s.now || s.calm()) {
 			if err := s.restart(sn); err != nil {
@@ -613,6 +654,7 @@ func (s *Sim) apply(sn *simNode, e raft.Entry) {
 				s.requests[k] = true
 			}
 		}
+		s.service.committed(s, sn, e)
 		return
 	}
 	if rec.term != e.Term || rec.data != string(e.Data) {

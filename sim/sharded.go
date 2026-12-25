@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/gopal089/quorum/checker"
-	"github.com/gopal089/quorum/group"
 	"github.com/gopal089/quorum/kv"
 	"github.com/gopal089/quorum/raft"
 	"github.com/gopal089/quorum/shard"
@@ -52,28 +51,26 @@ func (s *Sim) Clusters() []*Sim { return []*Sim{s} }
 
 // Sharded runs a whole sharded Quorum: a shard controller and several data
 // groups, each a cluster of its own with its own network, crashes, power
-// cuts and partitions, and clients that have to find the right group for
-// every key. Like a Sim, it is fully determined by its Config.
+// cuts and partitions. Like a Sim, it is fully determined by its Config.
 //
 // Each call to Step is one tick of the clock, first for every cluster and
 // then for what connects them:
 //
-//   - Admins, clients of the shard controller, add and remove groups. The
-//     first JOIN names only groups that take part in the run. Later ones may
-//     name others, which nobody can reach.
-//   - The leader of a group that has no configuration yet asks the shard
-//     controller for the one in use, and puts it into the group's log, as
-//     server.Group does.
-//   - The clients work like client.Sharded: they read a configuration, send
-//     each request to the group that owns the key, and read the
-//     configuration again and retry if the group refuses. But half of the
-//     time they take the newest configuration instead of the one in use, as
-//     a client would that knows no better. So there are always requests that
-//     reach the wrong group, and must be refused there.
+//   - Admins, clients of the shard controller, add and remove groups all the
+//     time, so shards keep moving.
+//   - The leader of each group follows the configurations and hands shards
+//     over to other groups, as server.Group does (see leading).
+//   - The clients read and write keys, as client.Sharded does. They have to
+//     find the group that serves a key while the shards move. Some start out
+//     with an old configuration, or none, as clients would that have not done
+//     anything for a while.
+//   - An operator shuts down groups that the shard controller calls safe to
+//     stop, throws their disks away, and later sets up new servers for them.
+//   - Now and then a group cannot reach another group, or the shard
+//     controller, for a while.
 //
-// On top of what a Sim watches in every cluster, it checks ShardOwnership:
-// groups go by the configuration in use, exactly as the shard controller
-// made it, and serve and store only keys of the shards it gives them.
+// On top of what a Sim watches in every cluster, a referee watches all groups
+// together; see shardReferee.
 type Sharded struct {
 	cfg        Config
 	rng        *rand.Rand
@@ -82,56 +79,29 @@ type Sharded struct {
 	controller *Sim
 	configs    *controllerService // knows every configuration there is
 	groups     []*dataGroup       // groups[i] has ID i+1
+	referee    *shardReferee
 	clients    []*shardedClient
+	operator   operator
+	cut        *linkCut // the connection between clusters that is broken now, if any
 	opsStarted int
 	history    []clientRecord
 	events     []Event // of all clusters, in the order in which they happened
-	stats      Stats   // only what the clients did
+	stats      Stats   // what happened outside of the clusters
 }
 
 // dataGroup is one group of a sharded run.
 type dataGroup struct {
 	id      shard.GroupID
 	sim     *Sim
-	service *groupService
-	pollers []*poller // one per node
+	leaders []*leading // one per node
+	backAt  int        // if the group is shut down: the tick at which it gets new servers
+	stopped uint64     // the configuration that it had left with when it was last shut down
 }
 
-// poller is the part of a data group's node that gets the group its
-// configuration.
-type poller struct {
-	node  uint64
-	agent *simClient   // speaks for it at the shard controller
-	asked anyReplica   // the node's replica when it asked; nil if it waits for no answer
-	got   shard.Config // the answer, or number 0
-	next  int          // the tick at which it may ask again
-}
-
-// pollEvery is how many ticks a group waits before it asks the shard
-// controller for a configuration again.
-const pollEvery = 10
-
-// shardedClient is a client of a sharded Quorum. It runs one operation at a
-// time, with one sequence of numbers for all groups.
-type shardedClient struct {
-	idx    int // 0-based; its client ID is idx+1
-	seq    uint64
-	config shard.Config // the configuration it goes by; number 0 if it has to read one
-	op     *shardedOp
-
-	atController *simClient   // speaks for it at the shard controller
-	atGroup      []*simClient // and at each group
-}
-
-// shardedOp is the operation a sharded client is working on.
-type shardedOp struct {
-	cmd      kv.Command
-	hist     int // its index in Sharded.history
-	started  int
-	giveUpAt int
-	waiting  bool // for an answer from the shard controller or a group
-	next     int  // the tick at which to go on, if it is not waiting
-	wait     int  // how long to wait the next time things do not work out
+// linkCut is a broken connection between a group and another cluster.
+type linkCut struct {
+	a, b  shard.GroupID // b is NoGroup for the shard controller
+	until int
 }
 
 // NewSharded creates a simulator of a sharded Quorum with cfg.DataGroups
@@ -145,6 +115,7 @@ func NewSharded(cfg Config) (*Sharded, error) {
 		return nil, errors.New("sim: NewSharded needs DataGroups; use New for a single cluster")
 	}
 	s := &Sharded{cfg: cfg, rng: rand.New(rand.NewPCG(uint64(cfg.Seed), 0xA0761D6478BD642F))}
+	s.referee = newShardReferee(s)
 
 	// Every cluster gets the same settings, and a seed of its own.
 	cluster := func(name string, service service, clients int, rate float64, giveUpAfter int) (*Sim, error) {
@@ -171,38 +142,33 @@ func NewSharded(cfg Config) (*Sharded, error) {
 	}
 	for i := range cfg.DataGroups {
 		g := &dataGroup{id: shard.GroupID(i + 1)}
-		name := fmt.Sprintf("g%d", g.id)
-		g.service = newGroupService(g.id, s.official)
-		if g.sim, err = cluster(name, g.service, 0, 0, cfg.GroupTimeout); err != nil {
+		if g.sim, err = cluster(fmt.Sprintf("g%d", g.id), &groupService{id: g.id, referee: s.referee}, 0, 0, cfg.GroupTimeout); err != nil {
 			return nil, err
-		}
-		for node := uint64(1); node <= uint64(cfg.Nodes); node++ {
-			p := &poller{node: node}
-			p.agent = s.controller.addAgent(fmt.Sprintf("%s-n%d", name, node), func(resp *clientResponse) { s.polled(p, resp) })
-			g.pollers = append(g.pollers, p)
 		}
 		s.groups = append(s.groups, g)
 	}
-	for i := range cfg.Clients {
-		c := &shardedClient{idx: i}
-		name := fmt.Sprintf("c%d", i+1)
-		c.atController = s.controller.addAgent(name, func(resp *clientResponse) { s.configured(c, resp) })
-		for _, g := range s.groups {
-			c.atGroup = append(c.atGroup, g.sim.addAgent(name, func(resp *clientResponse) { s.answered(c, g, resp) }))
+	for _, g := range s.groups {
+		for node := uint64(1); node <= uint64(cfg.Nodes); node++ {
+			g.leaders = append(g.leaders, s.newLeading(g, node))
 		}
-		s.clients = append(s.clients, c)
 	}
+	for i := range cfg.Clients {
+		s.clients = append(s.clients, s.newClient(i))
+	}
+	s.operator.agent = s.controller.addAgent("operator", s.operated)
 	return s, nil
 }
 
-// official returns the configuration in use as the shard controller made
-// it, or false if there is none yet.
-func (s *Sharded) official() (shard.Config, bool) {
-	if len(s.configs.configs) <= int(shard.InUse) {
+// official returns configuration num as the shard controller made it, or
+// false if there is no such configuration yet.
+func (s *Sharded) official(num uint64) (shard.Config, bool) {
+	if num >= uint64(len(s.configs.configs)) {
 		return shard.Config{}, false
 	}
-	return s.configs.configs[shard.InUse], true
+	return s.configs.configs[num], true
 }
+
+func (s *Sharded) newest() shard.Config { return s.configs.configs[len(s.configs.configs)-1] }
 
 // Config returns the settings of the run, with defaults filled in.
 func (s *Sharded) Config() Config { return s.cfg }
@@ -241,209 +207,132 @@ func (s *Sharded) RunUntil(cond func() bool, maxTicks int) bool {
 // Step advances the simulation by one tick.
 func (s *Sharded) Step() {
 	s.now++
+	s.updateCut()
 	for _, c := range s.Clusters() {
 		c.Step()
 	}
 	for _, g := range s.groups {
-		for _, p := range g.pollers {
-			s.poll(g, p)
+		for _, l := range g.leaders {
+			s.lead(l)
 		}
 	}
 	for _, c := range s.clients {
 		s.runClient(c)
 	}
+	s.operate()
 }
 
 // calm reports whether the chaos has stopped (Config.CalmAt).
 func (s *Sharded) calm() bool { return s.cfg.CalmAt > 0 && s.now >= s.cfg.CalmAt }
-
-// ---- how a group gets its configuration ----
-
-// poll lets a node of a data group ask the shard controller for the
-// configuration in use, if it leads the group and the group has none, and
-// put what it got into the group's log.
-func (s *Sharded) poll(g *dataGroup, p *poller) {
-	sn := g.sim.nodes[p.node-1]
-	if p.asked != nil && sn.rep != p.asked { // the node that asked has crashed
-		s.controller.cancel(p.agent)
-		p.asked, p.got, p.next = nil, shard.Config{}, 0
-	}
-	if sn.rep == nil || sn.rep.(groupReplica).state.Config().Num != 0 {
-		return
-	}
-	if p.got.Num != 0 {
-		g.sim.submit(sn, group.Command{Adopt: &group.Adoption{Group: g.id, Config: p.got}}, nil)
-		p.asked, p.got, p.next = nil, shard.Config{}, s.now+pollEvery
-		return
-	}
-	if p.asked == nil && s.now >= p.next && sn.rep.Status().Role == raft.Leader {
-		p.asked = sn.rep
-		s.controller.ask(p.agent, p.agent.seq+1, shard.Command{Op: shard.OpQuery, Num: shard.InUse})
-	}
-}
-
-// polled takes the shard controller's answer to a poller.
-func (s *Sharded) polled(p *poller, resp *clientResponse) {
-	if resp == nil || resp.err != nil { // no answer, or no such configuration yet
-		p.asked, p.next = nil, s.now+pollEvery
-		return
-	}
-	p.got = resp.res.(shard.Result).Config // for the next call of poll, if the node still runs
-}
-
-// ---- clients ----
-
-// runClient lets a client start an operation, go on with it, or give up.
-func (s *Sharded) runClient(c *shardedClient) {
-	op := c.op
-	switch {
-	case op == nil:
-		if s.calm() || (s.cfg.MaxOps > 0 && s.opsStarted >= s.cfg.MaxOps) || s.cfg.OpRate == 0 || s.rng.Float64() >= s.cfg.OpRate {
-			return
-		}
-		s.startOp(c)
-	case s.now >= op.giveUpAt:
-		s.giveUp(c)
-	case !op.waiting && s.now >= op.next:
-		s.goOn(c)
-	}
-}
-
-func (s *Sharded) startOp(c *shardedClient) {
-	c.seq++
-	s.opsStarted++
-	s.stats.Ops++
-	cmd := kvService{keys: s.cfg.Keys}.pick(s.rng, uint64(c.idx+1), c.seq).(kv.Command)
-	s.history = append(s.history, clientRecord{client: c.idx, cmd: cmd, call: s.stamp(),
-		note: fmt.Sprintf("c%d request #%d, started at tick %d", c.idx+1, c.seq, s.now)})
-	c.op = &shardedOp{cmd: cmd, hist: len(s.history) - 1, started: s.now, giveUpAt: s.now + s.cfg.GiveUpAfter, wait: 1}
-	if s.rng.IntN(4) == 0 {
-		c.config = shard.Config{} // as if it were a new client, which knows nothing yet
-	}
-	s.goOn(c)
-}
 
 func (s *Sharded) stamp() int64 {
 	s.clock = max(s.clock+1, int64(s.now)*stampsPerTick)
 	return s.clock
 }
 
-// goOn does the next step of a client's operation: reading a configuration,
-// or sending the request to the group that owns the key according to it.
-func (s *Sharded) goOn(c *shardedClient) {
-	op := c.op
-	i := shard.Of(op.cmd.Key)
-	if c.config.Num == 0 {
-		num, which := shard.InUse, "the configuration in use"
-		if s.rng.IntN(2) == 0 {
-			num, which = shard.Latest, "the newest configuration"
+// ---- broken connections between clusters ----
+
+// updateCut mends the broken connection when its time is up, and may break
+// another one.
+func (s *Sharded) updateCut() {
+	if s.cut != nil {
+		if s.now >= s.cut.until || s.calm() {
+			s.cut = nil
+			s.record(networkLabel, Event{Kind: EvHeal})
 		}
-		op.waiting = true
-		s.route(c, fmt.Sprintf("needs shard %d for %s, and reads %s to find its group", i, describeCommand(op.cmd), which))
-		s.controller.ask(c.atController, c.atController.seq+1, shard.Command{Op: shard.OpQuery, Num: num})
 		return
 	}
-	owner := c.config.Shards[i]
-	switch {
-	case owner == shard.NoGroup:
-		s.route(c, fmt.Sprintf("finds nobody who owns shard %d in configuration %d", i, c.config.Num))
-		c.config, op.next = shard.Config{}, s.now+op.backoff()
-	case int(owner) > len(s.groups):
-		s.route(c, fmt.Sprintf("asks g%d, the owner of shard %d in configuration %d, but no such group is running", owner, i, c.config.Num))
-		c.config, op.next = shard.Config{}, s.now+s.cfg.RequestTimeout
-	default:
-		s.route(c, fmt.Sprintf("asks g%d, the owner of shard %d in configuration %d", owner, i, c.config.Num))
-		op.waiting = true
-		s.groups[owner-1].sim.ask(c.atGroup[owner-1], op.cmd.Seq, group.Command{KV: op.cmd})
+	if s.calm() || s.cfg.PartitionRate == 0 || s.rng.Float64() >= s.cfg.PartitionRate {
+		return
 	}
-}
-
-// route records what a client decided to do.
-func (s *Sharded) route(c *shardedClient, detail string) {
-	s.record(Event{Kind: EvRoute, Client: c.idx + 1, Detail: detail})
-}
-
-// configured takes the shard controller's answer to a client.
-func (s *Sharded) configured(c *shardedClient, resp *clientResponse) {
-	op := c.op
-	op.waiting = false
-	if resp != nil && resp.err == nil {
-		c.config = resp.res.(shard.Result).Config
+	a := 1 + s.rng.IntN(len(s.groups))
+	b := s.rng.IntN(len(s.groups)) // 0 is the shard controller
+	if b >= a {
+		b++
 	}
-	if c.config.Num == 0 { // no answer, or no groups yet
-		op.next = s.now + op.backoff()
+	d := s.cfg.MinPartition + s.rng.IntN(s.cfg.MaxPartition-s.cfg.MinPartition+1)
+	s.cut = &linkCut{a: shard.GroupID(a), b: shard.GroupID(b), until: s.now + d}
+	s.stats.Partitions++
+	other := "the shard controller"
+	if b != 0 {
+		other = fmt.Sprintf("g%d", b)
 	}
+	s.record(networkLabel, Event{Kind: EvPartition, Detail: fmt.Sprintf("g%d and %s cannot reach each other (for %d ticks)", a, other, d)})
 }
 
-// answered takes a group's answer to a client.
-func (s *Sharded) answered(c *shardedClient, g *dataGroup, resp *clientResponse) {
-	op := c.op
-	op.waiting = false
-	switch {
-	case resp == nil: // the group did not answer in time
-		c.config = shard.Config{}
-	case resp.err != nil: // wrong group
-		s.stats.WrongGroup++
-		c.config = shard.Config{}
-		op.next = s.now + op.backoff()
-	default:
-		official, known := s.official()
-		if why := g.service.notOurs(op.cmd.Key, official, known); why != "" {
-			g.sim.violation(ShardOwnership, fmt.Sprintf("n%d of g%d answered c%d's %s, but %s",
-				resp.from, g.id, c.idx+1, describeCommand(op.cmd), why))
-		}
-		h := &s.history[op.hist]
-		h.ret, h.res = s.stamp(), resp.res.(group.Result).KV
-		h.note += fmt.Sprintf(", answered at tick %d by g%d's n%d", s.now, g.id, resp.from)
-		s.stats.OpsDone++
-		c.op = nil
-	}
+// connected reports whether two clusters can reach each other. b is NoGroup
+// for the shard controller.
+func (s *Sharded) connected(a, b shard.GroupID) bool {
+	return s.cut == nil || !(s.cut.a == a && s.cut.b == b || s.cut.a == b && s.cut.b == a)
 }
 
-// backoff returns how many ticks to wait before trying again: 1 at first,
-// then twice as long each time, up to 16.
-func (op *shardedOp) backoff() int {
-	wait := op.wait
-	op.wait = min(2*op.wait, 16)
-	return wait
+// ---- the operator ----
+
+// operator is the person who runs the data groups' servers. Once the shard
+// controller says that a group can be stopped, the operator may shut the
+// group down for good and throw its disks away. A while later, the operator
+// sets up new servers for it, with empty disks, so that it can join again.
+type operator struct {
+	agent  *simClient // speaks for the operator at the shard controller
+	asking bool
+	next   int // the tick at which to ask again
 }
 
-// giveUp ends a client's operation without an answer.
-func (s *Sharded) giveUp(c *shardedClient) {
-	op := c.op
-	s.controller.cancel(c.atController)
-	for i, agent := range c.atGroup {
-		s.groups[i].sim.cancel(agent)
-	}
-	h := &s.history[op.hist]
-	h.unknown = true
-	h.note += fmt.Sprintf(", given up at tick %d", s.now)
-	s.stats.OpsUnknown++
-	c.op = nil
-	s.record(Event{Kind: EvClientGaveUp, Client: c.idx + 1,
-		Detail: fmt.Sprintf("%s (request #%d) after %d ticks", describeCommand(op.cmd), c.seq, s.now-op.started)})
-}
+// operateEvery is how many ticks pass before the operator looks at the
+// groups again, and rebuildTime the most ticks a group stays shut down.
+const (
+	operateEvery = 15
+	rebuildTime  = 80
+)
 
-// ClientsBusy returns how many clients are in the middle of an operation,
-// admins included.
-func (s *Sharded) ClientsBusy() int {
-	n := s.controller.ClientsBusy()
-	for _, c := range s.clients {
-		if c.op != nil {
-			n++
+func (s *Sharded) operate() {
+	for _, g := range s.groups {
+		if g.sim.off && s.now >= g.backAt {
+			s.referee.newServers(g)
+			g.sim.startNew()
 		}
 	}
-	return n
+	if o := &s.operator; !o.asking && s.now >= o.next && !s.calm() {
+		o.asking = true
+		s.controller.ask(o.agent, o.agent.seq+1, shard.Command{Op: shard.OpGroups})
+	}
+}
+
+// operated takes the shard controller's answer to the operator.
+func (s *Sharded) operated(resp *clientResponse) {
+	s.operator.asking, s.operator.next = false, s.now+operateEvery
+	if resp == nil || resp.err != nil || s.calm() {
+		return
+	}
+	progress := resp.res.(shard.Result).Groups
+	for _, g := range s.groups {
+		p := progress[g.id]
+		if !p.SafeToStop || p.Left == g.stopped || g.sim.off || s.rng.IntN(2) == 0 {
+			continue // not yet, or it has not even been back since the last time
+		}
+		if _, back := s.newest().Groups[g.id]; back {
+			continue // the operator knows that the group has joined again in the meantime
+		}
+		s.stats.Retired++
+		g.stopped = p.Left
+		s.referee.shutDown(g)
+		g.sim.shutDown("the shard controller says that nobody needs this group any more")
+		g.backAt = s.now + 1 + s.rng.IntN(rebuildTime)
+	}
 }
 
 // ---- results ----
 
-// clientsLabel is the Event.Cluster of what the clients do between their
-// requests to one cluster or another.
-const clientsLabel = "clients"
+// The Event.Cluster of what happens outside of the clusters: what the
+// clients do between their requests, and which clusters cannot reach each
+// other.
+const (
+	clientsLabel = "clients"
+	networkLabel = "network"
+)
 
-func (s *Sharded) record(e Event) {
-	e.Tick, e.Cluster = s.now, clientsLabel
+func (s *Sharded) record(label string, e Event) {
+	e.Tick, e.Cluster = s.now, label
 	s.events = append(s.events, e)
 }
 
@@ -453,6 +342,13 @@ func (s *Sharded) Events() []Event { return slices.Clone(s.events) }
 
 // EventLog returns the events as text, one per line.
 func (s *Sharded) EventLog() string { return eventLog(s.events) }
+
+// Story is EventLog without the events that are marked as quiet. It also
+// returns how many those are.
+func (s *Sharded) Story() (story string, left int) {
+	loud := slices.DeleteFunc(s.Events(), func(e Event) bool { return e.Quiet })
+	return eventLog(loud), len(s.events) - len(loud)
+}
 
 // Violations returns the safety violations seen so far.
 func (s *Sharded) Violations() []Event { return violations(s.events) }
@@ -512,53 +408,54 @@ func (s *Sharded) CheckLinearizable(timeout time.Duration) checker.Result {
 }
 
 // Converged reports whether every cluster has converged (see
-// Sim.Converged) and, once there is a configuration in use, all nodes of all
-// groups go by it.
+// Sim.Converged), and every group has finished the newest configuration.
+// Groups that are shut down do not count, unless they are in it.
 func (s *Sharded) Converged() bool {
-	for _, c := range s.Clusters() {
-		if !c.Converged() {
-			return false
-		}
+	if !s.controller.Converged() {
+		return false
 	}
-	if _, ok := s.official(); !ok {
-		return true
-	}
+	newest := s.newest()
 	for _, g := range s.groups {
-		for _, sn := range g.sim.nodes {
-			if sn.rep.(groupReplica).state.Config().Num == 0 {
+		if g.sim.off {
+			if _, needed := newest.Groups[g.id]; needed {
 				return false
 			}
+			continue
+		}
+		if !g.sim.Converged() {
+			return false
+		}
+		state := s.referee.states[g.id-1]
+		if !state.Settled() || state.ConfigNum() != newest.Num && (newest.Num == 0 || state.ID() != shard.NoGroup || newest.Groups[g.id] != nil) {
+			return false
 		}
 	}
 	return true
 }
 
-// Data returns what all groups together store, as their most up-to-date
-// running nodes have it: each key's value, by the group that has it.
+// Data returns what each group stores, by key, as its log says. A shard that
+// is on its way from one group to another can be in both.
 func (s *Sharded) Data() map[shard.GroupID]map[string]string {
 	out := make(map[shard.GroupID]map[string]string)
 	for _, g := range s.groups {
 		out[g.id] = make(map[string]string)
-		var best *simNode
-		var applied uint64
-		for _, sn := range g.sim.nodes {
-			if sn.rep != nil && (best == nil || sn.rep.Status().Applied > applied) {
-				best, applied = sn, sn.rep.Status().Applied
-			}
-		}
-		if best == nil {
-			continue
-		}
 		for i := range shard.Count {
-			store := best.rep.(groupReplica).state.Shard(i)
-			if store == nil {
-				continue
-			}
-			for _, key := range store.Keys() {
-				if res, err := store.Apply(kv.Command{Op: kv.OpGet, Key: key}); err == nil && res.Found {
-					out[g.id][key] = string(res.Value)
+			if store := s.referee.states[g.id-1].Shard(i); store != nil {
+				for key, value := range contents(store) {
+					out[g.id][key] = value
 				}
 			}
+		}
+	}
+	return out
+}
+
+// contents returns the keys and values of a store.
+func contents(store *kv.Store) map[string]string {
+	out := make(map[string]string)
+	for _, key := range store.Keys() {
+		if res, err := store.Apply(kv.Command{Op: kv.OpGet, Key: key}); err == nil && res.Found {
+			out[key] = string(res.Value)
 		}
 	}
 	return out
@@ -567,3 +464,13 @@ func (s *Sharded) Data() map[shard.GroupID]map[string]string {
 // Configs returns every configuration the shard controller has made so far,
 // by number.
 func (s *Sharded) Configs() shard.History { return slices.Clone(s.configs.configs) }
+
+// GroupConfig returns the number of the configuration that a group is at, as
+// its log says, and whether it has finished it.
+func (s *Sharded) GroupConfig(id shard.GroupID) (num uint64, finished bool) {
+	state := s.referee.states[id-1]
+	return state.ConfigNum(), state.Settled()
+}
+
+// leads reports whether a node runs and believes that it is the leader.
+func leads(sn *simNode) bool { return sn.rep != nil && sn.rep.Status().Role == raft.Leader }

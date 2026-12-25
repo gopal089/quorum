@@ -413,6 +413,13 @@ func BenchmarkCheckRun(b *testing.B) {
 	}
 }
 
+func BenchmarkShardedRun(b *testing.B) {
+	for i := int64(0); b.Loop(); i++ {
+		s := mustNewSharded(b, ShardedConfig(i))
+		s.Run(ShardedTicks)
+	}
+}
+
 // TestHistoryRecordsTicks checks the history recorder: every operation has
 // its client, what it asked and the answer it got, and when it started and
 // ended in simulated ticks (a timestamp divided by stampsPerTick), with

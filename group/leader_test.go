@@ -147,6 +147,9 @@ func TestHandover(t *testing.T) {
 			}
 		}
 	}
+	// It has said so before, about another shard: that is as good as an answer.
+	run(&Handover{Reached: 1}, step{what: "it was not ready for another shard", send: question(0, 0)})
+	run(&Handover{Reached: 2}, step{what: "it was ready for another shard", propose: &Command{Stop: &id}})
 	run(h1,
 		step{what: "at first", send: question(0, 0)},
 		step{what: "nobody answered", send: question(0, 0)},
@@ -171,9 +174,9 @@ func TestHandover(t *testing.T) {
 	)
 	// The leader crashes. The next one asks first, and goes on where the last
 	// one was.
-	h2 := new(Handover)
+	h2 := &Handover{Reached: 2}
 	run(h2,
-		step{what: "a new leader", send: question(sum, total)},
+		step{what: "a new leader does not know what is there already", send: question(sum, total)},
 		step{what: "it hears how far the shard is", receipt: &Receipt{Config: 2, Next: 5}, send: piece(5, 5+size)},
 		step{what: "all is there", receipt: &Receipt{Config: 2, Done: true}, propose: &Command{Drop: &id}},
 		step{what: "the new owner has gone on", receipt: &Receipt{Config: 3, Done: true}, propose: &Command{Drop: &id}},

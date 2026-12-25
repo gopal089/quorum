@@ -93,15 +93,20 @@ func ControllerConfig(seed int64) Config {
 
 // ShardedConfig is CheckConfig for a whole sharded Quorum: a shard
 // controller and three data groups, of three nodes each. Every one of the
-// four clusters has crashes, power cuts and partitions of its own. Five
-// clients work on six keys, which are in different shards, while two admins
-// add and remove groups, one of which is not running.
+// four clusters has crashes, power cuts and partitions of its own. Two
+// admins keep adding and removing groups, so the shards are always on the
+// move, while five clients work on eight keys, which are in different shards.
+//
+// Each cluster gets fewer faults per tick than the one of CheckConfig, but
+// there are four of them, and they are needed all at the same time. With
+// more faults, the shards would hardly get anywhere.
 func ShardedConfig(seed int64) Config {
 	c := CheckConfig(seed)
-	c.Nodes, c.DataGroups, c.Groups = 3, 3, 4
+	c.Nodes, c.DataGroups = 3, 3
+	c.CrashRate, c.PowerCutRate, c.ClientCrashRate, c.PartitionRate = 0.005, 0.002, 0.002, 0.01
 	c.MaxJoin = 2
-	c.Keys = 6
-	c.SnapshotEvery, c.KeepEntries = 6, 2 // each log is shorter than the one of a single cluster
+	c.Keys = 8
+	c.MovesAtOnce, c.MaxEntriesPerMsg = 16, 16
 	return c
 }
 
@@ -112,8 +117,12 @@ func ShardedConfig(seed int64) Config {
 // situations that hidden bugs need.
 func classic(seed int64) bool { return seed%2 == 1 }
 
-// CheckTicks is how long a CheckConfig run lasts.
-const CheckTicks = 600
+// CheckTicks is how long a CheckConfig run lasts, and ShardedTicks how long
+// one of ShardedConfig: long enough for about five configurations.
+const (
+	CheckTicks   = 600
+	ShardedTicks = 1200
+)
 
 // StoryConfig is a gentle run for reading: little message loss, the leader
 // crashed every 100 ticks, and two clients doing ten operations.
@@ -138,7 +147,7 @@ var Profiles = []Profile{
 	{"leader-churn", "the leader crashed every 15 ticks, one entry per message, 8 busy clients (hunts Figure 8 bugs)", LeaderChurnConfig, 500},
 	{"check", "5 clients on 3 keys under partitions, crashes and power cuts", CheckConfig, CheckTicks},
 	{"controller", "the check profile for the shard controller: 5 clients adding, removing and reading groups", ControllerConfig, CheckTicks},
-	{"sharded", "the check profile for a sharded Quorum: a shard controller and 3 data groups, each under partitions, crashes and power cuts", ShardedConfig, CheckTicks},
+	{"sharded", "the check profile for a sharded Quorum: a shard controller and 3 data groups, each under partitions, crashes and power cuts, while groups join and leave all the time", ShardedConfig, ShardedTicks},
 }
 
 // ProfileByName returns the profile with the given name.

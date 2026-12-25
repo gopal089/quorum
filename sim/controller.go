@@ -22,6 +22,7 @@ import (
 // one before it by the rules of shard.CheckChange. (Raft's own properties
 // are checked as for any service.)
 type controllerService struct {
+	plainService
 	groups  int // how many different groups there are to add and remove
 	maxJoin int // the most groups one JOIN adds
 	// running, if positive, says that the groups with IDs from 1 to running
@@ -63,8 +64,8 @@ func (s *controllerService) pick(rng *rand.Rand, client, seq uint64) any {
 	}
 	cmd := shard.Command{ClientID: client, Seq: seq}
 	if s.running > 0 && len(s.configs) == 1 {
-		// The first JOIN decides who stores everything (see shard.InUse), so
-		// it had better name groups that run: any of them, but at least one.
+		// Nobody can store anything before the first JOIN, so it adds several
+		// groups, or all, but at least one.
 		sure := shard.GroupID(1 + rng.IntN(s.running))
 		cmd.Op, cmd.Groups = shard.OpJoin, make(map[shard.GroupID][]string)
 		for id := shard.GroupID(1); id <= shard.GroupID(s.running); id++ {
@@ -102,6 +103,14 @@ func (s *controllerService) pick(rng *rand.Rand, client, seq uint64) any {
 }
 
 func (*controllerService) stateName() string { return "configurations" }
+
+// quiet: in a sharded Quorum, everybody asks the controller all the time
+// whether there is anything new. Only what the admins ask is worth reading
+// about.
+func (s *controllerService) quiet(cmd any) bool {
+	c := cmd.(shard.Command)
+	return s.running > 0 && c.ReadOnly() && c.ClientID == 0
+}
 
 func (*controllerService) describe(cmd any) string { return cmd.(shard.Command).String() }
 

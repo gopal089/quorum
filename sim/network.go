@@ -37,7 +37,7 @@ func (s *Sim) send(e envelope) {
 // deliverDue delivers every message whose arrival tick has come, earliest
 // first. Random delays mean messages can overtake each other.
 func (s *Sim) deliverDue() {
-	var due, later []envelope
+	due, later := s.due[:0], s.queue[:0]
 	for _, e := range s.queue {
 		if e.at <= s.now {
 			due = append(due, e)
@@ -45,7 +45,8 @@ func (s *Sim) deliverDue() {
 			later = append(later, e)
 		}
 	}
-	s.queue = later
+	clear(s.queue[len(later):]) // what was delivered may be forgotten
+	s.queue, s.due = later, due
 	slices.SortFunc(due, func(a, b envelope) int {
 		return cmp.Or(cmp.Compare(a.at, b.at), cmp.Compare(a.seq, b.seq))
 	})

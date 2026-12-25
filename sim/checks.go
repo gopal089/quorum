@@ -78,13 +78,14 @@ type logChange struct {
 	cutFirst, cutLast uint64 // entries deleted because they conflicted (0 if none)
 	cutTerms          []uint64
 	noop              bool // the saved entries include a no-op
+	quiet             bool // none of them is worth reading about
 }
 
 // persist writes entries to sn's disk. An entry at index i replaces whatever
 // was saved at i and after, which is how a follower's conflicting entries
 // get deleted (AppendEntries receiver rule 3).
 func (s *Sim) persist(sn *simNode, entries []raft.Entry) logChange {
-	var ch logChange
+	ch := logChange{quiet: true}
 	d := &sn.disk
 	for _, e := range entries {
 		if e.Index <= d.snap.Index || e.Index > d.lastIndex()+1 {
@@ -116,6 +117,7 @@ func (s *Sim) persist(sn *simNode, entries []raft.Entry) logChange {
 		}
 		ch.last = e.Index
 		ch.noop = ch.noop || e.IsNoop()
+		ch.quiet = ch.quiet && s.service.quietEntry(e.Data)
 		s.checkLogMatching(sn.id, e, h)
 	}
 	return ch
@@ -186,7 +188,11 @@ func (s *Sim) checkState(sn *simNode) {
 		s.states[index] = snapRecord{hash: sum, node: sn.id}
 		return
 	}
-	if rec.hash != sum {
+	switch {
+	case rec.hash == sum:
+	case rec.node == 0: // the referee worked it out (see shardReferee)
+		s.violation(StateMachineSafety, fmt.Sprintf("n%d applied entries 1-%d, but its state is not the one they lead to", sn.id, index))
+	default:
 		s.violation(StateMachineSafety, fmt.Sprintf("n%d and n%d both applied entries 1-%d, but their states differ",
 			sn.id, rec.node, index))
 	}
@@ -302,7 +308,7 @@ func (s *Sim) recordLogChange(sn *simNode, after raft.Status, ch logChange, caus
 	case after.Role == raft.Leader && ch.noop:
 		s.record(Event{Kind: EvNoop, Node: sn.id, Term: after.Term, First: ch.last, Last: ch.last})
 	case after.Role != raft.Leader:
-		s.record(Event{Kind: EvStore, Node: sn.id, Term: after.Term, Peer: leader, First: ch.first, Last: ch.last})
+		s.record(Event{Kind: EvStore, Node: sn.id, Term: after.Term, Peer: leader, First: ch.first, Last: ch.last, Quiet: ch.quiet})
 	}
 }
 
@@ -349,17 +355,20 @@ func (s *Sim) recordCommit(sn *simNode, oldCommit uint64, after raft.Status) {
 		}
 	}
 	var what []string
+	quiet := true
 	if kept := sn.disk.entriesIn(oldCommit, idx); uint64(len(kept)) < idx-oldCommit {
 		what = append(what, fmt.Sprintf("%d entries already in its snapshot", idx-oldCommit-uint64(len(kept))))
+		quiet = false
 	}
 	for _, e := range sn.disk.entriesIn(oldCommit, idx) {
 		what = append(what, s.service.describeEntry(e.Data))
+		quiet = quiet && s.service.quietEntry(e.Data)
 	}
 	if len(what) > 4 {
 		what = append(what[:3], fmt.Sprintf("%d more", len(what)-3))
 	}
 	one := idx == oldCommit+1
-	s.record(Event{Kind: EvCommit, Node: sn.id, Term: after.Term, First: oldCommit + 1, Last: idx,
+	s.record(Event{Kind: EvCommit, Node: sn.id, Term: after.Term, First: oldCommit + 1, Last: idx, Quiet: quiet,
 		Detail: fmt.Sprintf("%s. %s %s, a majority, so %s can never be lost",
 			joinAnd(what), nodeList(holders), pick(one, "have it", "have them"), pick(one, "it", "they"))})
 }

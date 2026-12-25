@@ -68,10 +68,17 @@ const (
 	// the first to have made it; the others follow as they apply the same
 	// entry.
 	EvConfig
-	// EvAdopt: a data group serves by a configuration (Detail) from now on.
-	// Node is the first to do so; the others follow as they apply the same
-	// entry.
+	// EvAdopt: a data group has gone to a configuration (Detail). Node is the
+	// first to do so; the others follow as they apply the same entry.
 	EvAdopt
+	// EvShard: a data group has started or stopped to serve a shard, or has
+	// deleted its copy (Detail). Node is the first, as for EvAdopt.
+	EvShard
+	// EvShutDown: a data group that nobody needs any more was shut down for
+	// good.
+	EvShutDown
+	// EvNewServers: a data group that was shut down has new servers.
+	EvNewServers
 	// EvRoute: client Client of a sharded Quorum decided what to do next
 	// (Detail).
 	EvRoute
@@ -79,8 +86,8 @@ const (
 
 // The safety properties the simulator checks (Raft paper, Figure 3), plus
 // Rebalancing for the shard controller (the rules of shard.CheckChange),
-// ShardOwnership for data groups (a group serves only the shards it owns)
-// and Simulator for internal errors that should never happen.
+// ShardOwnership and NoDataLost for data groups (see shardReferee), and
+// Simulator for internal errors that should never happen.
 // Linearizability is checked separately, on the recorded history (see
 // package checker).
 const (
@@ -90,6 +97,7 @@ const (
 	StateMachineSafety = "State Machine Safety"
 	Rebalancing        = "Rebalancing"
 	ShardOwnership     = "Shard Ownership"
+	NoDataLost         = "No Data Lost"
 	Simulator          = "Simulator"
 )
 
@@ -113,6 +121,11 @@ type Event struct {
 	// Cluster says in which part of a sharded Quorum it happened, such as
 	// "controller" or "g2". It is empty in a run of a single cluster.
 	Cluster string
+	// Quiet marks events of a sharded Quorum that only matter to somebody who
+	// is looking for a mistake: the many steps by which shards without any
+	// data move, and everybody asking the shard controller whether there is
+	// anything new.
+	Quiet bool
 }
 
 // String describes the event in plain English, prefixed with its tick (and
@@ -195,6 +208,12 @@ func (e Event) Text() string {
 		s = fmt.Sprintf("n%d makes %s", e.Node, e.Detail)
 	case EvAdopt:
 		s = fmt.Sprintf("n%d goes by %s", e.Node, e.Detail)
+	case EvShard:
+		s = fmt.Sprintf("n%d %s", e.Node, e.Detail)
+	case EvShutDown:
+		s = "SHUT DOWN for good, disks and all: " + e.Detail
+	case EvNewServers:
+		s = "NEW SERVERS start, with empty disks"
 	case EvRoute:
 		s = fmt.Sprintf("client %s %s", e.client(), e.Detail)
 	default:

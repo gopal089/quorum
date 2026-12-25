@@ -283,6 +283,27 @@ func TestSnapshotRestoresTheSameState(t *testing.T) {
 	}
 }
 
+func TestResultString(t *testing.T) {
+	c := NewController()
+	for _, step := range []struct {
+		cmd  Command
+		want string
+	}{
+		{Command{Op: OpGroups}, "no groups"},
+		{query(Latest), "configuration 0 (no groups)"},
+		{join(1, 1, 1, 2), "configuration 1 (shards per group: g1 32, g2 32)"},
+		{finish(1, 1), "noted"},
+		{leave(1, 2, 2), "configuration 2 (shards per group: g1 64)"},
+		{Command{Op: OpGroups}, "g1 finished 1, g2 finished 0 and left with 2"},
+		{finish(2, 2), "noted"},
+		{Command{Op: OpGroups}, "g1 finished 1, g2 left with 2 and can be stopped"},
+	} {
+		if got := mustApply(t, c, step.cmd).String(); got != step.want {
+			t.Errorf("%v: %q, want %q", step.cmd, got, step.want)
+		}
+	}
+}
+
 func text(err error) string {
 	if err == nil {
 		return ""

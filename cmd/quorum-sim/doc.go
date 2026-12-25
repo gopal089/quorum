@@ -32,12 +32,15 @@
 // With -data-groups N it simulates a whole sharded Quorum: a shard
 // controller and N data groups, each a cluster of its own. The story then
 // says before every line which cluster it is about. It shows how groups join
-// and get their configuration, and how clients find the group that owns a
-// key, or are sent away by one that does not.
+// and leave, how shards move from one to another, and how clients find them.
+// Steps by which shards without any data move are left out, unless -events
+// is given.
 //
-//	go run ./cmd/quorum-sim -data-groups 2 -seed 10 -ops 8
+//	go run ./cmd/quorum-sim -data-groups 3 -seed 64 -ops 10
 //	go run ./cmd/quorum-sim -data-groups 3 -seed 7 -check
-//	go run ./cmd/quorum-sim -data-groups 3 -seed 1 -check -bugs serve-unowned
+//	go run ./cmd/quorum-sim -data-groups 3 -seed 2 -check -bugs serve-after-handoff
+//	go run ./cmd/quorum-sim -data-groups 3 -seed 4 -check -bugs lose-retry-records
+//	go run ./cmd/quorum-sim -data-groups 3 -seed 2 -check -bugs delete-too-early
 //
 // -profile picks named settings (story, chaos, leader-churn, check,
 // controller, sharded); any other flag overrides one setting. The tests

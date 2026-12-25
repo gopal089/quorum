@@ -109,7 +109,8 @@ type Config struct {
 	// groups and read configurations.
 	Controller bool
 	// Groups is how many different groups the clients of a shard controller
-	// add and remove; default 8, or DataGroups + 1.
+	// add and remove; default 8. With DataGroups it has to be the same number,
+	// because a group that joins has to run, or no shard can move any more.
 	Groups int
 	// MaxJoin is the most groups that one of their JOINs adds; default 1.
 	// Above 1, some JOINs also name a server that another group has, and
@@ -124,14 +125,18 @@ type Config struct {
 	DataGroups int
 	// Admins is how many clients of a sharded Quorum's controller add and
 	// remove groups; default 2. AdminRate is what OpRate is for the others;
-	// default 0.05. The IDs of the groups go up to Groups, so there can be
-	// some that are more than names: they are not running.
+	// default 0.02.
 	Admins    int
 	AdminRate float64
 	// GroupTimeout is how many ticks a client of a sharded Quorum waits for
-	// an answer from one group before it reads the configuration again;
-	// default 60.
+	// an answer from one group before it looks elsewhere; default 60.
 	GroupTimeout int
+	// PieceSize is how many bytes of a shard one group sends to another at a
+	// time; default 60, so that a shard with a few keys takes several pieces.
+	PieceSize int
+	// MovesAtOnce is how many shards a group hands over to another one at the
+	// same time; default 4.
+	MovesAtOnce int
 
 	// Bugs switches on planted bugs in every node, for tests that check the
 	// suite catches them. Zero in normal runs.
@@ -198,16 +203,22 @@ func (c Config) withShardedDefaults() Config {
 		c.Nodes = 3
 	}
 	if c.Groups == 0 {
-		c.Groups = c.DataGroups + 1
+		c.Groups = c.DataGroups
 	}
 	if c.Admins == 0 {
 		c.Admins = 2
 	}
 	if c.AdminRate == 0 {
-		c.AdminRate = 0.05
+		c.AdminRate = 0.02
 	}
 	if c.GroupTimeout == 0 {
 		c.GroupTimeout = max(60, c.RequestTimeout)
+	}
+	if c.PieceSize == 0 {
+		c.PieceSize = 60
+	}
+	if c.MovesAtOnce == 0 {
+		c.MovesAtOnce = 4
 	}
 	return c
 }
@@ -246,12 +257,16 @@ func (c Config) validate() error {
 		return errors.New("sim: CalmAt, MaxOps and MaxEntriesPerMsg must not be negative, Clients must be 0 to 1000")
 	case c.Keys < 1 || c.Groups < 1 || c.MaxJoin < 1 || c.RequestTimeout < 1 || c.GiveUpAfter < c.RequestTimeout:
 		return errors.New("sim: need Keys, Groups and MaxJoin >= 1 and 1 <= RequestTimeout <= GiveUpAfter")
-	case c.DataGroups < 0 || c.DataGroups > shard.Count || c.DataGroups > c.Groups:
-		return fmt.Errorf("sim: DataGroups must be 0 to Groups (%d), and at most %d, got %d", c.Groups, shard.Count, c.DataGroups)
+	case c.DataGroups < 0 || c.DataGroups > shard.Count:
+		return fmt.Errorf("sim: DataGroups must be 0 to %d, got %d", shard.Count, c.DataGroups)
+	case c.DataGroups > 0 && c.Groups != c.DataGroups:
+		return fmt.Errorf("sim: with DataGroups, Groups must be the same number, got %d and %d", c.DataGroups, c.Groups)
 	case c.DataGroups > 0 && c.Controller:
 		return errors.New("sim: Controller is for a shard controller alone; DataGroups brings its own")
 	case c.DataGroups > 0 && (c.Admins < 1 || c.Admins > 1000 || c.GroupTimeout < c.RequestTimeout):
 		return errors.New("sim: need Admins 1 to 1000 and GroupTimeout >= RequestTimeout")
+	case c.DataGroups > 0 && (c.PieceSize < 1 || c.MovesAtOnce < 1 || c.MovesAtOnce > shard.Count):
+		return fmt.Errorf("sim: need PieceSize >= 1 and MovesAtOnce 1 to %d", shard.Count)
 	}
 	return nil
 }
@@ -314,7 +329,9 @@ func (c *Config) RegisterFlags(fs *flag.FlagSet) {
 	fs.IntVar(&c.DataGroups, "data-groups", c.DataGroups, "simulate a sharded Quorum: a shard controller and this many data groups (0 = one cluster)")
 	fs.IntVar(&c.Admins, "admins", c.Admins, "with -data-groups: clients that add and remove groups")
 	fs.Float64Var(&c.AdminRate, "admin-rate", c.AdminRate, "with -data-groups: chance per tick that an idle one of them starts an operation")
-	fs.IntVar(&c.GroupTimeout, "group-timeout", c.GroupTimeout, "with -data-groups: ticks a client asks one group before it reads the configuration again")
+	fs.IntVar(&c.GroupTimeout, "group-timeout", c.GroupTimeout, "with -data-groups: ticks a client asks one group before it looks elsewhere")
+	fs.IntVar(&c.PieceSize, "piece-size", c.PieceSize, "with -data-groups: bytes of a shard that one group sends to another at a time")
+	fs.IntVar(&c.MovesAtOnce, "moves-at-once", c.MovesAtOnce, "with -data-groups: shards that a group hands over to another one at the same time")
 	fs.Var(bugsFlag{&c.Bugs}, "bugs", "planted bugs to switch on, comma-separated (for testing the tests)")
 }
 
@@ -357,6 +374,8 @@ func (c Config) Args() []string {
 		"-admins", i(c.Admins),
 		"-admin-rate", f(c.AdminRate),
 		"-group-timeout", i(c.GroupTimeout),
+		"-piece-size", i(c.PieceSize),
+		"-moves-at-once", i(c.MovesAtOnce),
 	}
 	for _, b := range []struct {
 		on   bool

@@ -26,6 +26,9 @@ type simClient struct {
 	// done, if set, is told how each operation ended: with an answer, or
 	// with nil if the client gave up.
 	done func(*clientResponse)
+	// cut, if set, reports whether the client cannot reach this cluster right
+	// now, nor the cluster the client.
+	cut func() bool
 }
 
 func (c *simClient) label() string {
@@ -128,9 +131,9 @@ func (s *Sim) cancel(c *simClient) {
 	c.op = nil
 }
 
-// recordClient records something that client c did or was told.
-func (s *Sim) recordClient(c *simClient, kind EventKind, node uint64, detail string) {
-	s.record(Event{Kind: kind, Client: c.idx + 1, Who: c.name, Node: node, Detail: detail})
+// recordClient records something that client c did or was told about cmd.
+func (s *Sim) recordClient(c *simClient, kind EventKind, node uint64, cmd any, detail string) {
+	s.record(Event{Kind: kind, Client: c.idx + 1, Who: c.name, Node: node, Quiet: s.service.quiet(cmd), Detail: detail})
 }
 
 // sendRequest sends the client's current request to the leader it believes
@@ -149,22 +152,35 @@ func (s *Sim) sendRequest(c *simClient, retry bool) {
 	op.target, op.sentAt, op.noLeader = target, s.now, false
 	op.retryAt = s.now + s.cfg.RequestTimeout
 	if retry {
-		s.recordClient(c, EvClientRetry, target, fmt.Sprintf("%s and sends it again, to n%d", why, target))
+		s.recordClient(c, EvClientRetry, target, op.cmd, fmt.Sprintf("%s and sends it again, to n%d", why, target))
 	} else {
-		s.recordClient(c, EvClientStart, target, fmt.Sprintf("%s (request #%d)", s.service.describe(op.cmd), c.seq))
+		s.recordClient(c, EvClientStart, target, op.cmd, fmt.Sprintf("%s (request #%d)", s.service.describe(op.cmd), c.seq))
 	}
 	s.send(envelope{req: &clientRequest{client: c.idx, seq: c.seq, cmd: op.cmd, to: target}})
 }
 
 // deliverRequest hands a client request to a node's replica.
 func (s *Sim) deliverRequest(req *clientRequest) {
+	if s.cutOff(req.client) {
+		return
+	}
 	sn := s.nodes[req.to-1]
 	if sn.rep == nil {
 		s.stats.LostToCrash++
 		return
 	}
 	s.stats.Delivered++
-	s.submit(sn, req.cmd, &ticketInfo{client: req.client, seq: req.seq})
+	s.submit(sn, req.cmd, &ticketInfo{client: req.client, seq: req.seq, cmd: req.cmd})
+}
+
+// cutOff reports whether a client cannot reach this cluster right now, so
+// that a message from it or to it is lost.
+func (s *Sim) cutOff(client int) bool {
+	if c := s.clients[client]; c.cut == nil || !c.cut() {
+		return false
+	}
+	s.stats.Partitioned++
+	return true
 }
 
 // submit hands a command to a node's replica: a client's request, or, if
@@ -182,7 +198,7 @@ func (s *Sim) submit(sn *simNode, cmd any, from *ticketInfo) {
 		s.respond(sn, *resp)
 	} else {
 		st := sn.rep.Status()
-		ev := Event{Kind: EvPropose, Node: sn.id, Term: st.Term, First: st.LastIndex, Last: st.LastIndex, Detail: what}
+		ev := Event{Kind: EvPropose, Node: sn.id, Term: st.Term, First: st.LastIndex, Last: st.LastIndex, Quiet: s.service.quiet(cmd), Detail: what}
 		// A crash in the middle of a client's request: before the new entry
 		// is saved, or after it is saved and sent but before it commits.
 		early, late := " right after taking "+whose+" request into its log, before saving it",
@@ -210,11 +226,15 @@ func (s *Sim) respond(sn *simNode, r replica.ResponseOf[any]) {
 		return
 	}
 	delete(sn.tickets, r.Ticket)
+	s.service.answering(s, sn, info.cmd, r.Err)
 	s.send(envelope{resp: &clientResponse{client: info.client, seq: info.seq, from: sn.id, res: r.Result, err: r.Err}})
 }
 
 // deliverResponse hands an answer to a client.
 func (s *Sim) deliverResponse(resp *clientResponse) {
+	if s.cutOff(resp.client) {
+		return
+	}
 	s.stats.Delivered++
 	c := s.clients[resp.client]
 	if c.op == nil || c.seq != resp.seq {
@@ -227,12 +247,12 @@ func (s *Sim) deliverResponse(resp *clientResponse) {
 	case errors.As(resp.err, &notLeader):
 		c.leader = notLeader.Leader
 		if notLeader.Leader == 0 {
-			s.recordClient(c, EvClientRedirect, resp.from, "that no leader is known yet")
+			s.recordClient(c, EvClientRedirect, resp.from, c.op.cmd, "that no leader is known yet")
 			c.op.retryAt = min(c.op.retryAt, s.now+3) // ask again soon
 			c.op.noLeader = true
 			return
 		}
-		s.recordClient(c, EvClientRedirect, resp.from, fmt.Sprintf("to ask n%d", notLeader.Leader))
+		s.recordClient(c, EvClientRedirect, resp.from, c.op.cmd, fmt.Sprintf("to ask n%d", notLeader.Leader))
 		s.sendRequest(c, false)
 	case errors.Is(resp.err, replica.ErrProposalDropped):
 		c.leader = 0
@@ -254,7 +274,7 @@ func (s *Sim) finishOp(c *simClient, resp *clientResponse) {
 	s.stats.OpsDone++
 	c.leader = resp.from
 	c.op = nil
-	s.recordClient(c, EvClientDone, resp.from, fmt.Sprintf("%s → %s, after %d ticks", s.service.describe(op.cmd),
+	s.recordClient(c, EvClientDone, resp.from, op.cmd, fmt.Sprintf("%s → %s, after %d ticks", s.service.describe(op.cmd),
 		s.service.describeAnswer(op.cmd, resp.res, resp.err), s.now-op.started))
 	if c.done != nil {
 		c.done(resp)
@@ -270,7 +290,7 @@ func (s *Sim) giveUp(c *simClient) {
 	h.note += fmt.Sprintf(", given up at tick %d", s.now)
 	s.stats.OpsUnknown++
 	c.op = nil
-	s.recordClient(c, EvClientGaveUp, 0, fmt.Sprintf("%s (request #%d) after %d ticks", s.service.describe(op.cmd), c.seq, s.now-op.started))
+	s.recordClient(c, EvClientGaveUp, 0, op.cmd, fmt.Sprintf("%s (request #%d) after %d ticks", s.service.describe(op.cmd), c.seq, s.now-op.started))
 	if c.done != nil {
 		c.done(nil)
 	}

@@ -68,6 +68,9 @@ var all = []struct {
 	{ReadWithoutHeartbeat, "read-without-heartbeat", "serve ReadIndex reads without a heartbeat round confirming leadership"},
 	{UnstableRebalance, "unstable-rebalance", "rebalance shards in an order that differs from node to node, as a loop over a Go map does"},
 	{ServeUnowned, "serve-unowned", "let a data group serve shards that belong to another group"},
+	{ServeAfterHandoff, "serve-after-handoff", "let a data group go on serving a shard after handing it over"},
+	{LoseRetryRecords, "lose-retry-records", "hand a shard over without what recognises retried requests"},
+	{DeleteTooEarly, "delete-too-early", "delete a shard as soon as it is sent, before the new owner has saved it"},
 }
 
 // Has reports whether every bug in b is in s.

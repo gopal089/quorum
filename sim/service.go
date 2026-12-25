@@ -35,13 +35,31 @@ type service interface {
 	// sender returns the client and sequence number of a log entry's
 	// command, or zeros if it has none.
 	sender(data []byte) (client, seq uint64)
+	// quiet reports whether a command is not worth reading about, and
+	// quietEntry the same for a log entry. Their events are marked as quiet.
+	quiet(cmd any) bool
+	quietEntry(data []byte) bool
+	// The next three are for checks that only make sense for this service.
 	// applied is called after node sn has applied entries or installed a
-	// snapshot, for checks that only make sense for this service.
+	// snapshot, and committed once for every entry, when the first node
+	// applies it. answering is called when a node sends the outcome of a
+	// client's command, which is an error or not.
 	applied(s *Sim, sn *simNode, installed bool)
+	committed(s *Sim, sn *simNode, e raft.Entry)
+	answering(s *Sim, sn *simNode, cmd any, err error)
 	// check checks what the clients saw for linearizability, giving up
 	// after timeout (0 means no limit).
 	check(history []clientRecord, timeout time.Duration) checker.Result
 }
+
+// plainService has the parts of a service that only some services need.
+type plainService struct{}
+
+func (plainService) quiet(any) bool                       { return false }
+func (plainService) quietEntry([]byte) bool               { return false }
+func (plainService) applied(*Sim, *simNode, bool)         {}
+func (plainService) committed(*Sim, *simNode, raft.Entry) {}
+func (plainService) answering(*Sim, *simNode, any, error) {}
 
 // clientRecord is one client operation, written down as the client saw it.
 type clientRecord struct {

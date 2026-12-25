@@ -43,7 +43,10 @@ func (r Result) SameAnswer(other Result) bool {
 // String describes r in a few words: the configuration, or how far the
 // groups have come.
 func (r Result) String() string {
-	if r.Groups == nil {
+	switch {
+	case r.Groups == nil && r.Config.Groups == nil: // the answer to a FINISH
+		return "noted"
+	case r.Groups == nil:
 		return r.Config.String()
 	}
 	parts := make([]string, 0, len(r.Groups))

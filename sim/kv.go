@@ -14,6 +14,7 @@ import (
 // kvService is the key-value store. Its clients put, append to, get and
 // delete a few keys.
 type kvService struct {
+	plainService
 	keys int // how many different keys
 }
 
@@ -75,8 +76,6 @@ func (kvService) sender(data []byte) (client, seq uint64) {
 	}
 	return cmd.ClientID, cmd.Seq
 }
-
-func (kvService) applied(*Sim, *simNode, bool) {}
 
 func (kvService) check(history []clientRecord, timeout time.Duration) checker.Result {
 	return checker.Check(kvHistory(history), timeout)

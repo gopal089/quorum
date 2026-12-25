@@ -50,7 +50,7 @@ func registerOptions(fs *flag.FlagSet, o *options) {
 	fs.IntVar(&o.ops, "ops", 10, "how many client operations the story profile runs")
 	fs.IntVar(&o.ops, "writes", 10, "older name for -ops")
 	fs.BoolVar(&o.check, "check", false, "check the run: Raft's safety properties and linearizability (Porcupine); print PASS or FAIL")
-	fs.BoolVar(&o.events, "events", false, "with -check, also print every event")
+	fs.BoolVar(&o.events, "events", false, "print every event: with -check, and with -data-groups also the ones that the story leaves out")
 	fs.StringVar(&o.viz, "viz", "", "where to save Porcupine's HTML view if linearizability fails (default: a file in the temp directory)")
 }
 
@@ -83,7 +83,13 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return printCheck(stdout, s, p, opts)
 	}
 	printHeader(stdout, cfg, p, opts.ticks)
-	fmt.Fprint(stdout, s.EventLog())
+	if sharded, ok := s.(*sim.Sharded); ok && !opts.events {
+		story, left := sharded.Story()
+		fmt.Fprint(stdout, story)
+		fmt.Fprintf(stdout, "\n(Left out: %d events about shards without data on the move, and about questions to the shard\ncontroller. -events shows them too.)\n", left)
+	} else {
+		fmt.Fprint(stdout, s.EventLog())
+	}
 	printSummary(stdout, s, cfg)
 	if len(s.Violations()) > 0 {
 		return errFail
@@ -142,6 +148,14 @@ func parseFlags(args []string, stderr io.Writer) (sim.Config, sim.Profile, optio
 	if !given["ticks"] {
 		opts.ticks = p.Ticks
 	}
+	if name == "story" && scratch.DataGroups > 0 {
+		// There are several clusters to read about now, and it takes a while
+		// until shards move. So the run is longer, and calmer.
+		if !given["ticks"] {
+			opts.ticks *= 2
+		}
+		cfg.LeaderCrashEvery, cfg.SnapshotEvery, cfg.KeepEntries = 250, 50, 5
+	}
 	if name == "story" && !given["op-rate"] && !given["max-ops"] && !given["clients"] {
 		// Spread the operations over about the first two thirds of the run
 		// (an operation waits while there is no leader), so the last ones
@@ -178,8 +192,10 @@ func printCheck(w io.Writer, s sim.Simulation, p sim.Profile, opts options) erro
 	fmt.Fprintf(w, "and %d client operations: %d answered, %d given up on (outcome unknown).\n",
 		st.Ops, st.OpsDone, st.OpsUnknown)
 	if cfg.DataGroups > 0 {
-		fmt.Fprintf(w, "The shard controller made %d configurations, and the data groups refused %d requests\n", st.Configs, st.WrongGroup)
-		fmt.Fprintf(w, "for keys that belong to another group.\n")
+		fmt.Fprintf(w, "The shard controller made %d configurations. Because of them, %d shards moved to another group,\n", st.Configs, st.Moves)
+		fmt.Fprintf(w, "%d of them with data. Groups refused %d requests for shards that they did not serve, and\n", st.DataMoves, st.WrongGroup)
+		fmt.Fprintf(w, "recognised %d retried requests that another group had carried out before the shard moved.\n", st.Recognised)
+		fmt.Fprintf(w, "%d groups were shut down for good after they had left, and replaced by empty ones.\n", st.Retired)
 	}
 	fmt.Fprintln(w)
 	if opts.events {
@@ -187,6 +203,10 @@ func printCheck(w io.Writer, s sim.Simulation, p sim.Profile, opts options) erro
 	}
 
 	failed := false
+	lost := ""
+	if sharded, ok := s.(*sim.Sharded); ok {
+		lost = sharded.LostData()
+	}
 	if v := s.Violations(); len(v) > 0 {
 		failed = true
 		fmt.Fprintf(w, "Safety (Raft's guarantees, checked during the run): FAIL\n")
@@ -207,8 +227,13 @@ func printCheck(w io.Writer, s sim.Simulation, p sim.Profile, opts options) erro
 		if cfg.DataGroups > 0 {
 			fmt.Fprintf(w, "  The shard controller's nodes made the same %d configurations, each one evenly spread\n", st.Configs)
 			fmt.Fprintf(w, "  and with as few shards moved as possible.\n")
-			fmt.Fprintf(w, "  Every data group served and stored only the keys of its own shards.\n")
+			fmt.Fprintf(w, "  Every group followed them in order. No shard was ever served by two groups, and whenever\n")
+			fmt.Fprintf(w, "  one moved, everything in it moved, before the old copy was deleted.\n")
 		}
+	}
+	if lost != "" {
+		failed = true
+		fmt.Fprintf(w, "\nData: FAIL\n  At the end of the run, %s.\n", lost)
 	}
 
 	res := s.CheckLinearizable(time.Minute)
@@ -345,8 +370,9 @@ func printHeader(w io.Writer, cfg sim.Config, p sim.Profile, ticks int) {
 		fmt.Fprintf(w, "  Service:  the shard controller, with %d shards. Clients add and remove %d different groups.\n", shard.Count, cfg.Groups)
 	}
 	if cfg.DataGroups > 0 {
-		fmt.Fprintf(w, "  Shards:   %d, divided over the groups g1 to g%d. %d admins (a1, ...) add and remove groups, up to g%d.\n",
-			shard.Count, cfg.DataGroups, cfg.Admins, cfg.Groups)
+		fmt.Fprintf(w, "  Shards:   %d, divided over the groups g1 to g%d. %d admins (a1, ...) add and remove groups, so shards\n",
+			shard.Count, cfg.DataGroups, cfg.Admins)
+		fmt.Fprintf(w, "            have to move, up to %d bytes at a time.\n", cfg.PieceSize)
 	}
 	if cfg.Bugs != 0 {
 		fmt.Fprintf(w, "  BUG:      planted bug %s (%s).\n", cfg.Bugs, cfg.Bugs.Describe())
@@ -393,7 +419,7 @@ func printSummary(w io.Writer, s sim.Simulation, cfg sim.Config) {
 			st.Ops, st.OpsDone, st.OpsUnknown, st.Retries)
 	}
 	if st.WrongGroup > 0 {
-		fmt.Fprintf(w, "             %d requests reached a group that does not own the key, and were refused\n", st.WrongGroup)
+		fmt.Fprintf(w, "             %d requests reached a group that did not serve the key, and were refused\n", st.WrongGroup)
 	}
 	if sharded, ok := s.(*sim.Sharded); ok {
 		printGroups(w, sharded)
@@ -412,7 +438,7 @@ func printSummary(w io.Writer, s sim.Simulation, cfg sim.Config) {
 		fmt.Fprintln(w, "             every leader had every committed entry, and every node applied the same")
 		fmt.Fprintln(w, "             commands in the same order.")
 		if cfg.DataGroups > 0 {
-			fmt.Fprintln(w, "             Every group served and stored only the keys of its own shards.")
+			fmt.Fprintln(w, "             No shard was ever served by two groups, and nothing got lost when one moved.")
 		}
 	}
 	flags := ""
@@ -426,21 +452,31 @@ func printSummary(w io.Writer, s sim.Simulation, cfg sim.Config) {
 	fmt.Fprintf(w, "Or check a harsher run for linearizability: go run ./cmd/quorum-sim %s-seed %d -check\n", flags, cfg.Seed)
 }
 
-// printGroups says which configurations a sharded Quorum ended with, and
-// what each group stores.
+// printGroups says how far each group of a sharded Quorum has come in the
+// end, and what it stores.
 func printGroups(w io.Writer, s *sim.Sharded) {
 	configs := s.Configs()
-	if len(configs) <= int(shard.InUse) {
+	if len(configs) == 1 {
 		fmt.Fprintln(w, "  Shards:    no group ever joined, so nothing could be stored")
 		return
 	}
-	fmt.Fprintf(w, "  Shards:    in use is %v\n", configs[shard.InUse])
-	if newest := configs[len(configs)-1]; newest.Num > shard.InUse {
-		fmt.Fprintf(w, "             the newest is %v; groups stay on %d until data can move\n", newest, shard.InUse)
+	st := s.Stats()
+	fmt.Fprintf(w, "  Shards:    %d moved to another group, %d of them with data", st.Moves, st.DataMoves)
+	if st.Retired > 0 {
+		fmt.Fprintf(w, "; %d group(s) shut down for good after they had left", st.Retired)
 	}
+	fmt.Fprintf(w, "\n             the newest is %v\n", configs[len(configs)-1])
 	data := s.Data()
 	for i, id := range slices.Sorted(maps.Keys(data)) {
-		fmt.Fprintf(w, "  %-9s  g%d stores %s\n", pick(i == 0, "Data:", ""), id, listData(data[id]))
+		num, finished := s.GroupConfig(id)
+		at := "has no configuration"
+		switch {
+		case num > 0 && finished:
+			at = fmt.Sprintf("has finished configuration %d", num)
+		case num > 0:
+			at = fmt.Sprintf("is still busy with configuration %d", num)
+		}
+		fmt.Fprintf(w, "  %-9s  g%d %s, and stores %s\n", pick(i == 0, "Data:", ""), id, at, listData(data[id]))
 	}
 }
 

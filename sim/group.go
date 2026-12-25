@@ -8,34 +8,22 @@ import (
 
 	"github.com/gopal089/quorum/checker"
 	"github.com/gopal089/quorum/group"
+	"github.com/gopal089/quorum/kv"
+	"github.com/gopal089/quorum/raft"
 	"github.com/gopal089/quorum/replica"
 	"github.com/gopal089/quorum/shard"
 )
 
 // groupService is a data group of a sharded Quorum: a key-value store that
-// serves only the shards its group owns.
-//
-// It is also the referee for what is special about a data group (the
-// ShardOwnership property): every node must go by the configuration in use,
-// exactly as the shard controller made it, and must hold no key of a shard
-// that this configuration gives to another group.
+// serves only some shards, which it gets from other groups and hands over to
+// them. The referee, which all groups share, watches what they do.
 type groupService struct {
 	kvService
-	id shard.GroupID
-	// official returns the configuration in use as the shard controller made
-	// it, or false if there is none yet.
-	official func() (shard.Config, bool)
-
-	checked  map[uint64]bool // nodes whose configuration was looked at since they last got one
-	serving  bool            // a node has gone by the configuration
-	reported map[string]bool // keys that were found in the wrong group
+	id      shard.GroupID
+	referee *shardReferee
 }
 
 type groupReplica = untyped[group.Command, group.Result, *group.State]
-
-func newGroupService(id shard.GroupID, official func() (shard.Config, bool)) *groupService {
-	return &groupService{id: id, official: official, checked: make(map[uint64]bool), reported: make(map[string]bool)}
-}
 
 func (g *groupService) boot(cfg replica.Config) (anyReplica, error) {
 	state := group.NewStateWithBugs(cfg.Bugs)
@@ -43,16 +31,28 @@ func (g *groupService) boot(cfg replica.Config) (anyReplica, error) {
 	if err != nil {
 		return nil, err
 	}
-	g.checked[cfg.Raft.ID] = false
 	return groupReplica{m, state}, nil
 }
 
 func (g *groupService) describe(cmd any) string {
 	c := cmd.(group.Command)
-	if c.Adopt != nil {
+	switch {
+	case c.Adopt != nil && c.Adopt.Start:
+		return fmt.Sprintf("configuration %d, to start with", c.Adopt.Config.Num)
+	case c.Adopt != nil:
 		return fmt.Sprintf("configuration %d", c.Adopt.Config.Num)
+	case c.Stop != nil:
+		return fmt.Sprintf("stop(shard %d)", c.Stop.Shard)
+	case c.Drop != nil:
+		return fmt.Sprintf("delete(shard %d)", c.Drop.Shard)
+	case c.Piece != nil && len(c.Piece.Data) == 0:
+		return fmt.Sprintf("the question how much of shard %d is there", c.Piece.Shard)
+	case c.Piece != nil:
+		p := c.Piece
+		return fmt.Sprintf("shard %d, bytes %d-%d of %d", p.Shard, p.Offset+1, p.Offset+uint64(len(p.Data)), p.Total)
+	default:
+		return describeCommand(c.KV)
 	}
-	return describeCommand(c.KV)
 }
 
 func (g *groupService) describeEntry(data []byte) string {
@@ -63,17 +63,53 @@ func (g *groupService) describeEntry(data []byte) string {
 	if err := cmd.UnmarshalBinary(data); err != nil {
 		return fmt.Sprintf("%q", data)
 	}
-	if cmd.Adopt != nil {
-		return g.describe(cmd)
+	if cmd.KV.ClientID != 0 {
+		return fmt.Sprintf("c%d's %s", cmd.KV.ClientID, describeCommand(cmd.KV))
 	}
-	return fmt.Sprintf("c%d's %s", cmd.KV.ClientID, describeCommand(cmd.KV))
+	return g.describe(cmd)
 }
 
 func (g *groupService) describeAnswer(cmd, res any, err error) string {
-	if err != nil {
-		return "refused, " + strings.TrimPrefix(err.Error(), "shard: ")
+	c := cmd.(group.Command)
+	switch {
+	case err != nil:
+		return "refused, " + err.Error()
+	case c.Piece != nil:
+		r := res.(group.Result).Receipt
+		switch {
+		case r.Done:
+			return "all of it is there"
+		case r.Config < c.Piece.Config:
+			return fmt.Sprintf("not ready, it is still at configuration %d", r.Config)
+		default:
+			return fmt.Sprintf("ready for byte %d", r.Next+1)
+		}
+	default:
+		return g.kvService.describeAnswer(c.KV, res.(group.Result).KV, nil)
 	}
-	return g.kvService.describeAnswer(cmd.(group.Command).KV, res.(group.Result).KV, nil)
+}
+
+// quiet: moving a shard without any data is just as important, but not worth
+// reading about.
+func (g *groupService) quiet(cmd any) bool {
+	c := cmd.(group.Command)
+	var id group.MoveID
+	switch {
+	case c.Stop != nil:
+		id = *c.Stop
+	case c.Drop != nil:
+		id = *c.Drop
+	case c.Piece != nil:
+		id = c.Piece.MoveID
+	default:
+		return false
+	}
+	return isEmpty(g.referee.truth[id.Shard])
+}
+
+func (g *groupService) quietEntry(data []byte) bool {
+	var cmd group.Command
+	return len(data) > 0 && cmd.UnmarshalBinary(data) == nil && g.quiet(cmd)
 }
 
 // isAnswer: "wrong group" is an answer: it sends the client elsewhere.
@@ -97,46 +133,27 @@ func (*groupService) check([]clientRecord, time.Duration) checker.Result {
 	return checker.Result{Linearizable: true}
 }
 
-func (g *groupService) applied(s *Sim, sn *simNode, installed bool) {
-	state := sn.rep.(groupReplica).state
-	official, known := g.official()
-	if num := state.Config().Num; num != 0 && (installed || !g.checked[sn.id]) {
-		g.checked[sn.id] = true
-		switch {
-		case !known:
-			s.violation(ShardOwnership, fmt.Sprintf("n%d goes by configuration %d, which the shard controller has not made", sn.id, num))
-		case state.ID() != g.id || !state.Config().Equal(official):
-			s.violation(ShardOwnership, fmt.Sprintf("n%d goes by %v as group %d, but the shard controller made %v",
-				sn.id, state.Config(), state.ID(), official))
-		case !g.serving:
-			g.serving = true
-			s.record(Event{Kind: EvAdopt, Node: sn.id, Term: sn.rep.Status().Term,
-				Detail: fmt.Sprintf("%v from now on: g%d serves %d shards", official, g.id, official.Owned()[g.id])})
-		}
-	}
-	for i := range shard.Count {
-		store := state.Shard(i)
-		if store == nil {
-			continue
-		}
-		for _, key := range store.Keys() {
-			if why := g.notOurs(key, official, known); why != "" && !g.reported[key] {
-				g.reported[key] = true
-				s.violation(ShardOwnership, fmt.Sprintf("n%d of g%d stores %s, but %s", sn.id, g.id, key, why))
-			}
-		}
-	}
+func (g *groupService) committed(s *Sim, sn *simNode, e raft.Entry) {
+	g.referee.committed(g.id, s, sn, e)
 }
 
-// notOurs says why this group must not serve key, or returns "" if it may.
-func (g *groupService) notOurs(key string, official shard.Config, known bool) string {
-	i := shard.Of(key)
-	switch {
-	case !known:
-		return "there is no configuration yet"
-	case official.Shards[i] != g.id:
-		return fmt.Sprintf("shard %d belongs to g%d in configuration %d", i, official.Shards[i], official.Num)
-	default:
-		return ""
-	}
+func (g *groupService) answering(s *Sim, sn *simNode, cmd any, err error) {
+	g.referee.answering(g.id, s, sn, cmd.(group.Command), err)
 }
+
+func (g *groupService) applied(s *Sim, sn *simNode, _ bool) { g.referee.applied(g.id, s, sn) }
+
+// describeShard names a shard and what it has, such as "shard 63 (k0, k7)".
+func describeShard(i int, store *kv.Store) string {
+	if isEmpty(store) {
+		return fmt.Sprintf("shard %d", i)
+	}
+	keys := "no keys left"
+	if store.Len() > 0 {
+		keys = strings.Join(store.Keys(), ", ")
+	}
+	return fmt.Sprintf("shard %d (%s)", i, keys)
+}
+
+// isEmpty reports whether nobody has ever written to a shard.
+func isEmpty(store *kv.Store) bool { return store.Len() == 0 && store.Sessions() == 0 }

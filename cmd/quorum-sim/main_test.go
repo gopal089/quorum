@@ -145,28 +145,40 @@ func TestControllerCheck(t *testing.T) {
 }
 
 func TestShardedStory(t *testing.T) {
-	args := []string{"-data-groups", "2", "-seed", "10", "-ops", "8"}
+	args := []string{"-data-groups", "3", "-seed", "64", "-ops", "10"}
 	story, err := runSim(t, args...)
 	if err != nil {
 		t.Fatalf("run: %v\n%s", err, story)
 	}
 	for _, want := range []string{
-		"Simulating a shard controller and 2 data groups, of 3 Raft nodes each, for 300 ticks with seed 10 (story profile)",
-		"8 operations in all (put, get, append, delete), each sent to the group they think owns the key",
-		"64, divided over the groups g1 to g2. 2 admins (a1, ...) add and remove groups, up to g3",
-		"in every cluster, the leader crashes every 100 ticks",
-		"goes by configuration 1 ", "  Leaders:   controller, term 1: n", "             g2, term 1: n",
-		"requests reached a group that does not own the key, and were refused",
-		"  Shards:    in use is configuration 1 (shards per group: g1 32, g2 32)", "groups stay on 1 until data can move",
-		"  Data:      g1 stores k", "             g2 stores k", "Every group served and stored only the keys of its own shards",
-		"go run ./cmd/quorum-sim -data-groups 2 -seed 11",
+		"Simulating a shard controller and 3 data groups, of 3 Raft nodes each, for 600 ticks with seed 64 (story profile)",
+		"10 operations in all (put, get, append, delete), each sent to the group they think owns the key",
+		"64, divided over the groups g1 to g3. 2 admins (a1, ...) add and remove groups, so shards",
+		"in every cluster, the leader crashes every 250 ticks",
+		"goes by configuration 1 ", "goes by configuration 2 ", " stops serving shard ", " has all of shard ", " deletes its copy of shard ",
+		"SHUT DOWN for good", "NEW SERVERS start",
+		"  Leaders:   controller, term 1: n", "             g2, term 1: n", "             g3, term 1: n",
+		"requests reached a group that did not serve the key, and were refused",
+		" moved to another group, ", " of them with data; 1 group(s) shut down for good after they had left", "             the newest is configuration ",
+		"  Data:      g1 has finished configuration ", "             g2 has ", " and stores k",
+		"No shard was ever served by two groups, and nothing got lost when one moved",
+		"(Left out: ", "go run ./cmd/quorum-sim -data-groups 3 -seed 65",
 	} {
 		if !strings.Contains(story, want) {
-			t.Errorf("output has no %q:\n%s", want, story)
+			t.Errorf("output has no %q", want)
 		}
+	}
+	if strings.Contains(story, "operator sends groups()") {
+		t.Error("the story is full of routine questions")
+	}
+	if t.Failed() {
+		t.Log(story)
 	}
 	if again, _ := runSim(t, args...); again != story {
 		t.Error("the same seed printed a different story")
+	}
+	if all, err := runSim(t, append(args, "-events")...); err != nil || !strings.Contains(all, "operator sends groups()") || len(all) < len(story)*5/4 {
+		t.Errorf("-events does not show everything: %d bytes, the story has %d (%v)", len(all), len(story), err)
 	}
 	short, err := runSim(t, "-data-groups", "2", "-seed", "10", "-ticks", "20")
 	if err != nil || !strings.Contains(short, "no group ever joined") || !strings.Contains(short, "Safety:    OK") {
@@ -179,29 +191,38 @@ func TestShardedCheck(t *testing.T) {
 	if err != nil {
 		t.Fatalf("-check on correct code: %v\n%s", err, out)
 	}
-	for _, want := range []string{"sharded profile", "the data groups refused ", "The shard controller's nodes made the same",
-		"Every data group served and stored only the keys of its own shards", "one copy of the data and of the shard controller", "RESULT: PASS"} {
+	for _, want := range []string{"sharded profile", "shards moved to another group,", " of them with data. Groups refused ", "The shard controller's nodes made the same",
+		"No shard was ever served by two groups, and whenever", "one copy of the data and of the shard controller", "RESULT: PASS"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output has no %q:\n%s", want, out)
 		}
 	}
 	// A failing run is explained and can be replayed, whichever way it was
 	// asked for.
-	for _, args := range [][]string{{"-data-groups", "3"}, {"-profile", "sharded"}, {"-profile", "check", "-data-groups", "2"}} {
+	for _, tc := range []struct {
+		args []string
+		want []string
+	}{
+		{[]string{"-data-groups", "3", "-bugs", "serve-unowned"}, []string{"SAFETY VIOLATION (Shard Ownership)", "Linearizability (Porcupine): FAIL", "Two groups that both serve a key"}},
+		{[]string{"-profile", "sharded", "-bugs", "serve-after-handoff"}, []string{"SAFETY VIOLATION (Shard Ownership)", "but nobody serves shard"}},
+		{[]string{"-profile", "sharded", "-bugs", "lose-retry-records"}, []string{"SAFETY VIOLATION (No Data Lost)", "it does not know the clients' latest requests"}},
+		{[]string{"-data-groups", "3", "-bugs", "delete-too-early"}, []string{"SAFETY VIOLATION (No Data Lost)", "but no other group has all of it"}},
+		{[]string{"-profile", "check", "-data-groups", "2", "-bugs", "serve-unowned"}, []string{"SAFETY VIOLATION (Shard Ownership)"}},
+	} {
 		viz := filepath.Join(t.TempDir(), "viz.html")
-		out, err := runSim(t, append(args, "-seed", "1", "-check", "-bugs", "serve-unowned", "-viz", viz)...)
+		out, err := runSim(t, append(tc.args, "-seed", "1", "-check", "-viz", viz)...)
 		if !errors.Is(err, errFail) {
-			t.Fatalf("%v with a planted bug: %v, want a failure\n%s", args, err, out)
+			t.Fatalf("%v: %v, want a failure\n%s", tc.args, err, out)
 		}
-		for _, want := range []string{"SAFETY VIOLATION (Shard Ownership)", "belongs to g", "Linearizability (Porcupine): FAIL", "Two groups that both serve a key"} {
+		for _, want := range tc.want {
 			if !strings.Contains(out, want) {
-				t.Errorf("%v: output has no %q:\n%s", args, want, out)
+				t.Errorf("%v: output has no %q:\n%s", tc.args, want, out)
 			}
 		}
 		_, replay, _ := strings.Cut(out, "Replay: go run ./cmd/quorum-sim ")
 		replay, _, _ = strings.Cut(replay, "\n")
 		if again, err := runSim(t, append(strings.Fields(replay), "-viz", viz)...); !errors.Is(err, errFail) || again != out {
-			t.Errorf("the replay command of %v, %q, printed something else (%v)", args, replay, err)
+			t.Errorf("the replay command of %v, %q, printed something else (%v)", tc.args, replay, err)
 		}
 	}
 }

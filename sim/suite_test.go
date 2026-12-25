@@ -26,7 +26,15 @@ const (
 	Panic           = "Panic"
 )
 
-var allProperties = []string{ElectionSafety, LogMatching, LeaderCompleteness, StateMachineSafety, Rebalancing, ShardOwnership, Linearizability, Simulator, Panic}
+var allProperties = []string{ElectionSafety, LogMatching, LeaderCompleteness, StateMachineSafety, Rebalancing, ShardOwnership, NoDataLost, Linearizability, Simulator, Panic}
+
+// TestMain lets the garbage collector wait for longer. The simulator makes a
+// lot of garbage and keeps little, so with the usual setting it spends a
+// third of its time on cleaning up after itself.
+func TestMain(m *testing.M) {
+	debug.SetGCPercent(400)
+	os.Exit(m.Run())
+}
 
 // seedCount is how many seeds a suite test runs: $QUORUM_SIM_SEEDS if set
 // (the weekly CI job sets 100000), otherwise def, or a tenth of it with
@@ -112,6 +120,11 @@ func runOne(p Profile, cfg Config) (o outcome) {
 		}
 		if d := logMatchingProblem(c); d != "" && !seen[LogMatching] {
 			o.problems = append(o.problems, problem{LogMatching, d})
+		}
+	}
+	if sharded, ok := s.(*Sharded); ok && !seen[NoDataLost] {
+		if lost := sharded.LostData(); lost != "" {
+			o.problems = append(o.problems, problem{NoDataLost, "at the end of the run, " + lost})
 		}
 	}
 	o.lin = s.CheckLinearizable(time.Minute)
@@ -224,6 +237,11 @@ func (st *suiteTotals) add(o outcome) {
 	st.Repeated += s.Repeated
 	st.Configs += s.Configs
 	st.WrongGroup += s.WrongGroup
+	st.LateRefusals += s.LateRefusals
+	st.Moves += s.Moves
+	st.DataMoves += s.DataMoves
+	st.Recognised += s.Recognised
+	st.Retired += s.Retired
 	for _, c := range o.sim.Clusters() {
 		st.contested += contestedTerms(c.Events())
 	}
@@ -240,7 +258,8 @@ func (st *suiteTotals) String() string {
 		s += fmt.Sprintf(", %d shard configurations made", st.Configs)
 	}
 	if st.WrongGroup > 0 {
-		s += fmt.Sprintf(", %d requests refused by the wrong group", st.WrongGroup)
+		s += fmt.Sprintf(", %d requests refused by the wrong group (%d of them only when their turn in the log came), %d shards moved (%d with data), %d retried requests recognised by a shard's new owner, %d groups shut down for good after they had left",
+			st.WrongGroup, st.LateRefusals, st.Moves, st.DataMoves, st.Recognised, st.Retired)
 	}
 	return s
 }
@@ -437,13 +456,18 @@ func TestShardController(t *testing.T) {
 
 // TestShardedQuorum runs the sharded profile (1,000 seeds by default): a
 // shard controller and three data groups, with crashes, power cuts and
-// partitions in each of the four clusters. Admins add and remove groups all
-// the time, and clients keep sending requests to groups that do not own the
-// key. On top of what is checked in every single cluster:
+// partitions in each of the four clusters, and between them. Admins add and
+// remove groups all the time, so shards are always on the move, and clients
+// have to find them. Groups that have left are shut down as soon as the
+// shard controller allows it, lose their disks, and come back empty. On top
+// of what is checked in every single cluster:
 //
-//   - Shard Ownership: every group goes by the first configuration that has
-//     groups, exactly as the shard controller made it, and serves and stores
-//     only the keys of the shards it owns there.
+//   - Shard Ownership: every group goes through the configurations in order,
+//     exactly as the shard controller made them, one move at a time. It
+//     serves only shards that are its own, and never two groups serve one.
+//   - No Data Lost: whoever gets a shard gets everything in it, retry records
+//     included. The old copy is not deleted before that. Checked at every
+//     step, and once more at the end.
 //   - Linearizability: all groups together answer like one copy of the data,
 //     whichever groups a client had to try, and nothing is carried out twice.
 //     The shard controller's answers are checked as well.
@@ -453,8 +477,9 @@ func TestShardedQuorum(t *testing.T) {
 	failures, totals := runSuite(t, p, first, seeds)
 	reportByProperty(t, failures, seeds)
 	t.Logf("%d seeds (%d to %d): %s", seeds, first, first+int64(seeds)-1, totals)
-	if totals.Partitions < seeds*10 || totals.PowerCuts < seeds || totals.Installs < seeds || totals.Ops < seeds*25 ||
-		totals.WrongGroup < seeds*5 || totals.Configs < seeds*3 || totals.Repeated < seeds*3 {
+	if totals.Partitions < seeds*10 || totals.PowerCuts < seeds || totals.Installs < seeds || totals.Ops < seeds*50 ||
+		totals.WrongGroup < seeds*20 || totals.LateRefusals < seeds/4 || totals.Configs < seeds*5 || totals.Repeated < seeds*3 ||
+		totals.DataMoves < seeds*5 || totals.Recognised < seeds/5 || totals.Retired < seeds/3 {
 		t.Fatalf("the sharded settings are too gentle to prove anything: %s", totals)
 	}
 }
@@ -478,7 +503,7 @@ func TestPlantedBugsAreCaught(t *testing.T) {
 		switch b {
 		case bugs.UnstableRebalance:
 			suite = []string{"controller"}
-		case bugs.ServeUnowned:
+		case bugs.ServeUnowned, bugs.ServeAfterHandoff, bugs.LoseRetryRecords, bugs.DeleteTooEarly:
 			suite = []string{"sharded"}
 		}
 		t.Run(b.String(), func(t *testing.T) {
