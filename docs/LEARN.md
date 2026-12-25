@@ -2795,3 +2795,360 @@ go test -v -run 'Sharded|PlantedBugs|Unowned' ./sim
 
 The first command is the run with the refused request from above. The third
 one fails on purpose: it's planted bug (h).
+
+## 10. Sharding, part 3: moving shards
+
+### What we built
+
+- **Shards move.** A group that joins takes over its share of the data. A
+  group that leaves hands over everything it has. Clients keep reading and
+  writing all the time. The rule "everybody stays on the first configuration"
+  from section 9 is gone.
+- **A clear answer to "can I switch this group off now?"** `quorum-cli leave`
+  waits, and says `SAFE TO SHUT DOWN` when it is.
+- **A client that follows** a shard from group to group.
+- **Groups can come back.** A group that has left can join again, even on new
+  computers with empty disks.
+- **A simulator in which shards move all the time,** with two new rules to
+  watch and three new planted bugs: (i), (j) and (k).
+- **A tour** that shows all of it in ten seconds:
+  `scripts/shards.sh show-move`.
+
+### The life of a shard that moves
+
+The key "dog" is in shard 61, and group 2 has it. Now group 3 joins, and
+configuration 2 gives shard 61 to group 3. This is what happens:
+
+```
+ group 2, the old owner                               group 3, the new owner
+
+ serving   answers for shard 61
+ leaving   goes on answering
+                                 "are you ready?" ─►
+                                            ◄─ "no"
+                                 "are you ready?" ─►
+                                           ◄─ "yes"   arriving  says "not here yet"
+ stopped   says "wrong group"
+                                     first piece ──►
+                                        ◄─ "got it"
+                                      last piece ──►
+                                    ◄─ "got it all"   serving   answers for shard 61
+ gone      deletes its copy
+```
+
+Three things are true at every moment, and they are the whole idea:
+
+1. **Never do two groups answer for a shard.** Group 3 gets the last piece only
+   after group 2 has stopped. For a moment *nobody* answers. That's fine, the
+   client waits and asks again. Two groups that both answer would be a
+   disaster: each would take writes that the other one never hears of.
+2. **There is always a group with the whole shard,** on a majority of its
+   nodes. Group 2 deletes its copy only after group 3 has said "got it all".
+   And group 3 says that only when all of it is safely in its log.
+3. **The old owner goes on until the new one is ready.** If group 3 is down,
+   nothing breaks. Shard 61 just stays where it is for now.
+
+The other shards don't notice any of this. Each shard has a small key-value
+store of its own now. So one can be stopped, packed up and sent, and nobody
+has to touch the others.
+
+### One configuration at a time
+
+The controller can make configurations much faster than data can move. Say
+there are three new ones at once:
+
+```
+configuration 4:   shard 61 → g2
+configuration 5:   shard 61 → g3
+configuration 6:   shard 61 → g1
+```
+
+It's tempting to go straight to number 6. But who sends the data to g1 then?
+Is it still with g2? Or already with g3? Everybody would have to ask around.
+
+So every group goes through the configurations one at a time and in order. It
+starts the next one only when all of its shards have moved for this one. Then
+there's never a doubt: a shard always comes from its owner in the
+configuration before. g2 sends it to g3, and a little later g3 sends it to g1.
+That's one trip more than necessary, and it's worth it.
+
+### Every step is in a log
+
+What if the leader of group 2 crashes in the middle of a move? What it had in
+memory is gone. So everything that must not be forgotten goes through the
+group's Raft log first, like a write:
+
+| Entry | In the log of | From here on |
+|---|---|---|
+| configuration 2 | both groups | they know which shards come and go |
+| stop(shard 61) | group 2 | shard 61 isn't served there any more |
+| a piece of shard 61 | group 3 | the piece is safe. With the last one, group 3 serves the shard |
+| delete(shard 61) | group 2 | the copy is gone |
+
+The next leader finds in its log how far things are, and goes on from there:
+
+| The leader of group 2 crashes ... | The next leader ... |
+|---|---|
+| before "stop" | asks "are you ready?" again. The shard was served all the time |
+| after "stop" | asks group 3 how much it has, and sends the rest |
+| after the last piece | asks, hears "got it all", and deletes the copy |
+
+A new leader can't always know what the last one has just done. So a step can
+end up in a log twice. That does no harm: every step names its shard and its
+configuration, and if it isn't its turn, it changes nothing.
+
+### The retry records move along
+
+A store remembers the latest request of each client, so that a retry isn't
+done twice (section 5). But what if the retry goes to *another group*? Here it
+is in the simulator:
+
+```
+tick  131  g3   client c1 sends put(k0, "1.2;") (request #2) to n3
+tick  137  g3   n3 COMMITS entry 33: c1's put(k0, "1.2;"). ...
+tick  147  g3   n3 stops serving shard 63 (k0), which goes to g2
+tick  152  g2   n3 has all of shard 63 (k0), and serves it from now on
+tick  154  g3   client c1 sends put(k0, "1.2;") (request #2) to n3
+tick  156  g3   client c1 gets its answer: put(k0, "1.2;") → refused, wrong group:
+                shard 63 belongs to group 2 in configuration 2
+tick  157  g2   client c1 sends put(k0, "1.2;") (request #2) to n3
+tick  163  g2   n3 COMMITS entry 17: c1's put(k0, "1.2;"). ...
+tick  166  g2   client c1 gets its answer: put(k0, "1.2;") → ok
+```
+
+g3 carried out the write in tick 137, but the answer got lost. So the client
+asks again, and by now the shard is with g2. If only the keys and values had
+moved, g2 would think that this is a new request, and do it a second time.
+With an `append`, the text would then be there twice.
+
+So the retry records are a part of the shard. They travel with it, and g2
+sees: "request 2 of c1, that's done already", and just says ok.
+
+### When can you switch a group off?
+
+"When all of its shards are gone" sounds right. But there is a trap:
+
+```
+configuration 5:   g1 leaves, and sends its shards to g2 and g3. g2 saves the
+                   last one and says "got it all", but this answer gets lost.
+configuration 6:   g2 leaves too, and hands over everything to g3. It has
+                   nothing left.
+```
+
+If you switch g2 off now, g1 asks again: "do you have it all?" Nobody answers.
+g1 can't know that the shard has long moved on to g3. It keeps its copy, and
+asks and asks. You will never hear that g1 can be switched off, too.
+
+So two things must be true. The group has handed over everything. And nobody
+can still have a question for it, because every other group is done with the
+configurations that this group was a part of.
+
+The shard controller can tell, because every group reports when it has
+finished a configuration. You only have to wait for the last line:
+
+```
+$ quorum-cli leave 2
+configuration 3
+...
+Group 2 has to hand over its shards now. Keep its nodes running until it is safe to shut them down.
+  21 shards left to move
+  8 shards left to move
+Group 2 has handed over everything, and nobody needs it any more. It is SAFE TO SHUT DOWN now.
+```
+
+`quorum-cli status` says the same at any time.
+
+### The last group can't leave
+
+In part 1 it could. Then the shards belonged to nobody, which is fine as long
+as there's no data. Now it would mean "throw everything away", so the
+controller says no.
+
+That's why the run with seed 31 in section 8 looks a little different today.
+To repeat the runs of sections 8 and 9 exactly, go back to the code of that
+time with `git checkout 0496055`.
+
+### Groups that come back
+
+Group 2 has left and was switched off. A year later it joins again, with new,
+empty disks. It must not go through the old configurations again. In number 1
+it owned 32 shards, and it would start to serve them, all empty!
+
+So the first thing a new group asks the controller is: "How far was I?" There
+it starts.
+
+And what if a group has *not* left, still owns shards, and its nodes start
+with empty disks? Then its data is gone. The worst answer would be a friendly
+"no such key" to everything. So the group serves nothing, and its log says
+"group 1 cannot start without any data at configuration 1, because it owns 32
+shards there: is its data lost?"
+
+### How a client finds a shard on the move
+
+The newest configuration says where a shard *should* be. While the groups are
+busy moving, it can still be with an earlier owner. So "wrong group" comes with
+a hint: the configuration to go by for this shard.
+
+```
+client → g1    configuration 6 says that g1 has it
+g1:            wrong group, it's on its way to me. Go by configuration 5
+client → g3    configuration 5 says g3
+g3:            wrong group, it's on its way to me. Go by configuration 4
+client → g2    configuration 4 says g2
+g2:            here is your answer
+```
+
+If nobody has it, it's on its way right now. The client waits a moment, and
+starts again with the group that gets it.
+
+If a group doesn't answer at all, there's no hint. Then the client asks the
+controller how far that group has come.
+
+### Snapshots know about moves
+
+A node that restarts from a snapshot must still know that it has stopped
+serving shard 61. So the snapshot of a group has, for every shard: what is
+going on with it, its keys, its retry records, and the pieces that have
+arrived so far.
+
+What happens if you forget that? We tried. A stopped shard was served again
+after a restart, and 299 of 300 simulated runs failed.
+
+### How long is a shard away?
+
+We let 64 clients read all the time, one for each shard, while a third group
+joined. The table shows the slowest read of each shard. (Half of the shards
+were faster than the first number, none was slower than the second.)
+
+| All on one laptop | Little data | 1 MB in each shard |
+|---|---|---|
+| shards that moved | 60 ms, 79 ms | 0.2 s, 0.4 s |
+| shards that stayed | 30 ms, 33 ms | 0.04 s, 0.12 s |
+
+When nothing moves, the slowest read takes about 15 ms.
+
+At first, a group sent four shards at the same time. That sounds faster, and
+in total it was. But all four were away together, and they shared the same
+disks and the same network. With 1 MB in each, half of the shards were away for
+more than 0.8 seconds. One after the other, it's 0.2.
+
+### How it's tested
+
+**On real servers.** One test runs twelve programs. While clients append to
+keys in all shards, a group joins, leaders are killed with SIGKILL in the
+middle of the move, a group leaves, is switched off, loses its disks, and
+comes back. At the end every append must be there exactly once.
+
+**In the simulator.** Four clusters run together, with crashes, power cuts and
+network splits, also between the groups. Two admins add and remove groups the
+whole time. An operator does what you would do: as soon as the controller says
+that a group is safe to shut down, it switches the group off for good, disks
+and all. If the group joins again, it gets new, empty servers.
+
+The referee watches two rules during every run:
+
+- **Shard Ownership.** For every shard, at most one group serves it, and it's
+  the one whose turn it is.
+- **No Data Lost.** Whenever a group starts to serve a shard, it must have
+  exactly the keys, values and retry records that the old owner had when it
+  stopped. And there must always be a group that has all of it.
+
+Then Porcupine looks at all answers that the clients got from all groups. Do
+they fit *one* copy of the data that is never moved at all?
+
+| Seeds | Crashes (power cuts) | Partitions | Configurations | Shards moved (with data) | Retries recognised by a new owner | Groups switched off | Operations checked | Violations |
+|---|---|---|---|---|---|---|---|---|
+| 1,000 (every push) | 27,032 (4,866) | 40,133 | 9,255 | 116,588 (13,625) | 547 | 652 | 374,048 | 0 |
+| 20,000 (one run on a laptop) | 541,893 (95,248) | 804,247 | 184,486 | 2,284,098 (267,336) | 10,626 | 13,043 | 7,461,867 | 0 |
+
+**Three planted bugs.** Each one breaks one of the promises from above:
+
+| Bug | What it does | Caught by |
+|---|---|---|
+| (i) serve-after-handoff | the old owner goes on answering after it has stopped | Shard Ownership |
+| (j) lose-retry-records | only the keys and values move | No Data Lost |
+| (k) delete-too-early | the old owner deletes its copy as soon as it has sent the last piece | No Data Lost |
+
+The first seed catches each of them. But is the referee only being fussy? No.
+Without it, the clients' answers alone give away (i) in 25 of 40 runs, and (j)
+in 6. With (k), a shard was gone for good in all 40.
+
+**More bugs, just to be sure.** As before, we broke the code in other ways, ran
+300 seeds, and threw the changes away again:
+
+| The mistake | Seeds that failed |
+|---|---|
+| the copy is made first, and only then the old owner stops | 300 |
+| the new owner starts with an empty shard | 300 |
+| a stopped shard is served again after a restart | 299 |
+| a retry is done again | 283 |
+| a group goes straight to the newest configuration | 278 |
+| a group reports "finished" while shards are still moving | 244 |
+| writes are checked only when they arrive, not when their turn comes | 178 |
+| a group that comes back goes through the old configurations again | 136 |
+| reads are checked only when they arrive | 84 |
+| a "wrong group" answer is remembered as the client's latest request | 70 |
+| a restart forgets the pieces that have arrived | 5 |
+
+Six other mistakes got past the simulator. Five of them did no harm, because
+another check stops them, like a second lock on a door. The sixth is in the
+list of finds below. Each of the six has a small test of its own that catches
+it.
+
+### Five small finds along the way
+
+- **A test in which nothing happens passes.** In our first simulated runs there
+  were so many crashes that hardly any shard with data ever moved. All green,
+  and worth nothing. Now the test also counts what has happened, and fails if
+  it wasn't enough.
+- **A client that ran in circles.** g1 was far behind and said "ask g2". g2 was
+  far ahead and said "ask g1". Both were right from where they stood, and the
+  client went back and forth for ever. Now it remembers what each answer rules
+  out: the shard can't be earlier than this, and not later than that. Every
+  answer makes the rest smaller.
+- **A mistake that only one run in 4,000 finds.** That's the trap with the lost
+  "got it all" from above. Rare isn't the same as impossible, but a test that
+  finds it so rarely is no protection. So there's one now that sets up exactly
+  this situation, and finds it every time.
+- **A follower can't say no.** A node that lags behind may not know yet that
+  its group has got a shard, and sent clients away for nothing. Now only the
+  leader refuses.
+- **Two tests that got in each other's way.** The simulator keeps all
+  processors busy for minutes. Next to it, an old test with real servers got so
+  slow that its cluster lost its leader, and the test failed, twice. The code
+  was fine. Now that test needs far fewer trips to the disk, and in CI the
+  simulator runs on machines of its own.
+
+### What isn't there yet
+
+- **A group that has joined but doesn't run** holds up all later moves. Nothing
+  is lost, and all keys can be read and written, but new groups have to wait.
+  So `quorum-cli join` first checks that the group is there.
+- **Big shards are away for longer.** One could send most of a shard while it's
+  still being served, and then only what has changed since.
+- **Bigger shares for bigger machines.** Every group gets equally many shards.
+- **Operations on several keys at once.** Two keys can be in two groups.
+
+### Try it
+
+```bash
+scripts/shards.sh show-move
+scripts/shards.sh kill-leader g3
+scripts/shards.sh add g2
+scripts/shards.sh cli query
+scripts/shards.sh clean
+```
+
+In the simulator:
+
+```bash
+go run ./cmd/quorum-sim -data-groups 3 -seed 7 -ops 10
+go run ./cmd/quorum-sim -data-groups 3 -seed 7 -check
+go run ./cmd/quorum-sim -data-groups 3 -seed 2 -check -bugs serve-after-handoff
+go run ./cmd/quorum-sim -data-groups 3 -seed 4 -check -bugs lose-retry-records
+go run ./cmd/quorum-sim -data-groups 3 -seed 2 -check -bugs delete-too-early
+go test -v -run 'Sharded|Mov|Group|PlantedBugs' ./sim
+```
+
+The first command is the run with the retry from above. The three with `-bugs`
+fail on purpose: they are planted bugs (i), (j) and (k).
