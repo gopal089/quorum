@@ -36,7 +36,7 @@
 // Steps by which shards without any data move are left out, unless -events
 // is given.
 //
-//	go run ./cmd/quorum-sim -data-groups 3 -seed 64 -ops 10
+//	go run ./cmd/quorum-sim -data-groups 3 -seed 7 -ops 10
 //	go run ./cmd/quorum-sim -data-groups 3 -seed 7 -check
 //	go run ./cmd/quorum-sim -data-groups 3 -seed 2 -check -bugs serve-after-handoff
 //	go run ./cmd/quorum-sim -data-groups 3 -seed 4 -check -bugs lose-retry-records

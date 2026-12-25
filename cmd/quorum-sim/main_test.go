@@ -145,13 +145,13 @@ func TestControllerCheck(t *testing.T) {
 }
 
 func TestShardedStory(t *testing.T) {
-	args := []string{"-data-groups", "3", "-seed", "64", "-ops", "10"}
+	args := []string{"-data-groups", "3", "-seed", "7", "-ops", "10"}
 	story, err := runSim(t, args...)
 	if err != nil {
 		t.Fatalf("run: %v\n%s", err, story)
 	}
 	for _, want := range []string{
-		"Simulating a shard controller and 3 data groups, of 3 Raft nodes each, for 600 ticks with seed 64 (story profile)",
+		"Simulating a shard controller and 3 data groups, of 3 Raft nodes each, for 600 ticks with seed 7 (story profile)",
 		"10 operations in all (put, get, append, delete), each sent to the group they think owns the key",
 		"64, divided over the groups g1 to g3. 2 admins (a1, ...) add and remove groups, so shards",
 		"in every cluster, the leader crashes every 250 ticks",
@@ -160,9 +160,9 @@ func TestShardedStory(t *testing.T) {
 		"  Leaders:   controller, term 1: n", "             g2, term 1: n", "             g3, term 1: n",
 		"requests reached a group that did not serve the key, and were refused",
 		" moved to another group, ", " of them with data; 1 group(s) shut down for good after they had left", "             the newest is configuration ",
-		"  Data:      g1 has finished configuration ", "             g2 has ", " and stores k",
+		"  Data:      g1 is still busy with configuration ", "             g3 has finished configuration ", " and stores k", " and stores nothing",
 		"No shard was ever served by two groups, and nothing got lost when one moved",
-		"(Left out: ", "go run ./cmd/quorum-sim -data-groups 3 -seed 65",
+		"(Left out: ", "go run ./cmd/quorum-sim -data-groups 3 -seed 8",
 	} {
 		if !strings.Contains(story, want) {
 			t.Errorf("output has no %q", want)
