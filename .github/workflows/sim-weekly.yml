@@ -36,8 +36,17 @@ permissions:
 
 jobs:
   simulate:
+    name: ${{ matrix.profiles }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - profiles: chaos, leader-churn, check and controller
+            tests: ^(TestSafetyUnderChaos|TestLinearizable|TestShardController)$
+          - profiles: sharded # four clusters at once, so it takes as long as the others together
+            tests: ^TestShardedQuorum$
     env:
       QUORUM_SIM_SEEDS: ${{ inputs.seeds || '100000' }}
       QUORUM_SIM_FAILURES: ${{ github.workspace }}/sim-failures
@@ -54,12 +63,12 @@ jobs:
           echo "QUORUM_SIM_FIRST_SEED=$first" >> "$GITHUB_ENV"
           echo "Seeds $first to $(( first + QUORUM_SIM_SEEDS - 1 )) of each profile"
       - name: Simulate ${{ env.QUORUM_SIM_SEEDS }} seeds per profile
-        run: go test -count=1 -timeout 110m -v -run '^(TestSafetyUnderChaos|TestLinearizable|TestShardController|TestShardedQuorum)$' ./sim
+        run: go test -count=1 -timeout 110m -v -run '${{ matrix.tests }}' ./sim
       - name: Upload failing seeds and visualizations
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: sim-failures-${{ github.run_id }}
+          name: sim-failures-${{ github.run_id }}-${{ strategy.job-index }}
           path: sim-failures/
           if-no-files-found: ignore
           retention-days: 90

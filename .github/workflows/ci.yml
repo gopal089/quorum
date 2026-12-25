@@ -7,11 +7,13 @@ on:
 permissions:
   contents: read
 
+# The simulator keeps every processor busy for minutes, and the tests with
+# real servers need a machine that answers quickly. So they run on machines
+# of their own. Each job has to fit in 10 minutes.
 jobs:
   test:
+    name: Everything but the simulator
     runs-on: ubuntu-latest
-    # Everything, 1,000 simulator seeds per profile included, has to fit in
-    # 10 minutes.
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
@@ -27,16 +29,36 @@ jobs:
         run: |
           go vet ./cmd/quorum-wasm
           go build -o /dev/null ./cmd/quorum-wasm
-      - name: go test -race (the simulator runs 1,000 seeds per profile)
+      - name: go test -race
+        run: go test -race $(go list ./... | grep -v '/sim$')
+
+  simulate:
+    name: Simulator, ${{ matrix.tests }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - tests: groups that move shards
+            pick: -run
+          - tests: all others
+            pick: -skip
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: go test -race (1,000 seeds per profile)
         env:
           QUORUM_SIM_SEEDS: "1000"
           QUORUM_SIM_FAILURES: ${{ github.workspace }}/sim-failures
-        run: go test -race ./...
+        run: go test -race ${{ matrix.pick }} 'Sharded|Shards|Group|Move|HarmClients' ./sim
       - name: Upload failing seeds and visualizations
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: sim-failures
+          name: sim-failures${{ matrix.pick }}
           path: sim-failures/
           if-no-files-found: ignore
           retention-days: 30
