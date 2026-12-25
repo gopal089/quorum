@@ -15,9 +15,9 @@ five-node cluster in your browser and watch it recover.
 > and power cuts, and Porcupine checks every simulated client history for
 > linearizability.
 >
-> In progress: sharding. A shard controller and several data groups run,
-> and each group serves only its own keys. Moving data between groups comes
-> next.
+> Sharding works too: the keys are divided over several groups of servers.
+> Groups can join and leave while clients read and write. Their data moves to
+> where it belongs, and nothing is lost or done twice on the way.
 
 ## Browser demo
 
@@ -84,8 +84,9 @@ scripts/cluster.sh clean
 ### Several groups (sharding)
 
 One cluster stores every key on every node. To grow, divide the keys over
-several clusters, called data groups. One more small cluster, the shard
-controller, decides which group stores which keys:
+several clusters, called data groups. Every key is in one of 64 shards, and
+every shard belongs to one group. One more small cluster, the shard
+controller, keeps the list of who owns what:
 
 ```bash
 scripts/shards.sh start           # a shard controller and two groups, 3 nodes each
@@ -98,17 +99,46 @@ scripts/shards.sh cli query              # which group owns which of the 64 shar
 scripts/shards.sh fill 200
 scripts/shards.sh status                 # about half of the keys in each group
 curl -i 127.0.0.1:8711/kv/color          # group 1: "wrong group: shard 41 belongs to group 2"
-scripts/shards.sh kill-leader g2         # also c (the controller) and g1
-scripts/shards.sh cli get color          # still there
+```
+
+Add a group, and it takes over its share. Remove one, and the others take
+over what it had:
+
+```bash
+scripts/shards.sh add g3          # starts 3 more nodes; 21 shards move to them
+scripts/shards.sh cli get color   # still there, maybe in another group
+scripts/shards.sh kill-leader g3  # a crash; also c (the controller), g1 and g2
+scripts/shards.sh remove g2       # its shards move away, and then it is shut down
+scripts/shards.sh status
 scripts/shards.sh clean
 ```
 
-**Limit: data cannot move between groups yet.** So the groups of the first
-`join` store everything, for good. You can add and remove groups after that,
-and `query` shows the result, but all groups and clients stay on the first
-configuration. Otherwise a shard's new owner would answer from an empty
-store, and data would seem lost. Name all your groups in one `join` (the
-script does), and keep a group running even after it has left.
+Or watch all of it in one go, with a client that keeps writing while the
+shards move. It takes about ten seconds:
+
+```bash
+scripts/shards.sh show-move
+```
+
+What you can rely on:
+
+- **Never do two groups serve the same shard.** The old owner stops before the
+  new one starts. In between, the shard is away for a moment: on a laptop about
+  0.06 seconds with little data in it, and 0.2 seconds with 1 MB. All other
+  shards keep working.
+- **Nothing is lost, and nothing is done twice.** A shard moves with all of its
+  keys, and with what recognises retried requests. The old owner deletes its
+  copy only after the new one has saved it on a majority of its nodes.
+- **Every step is in a Raft log.** Nodes can crash and leaders can change in the
+  middle of a move. It goes on where it was.
+- **You are told when a group can go.** After `quorum-cli leave 2`, keep the
+  nodes of group 2 running until the command says `SAFE TO SHUT DOWN`. It
+  comes back only then. `quorum-cli status` says the same, at any time.
+
+What to know before you use it: a new group must be running before it joins
+(`quorum-cli join` checks that), because the next change has to wait until
+every shard has moved. The last group cannot leave. And every group gets an
+equal share, however big its machines are.
 
 ### With Docker
 
@@ -138,9 +168,15 @@ docker compose -f deploy/docker-compose.yml down -v         # stop and delete th
 - Clients tag requests with a client ID and sequence number. A retried
   request is applied at most once.
 - With several data groups, each key belongs to one of 64 shards, and each
-  shard to one group. A group refuses keys of other groups' shards ("wrong
-  group"), so a client with an old list cannot read or write in the wrong
-  place: it reads the list again and retries.
+  shard to one group. A group refuses keys of shards that it does not serve
+  ("wrong group"), so a client with an old list cannot read or write in the
+  wrong place: it finds out where the shard is now and retries.
+- When groups join or leave, the shard controller makes a new numbered
+  configuration that moves as few shards as possible. The groups follow these
+  one at a time, in order. For each shard that moves, the old owner goes on
+  serving it until the new one is ready, then stops, sends its copy in pieces,
+  and deletes it once the new owner has it all. Each step is an entry in a
+  group's Raft log.
 - The Raft and key-value logic (`raft/`, `replica/`) is pure: no network,
   disk or clock inside. So a deterministic simulator can run the very same
   code with simulated clients, through partitions, crashes and power cuts.
@@ -157,8 +193,9 @@ make race                                                # every test, with the 
 go run ./cmd/quorum-sim -seed 7 -check                   # one simulated run, fully checked: PASS
 go run ./cmd/quorum-sim -seed 133 -check -bugs stale-read # a planted bug that Porcupine catches: FAIL
 go run ./cmd/quorum-sim -controller -seed 31 -ops 14      # the story of a run of the shard controller
-go run ./cmd/quorum-sim -data-groups 2 -seed 10 -ops 8    # ... and of a shard controller with two data groups
-go run ./cmd/quorum-sim -data-groups 3 -seed 7 -check     # four clusters under crashes and partitions: PASS
+go run ./cmd/quorum-sim -data-groups 3 -seed 7 -ops 10    # ... and of three data groups that join, leave and move shards
+go run ./cmd/quorum-sim -data-groups 3 -seed 7 -check     # the same under crashes, power cuts and partitions: PASS
+go run ./cmd/quorum-sim -data-groups 3 -seed 2 -check -bugs delete-too-early # a group loses data while it moves: FAIL
 go test -v -run PlantedBugs ./sim                        # each planted bug is caught
 make sim-seeds SEEDS=10000                               # 10,000 seeds per profile
 ```
@@ -175,7 +212,7 @@ A failing run prints its seed and the command that replays it exactly.
 | `kv/` | Key-value map and exactly-once client sessions |
 | `replica/` | Pure core that replicates a state machine with Raft; shared by the server and the simulator |
 | `shard/` | Which group owns which keys: the shard controller's state machine and its rebalancing |
-| `group/` | The state machine of a data group: a key-value store that serves only the shards it owns |
+| `group/` | The state machine of a data group: a key-value store per shard, and how shards move from group to group |
 | `server/` | Runs one node (key-value store, shard controller or data group): the Raft loop and the HTTP API |
 | `client/` | Go client library: for one cluster, for a shard controller, and for a sharded Quorum |
 | `sim/` | Deterministic simulator (fake network, disks, clock and clients; one seed) |
@@ -189,7 +226,7 @@ A failing run prints its seed and the command that replays it exactly.
 | `internal/demo/` | The browser demo's cluster and controls, in plain Go |
 | `cmd/quorum-wasm/` | The bridge between that Go code and JavaScript |
 | `cmd/quorum-sim/` | Runs a simulated cluster: prints its story, or checks it (`-check`) |
-| `scripts/` | `cluster.sh`: a local five-node cluster; `shards.sh`: a local shard controller and two data groups |
+| `scripts/` | `cluster.sh`: a local five-node cluster; `shards.sh`: a local shard controller and up to three data groups, with a tour of a move |
 | `deploy/` | Dockerfile and docker-compose |
 | `docs/` | Documentation, including `LEARN.md` |
 

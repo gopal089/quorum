@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # Runs a sharded Quorum on this machine, without Docker: a shard controller
-# and two data groups, of three nodes each.
+# and two or three data groups, of three nodes each.
 #
-#   scripts/shards.sh start            build, start all nine nodes, join both groups
+#   scripts/shards.sh start            build, start the controller and two groups, join both
 #   scripts/shards.sh status           every node, and who serves how many shards
+#   scripts/shards.sh show-move        a tour: a group joins and one leaves, while a client writes
+#   scripts/shards.sh add g3           start a group and let it join: shards move to it
+#   scripts/shards.sh remove g2        let a group leave, wait until it is safe, shut it down
 #   scripts/shards.sh cli ...          run bin/quorum-cli on it, for example:
 #   scripts/shards.sh cli put color blue
 #   scripts/shards.sh cli get color
@@ -16,24 +19,27 @@
 #   scripts/shards.sh stop             stop every node cleanly (SIGTERM)
 #   scripts/shards.sh clean            stop, then delete all data and logs
 #
-# The clusters C are c (the shard controller), g1 and g2 (the data groups),
-# and their nodes are c-1, c-2, c-3, g1-1, ..., g2-3. Clients reach them on
-# 127.0.0.1, on ports 8701-8703, 8711-8713 and 8721-8723; for Raft they use
-# the same ports plus 1000. Data and logs live in .shards/ in the
-# repository. Extra quorum-server flags for every node go in QUORUM_FLAGS.
+# The clusters C are c (the shard controller), g1, g2 and g3 (the data
+# groups), and their nodes are c-1, c-2, c-3, g1-1, ..., g3-3. Clients reach
+# them on 127.0.0.1, on ports 8701-8703, 8711-8713, 8721-8723 and 8731-8733;
+# for Raft they use the same ports plus 1000. Data and logs live in .shards/
+# in the repository. Extra quorum-server flags for every node go in
+# QUORUM_FLAGS.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 DIR=.shards
 BIN=bin
-CLUSTERS="c g1 g2"
+GROUPS_ALL="g1 g2 g3"
 IDS="1 2 3"
 
 http_port() {
 	case "$1" in
 	c-*) echo "870${1#c-}" ;;
-	g1-*) echo "871${1#g1-}" ;;
-	g2-*) echo "872${1#g2-}" ;;
+	g[123]-*)
+		local group=${1%-*}
+		echo "87${group#g}${1#*-}"
+		;;
 	esac
 }
 raft_port() { echo $((1000 + $(http_port "$1"))); }
@@ -62,9 +68,19 @@ build() {
 
 check_cluster() {
 	case "${1:-}" in
-	c | g1 | g2) ;;
+	c | g1 | g2 | g3) ;;
 	*)
-		echo "the cluster must be c, g1 or g2" >&2
+		echo "the cluster must be c, g1, g2 or g3" >&2
+		exit 2
+		;;
+	esac
+}
+
+check_group() {
+	case "${1:-}" in
+	g1 | g2 | g3) ;;
+	*)
+		echo "the group must be g1, g2 or g3" >&2
 		exit 2
 		;;
 	esac
@@ -72,17 +88,28 @@ check_cluster() {
 
 check_node() {
 	case "${1:-}" in
-	c-[123] | g1-[123] | g2-[123]) ;;
+	c-[123] | g[123]-[123]) ;;
 	*)
-		echo "the node must be one of c-1, c-2, c-3, g1-1, ..., g2-3" >&2
+		echo "the node must be one of c-1, c-2, c-3, g1-1, ..., g3-3" >&2
 		exit 2
 		;;
 	esac
 }
 
-all_nodes() {
+# nodes C ... lists the nodes of some clusters.
+nodes() {
 	local c id
-	for c in $CLUSTERS; do for id in $IDS; do echo "$c-$id"; done; done
+	for c in "$@"; do for id in $IDS; do echo "$c-$id"; done; done
+}
+
+# groups_here lists the groups that have data, or the first two if there is
+# no data at all.
+groups_here() {
+	local g out=""
+	for g in $GROUPS_ALL; do
+		if ls -d "$DIR"/data-"$g"-* >/dev/null 2>&1; then out+="$g "; fi
+	done
+	echo "${out:-g1 g2}"
 }
 
 pid_of() { cat "$DIR/$1.pid" 2>/dev/null || true; }
@@ -127,9 +154,10 @@ kill_node() {
 	echo "killed $1 with SIGKILL: no shutdown, no cleanup, like a crash"
 }
 
-stop_all() {
+# stop_nodes NODE ... stops nodes cleanly and waits until they are gone.
+stop_nodes() {
 	local node stopping=""
-	for node in $(all_nodes); do
+	for node in "$@"; do
 		if running "$node"; then
 			kill -TERM "$(pid_of "$node")"
 			stopping+=" $node"
@@ -137,44 +165,81 @@ stop_all() {
 	done
 	for node in $stopping; do
 		for _ in $(seq 1 100); do running "$node" || break; sleep 0.1; done
+		rm -f "$DIR/$node.pid"
 		echo "stopped $node"
 	done
-	rm -f "$DIR"/*.pid
 }
 
-# join adds both groups at once, unless that was done in an earlier start.
-join() {
-	if cli -timeout 15s query 1 >/dev/null 2>&1; then
-		echo "Both groups have joined before."
+# check_alive NODE ... exits with an explanation if one of the nodes has
+# stopped right after its start.
+check_alive() {
+	local node
+	for node in "$@"; do
+		if ! running "$node"; then
+			echo "$node has stopped. The end of its log, $DIR/$node.log:" >&2
+			tail -n 3 "$DIR/$node.log" >&2
+			echo "If its data is from an older version of Quorum, delete it with: $0 clean" >&2
+			exit 1
+		fi
+	done
+}
+
+start_all() {
+	local group groups node
+	groups=$(groups_here)
+	# shellcheck disable=SC2086
+	for node in $(nodes c $groups); do start_node "$node"; done
+	echo
+	sleep 0.3
+	# shellcheck disable=SC2086
+	check_alive $(nodes c $groups)
+	if cli query 1 >/dev/null 2>&1; then
+		echo "The groups have joined before."
 	else
 		echo "Joining both groups:"
 		cli join "1=$(urls g1)" "2=$(urls g2)"
 	fi
-}
-
-# wait_until_serving waits until all nodes of both groups have their
-# configuration. Before that, a group answers "wrong group" to everything.
-wait_until_serving() {
-	local node
 	for _ in $(seq 1 100); do
-		if serving g1 && serving g2; then return; fi
-		for node in $(all_nodes); do
-			if ! running "$node"; then
-				echo "$node has stopped. The end of its log, $DIR/$node.log:" >&2
-				tail -n 3 "$DIR/$node.log" >&2
-				exit 1
-			fi
-		done
+		if cli query | grep '^Every group has finished' >/dev/null; then break; fi
+		# shellcheck disable=SC2086
+		check_alive $(nodes c $groups)
 		sleep 0.1
 	done
-	echo "not everything is up yet; run '$0 status' in a moment"
+	echo
+	cli status
 }
 
-serving() {
-	local id
-	for id in $IDS; do
-		curl -s "http://127.0.0.1:$(http_port "$1-$id")/status" | grep -q '"config": 1' || return 1
-	done
+# need_start exits if the shard controller does not run.
+need_start() {
+	if ! running c-1 && ! running c-2 && ! running c-3; then
+		echo "nothing is running yet; start it with: $0 start" >&2
+		exit 1
+	fi
+}
+
+add_group() {
+	local group=$1 node
+	need_start
+	for node in $(nodes "$group"); do start_node "$node"; done
+	sleep 0.3
+	# shellcheck disable=SC2046
+	check_alive $(nodes "$group")
+	echo
+	cli join "${group#g}=$(urls "$group")"
+}
+
+remove_group() {
+	local group=$1 node
+	need_start
+	if cli status | grep "^group ${group#g}: left .* SAFE TO SHUT DOWN" >/dev/null; then
+		echo "$group has left already, and is safe to shut down"
+	else
+		cli leave "${group#g}" # comes back once the group is safe to shut down
+	fi
+	# shellcheck disable=SC2046
+	stop_nodes $(nodes "$group")
+	for node in $(nodes "$group"); do rm -rf "$DIR/data-$node"; done
+	echo "deleted the data of $group: there was nothing left in it"
 }
 
 # fill writes keys k1..kN, 8 at a time.
@@ -184,6 +249,75 @@ fill() {
 	echo "wrote $n keys"
 }
 
+# keep_writing appends 1;, 2;, 3;, ... to a key, and to another key each time,
+# until the file $DIR/enough is there. Then it says how that went.
+keep_writing() {
+	perl -MTime::HiRes=time -e '
+		my ($enough, @cli) = @ARGV;
+		my ($n, $failed, $slowest) = (0, 0, 0);
+		open(my $out, ">&", STDOUT);
+		open(STDOUT, ">", "/dev/null"); # the client says OK every time
+		until (-e $enough) {
+			$n++;
+			my $start = time;
+			$failed++ if system(@cli, "append", "tour" . $n % 20, "$n;") != 0;
+			my $took = time - $start;
+			$slowest = $took if $took > $slowest;
+		}
+		printf $out "While the shards moved, a client made %d appends, one after the other.\n", $n;
+		printf $out "%s failed. The slowest one took %.0f ms.\n", $failed || "None", 1000 * $slowest;
+	' "$DIR/enough" "$BIN/quorum-cli" -controllers "$(urls c)"
+}
+
+# count_tokens counts what keep_writing has written, and complains about
+# anything that is there twice.
+count_tokens() {
+	local i
+	for i in $(seq 0 19); do cli get "tour$i" 2>/dev/null || true; done | tr ';' '\n' | grep -v '^$' | sort -n | uniq -c |
+		awk '{ n++; if ($1 != 1) twice++ } END { printf "%d appends are there, %s of them twice.\n", n, twice ? twice : "none" }'
+}
+
+show_move() {
+	local n=60 found writer
+	if ! running c-1 && ! running c-2 && ! running c-3; then
+		build
+		start_all
+	fi
+	if running g3-1 || running g3-2 || running g3-3; then
+		echo "group 3 is there already, so the tour cannot show how it joins; run '$0 clean' first" >&2
+		exit 1
+	fi
+	say "1. Some data. Every key is in one of 64 shards, and every shard in one group."
+	fill "$n"
+	cli query
+
+	say "2. Group 3 joins, while a client keeps writing."
+	rm -f "$DIR/enough"
+	keep_writing >"$DIR/writer.out" 2>&1 &
+	writer=$!
+	# shellcheck disable=SC2064
+	trap "touch '$DIR/enough'" EXIT
+	add_group g3
+
+	say "3. Group 2 leaves. Its nodes have to run until nobody needs them any more."
+	remove_group g2
+
+	say "4. What the client has seen of all this:"
+	touch "$DIR/enough"
+	wait "$writer"
+	cat "$DIR/writer.out"
+	count_tokens
+	found=$(seq 1 "$n" | xargs -P 8 -I{} "$BIN/quorum-cli" -controllers "$(urls c)" get "k{}" | grep -c '^value')
+	echo "$found of the first $n keys are there."
+
+	say "5. Two groups again, but not the same ones:"
+	cli status
+	echo
+	echo "Go on with: $0 add g2, $0 kill-leader g3, or $0 clean"
+}
+
+say() { printf '\n=== %s\n\n' "$1"; }
+
 usage() {
 	awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"
 }
@@ -191,17 +325,23 @@ usage() {
 case "${1:-}" in
 start)
 	build
-	for node in $(all_nodes); do start_node "$node"; done
-	echo
-	join
-	wait_until_serving
-	echo
-	cli status
+	start_all
 	;;
 start-node)
 	check_node "${2:-}"
 	[[ -x $BIN/quorum-server ]] || build
 	start_node "$2"
+	;;
+add)
+	check_group "${2:-}"
+	add_group "$2"
+	;;
+remove)
+	check_group "${2:-}"
+	remove_group "$2"
+	;;
+show-move)
+	show_move
 	;;
 kill)
 	check_node "${2:-}"
@@ -230,10 +370,12 @@ logs)
 	tail -f "$DIR/$2.log"
 	;;
 stop)
-	stop_all
+	# shellcheck disable=SC2046,SC2086
+	stop_nodes $(nodes c $GROUPS_ALL)
 	;;
 clean)
-	stop_all
+	# shellcheck disable=SC2046,SC2086
+	stop_nodes $(nodes c $GROUPS_ALL)
 	rm -rf "$DIR"
 	echo "deleted $DIR"
 	;;

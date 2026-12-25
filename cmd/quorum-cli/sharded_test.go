@@ -26,7 +26,7 @@ func TestShardedCommands(t *testing.T) {
 	q := servertest.StartSharded(t, 1, 1, 2, 3)
 	controllers := strings.Join(q.Controller.URLs(), ",")
 	urls := func(id shard.GroupID) string { return strings.Join(q.Groups[id].URLs(), ",") }
-	spaces, progress := regexp.MustCompile(` +`), regexp.MustCompile(`(?m)^ \d+ shards left to move\n`)
+	spaces, progress := regexp.MustCompile(` +`), regexp.MustCompile(`(?m)^ \d+ shards? left to move\n`)
 	check := func(want string, args ...string) {
 		t.Helper()
 		out, err := shardedCLI(t, controllers, args...)

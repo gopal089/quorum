@@ -76,7 +76,7 @@ No Raft libraries (no etcd/raft, hashicorp/raft, dragonboat, etc.).
 | `kv/` | Key-value map + duplicate filter |
 | `replica/` | Pure core that replicates a state machine with Raft, shared by server and simulator: requests in, log entries, answers out |
 | `shard/` | Key → shard mapping and the shard controller's state machine: numbered configurations, rebalancing, duplicate filter |
-| `group/` | The state machine of a data group: a key-value store that serves only the shards its group owns ("wrong group") |
+| `group/` | The state machine of a data group: a key-value store per shard, "wrong group" for all other shards, and the steps by which shards move; also what a group's leader decides (pure, shared by server and simulator) |
 | `server/` | Wires one node together: key-value store, shard controller or data group |
 | `client/` | Go client library |
 | `sim/` | Deterministic simulator: fake network + fake clock + random seed |
@@ -84,7 +84,7 @@ No Raft libraries (no etcd/raft, hashicorp/raft, dragonboat, etc.).
 | `web/` | Browser demo |
 | `proto/` | Protobuf definitions and generated code |
 | `cmd/quorum-server/`, `cmd/quorum-cli/`, `cmd/quorum-bench/`, `cmd/quorum-sim/` | Binaries |
-| `scripts/` | Helper scripts: `cluster.sh` for a local five-node cluster, `shards.sh` for a shard controller and two data groups |
+| `scripts/` | Helper scripts: `cluster.sh` for a local five-node cluster, `shards.sh` for a shard controller and up to three data groups |
 | `deploy/` | Docker and cluster configs |
 | `docs/` | Documentation, including `LEARN.md` |
 

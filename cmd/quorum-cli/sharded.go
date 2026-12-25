@@ -126,6 +126,7 @@ type outlook struct {
 // as long as the user is ready to wait.
 func (a admin) follow(ctx context.Context, cfg shard.Config, look func(client.ShardedStatus) outlook) error {
 	last, since := "", time.Now()
+	var told time.Time // when the user was last told how far it is
 	for shown := 0; ; time.Sleep(100 * time.Millisecond) {
 		var o outlook
 		st, err := a.all.Status(ctx)
@@ -140,18 +141,29 @@ func (a admin) follow(ctx context.Context, cfg shard.Config, look func(client.Sh
 		case o.done != "":
 			fmt.Fprintln(a.out, o.done)
 			return nil
-		case o.left > 0 && o.left != shown:
-			shown = o.left
-			fmt.Fprintf(a.out, "  %d shards left to move\n", o.left)
 		}
 		if now := fmt.Sprint(o.left, arrived(st), o.obstacle); now != last {
 			last, since = now, time.Now()
+		}
+		if o.left > 0 && o.left != shown && time.Since(told) >= tellEvery {
+			shown, told = o.left, time.Now()
+			fmt.Fprintf(a.out, "  %s left to move\n", shards(o.left))
 		}
 		if time.Since(since) > a.patience {
 			return fmt.Errorf("configuration %d is made, but nothing has moved for %v: %s. The shards will move as soon as they can; see how far they are with: quorum-cli status",
 				cfg.Num, a.patience, o.obstacle)
 		}
 	}
+}
+
+// tellEvery is how often follow tells the user how many shards are left.
+const tellEvery = 500 * time.Millisecond
+
+func shards(n int) string {
+	if n == 1 {
+		return "1 shard"
+	}
+	return fmt.Sprintf("%d shards", n)
 }
 
 // arrived returns how many bytes of shards that are on their way have
