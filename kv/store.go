@@ -171,6 +171,9 @@ func (s *Store) Hash() uint64 {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	h := fnv.New64a()
+	if len(s.data) == 0 && len(s.sessions) == 0 {
+		return h.Sum64() // a data group has many empty stores, and hashes them often
+	}
 	var num [binary.MaxVarintLen64]byte
 	writeNum := func(v uint64) { h.Write(binary.AppendUvarint(num[:0], v)) }
 	writeBytes := func(b []byte) { writeNum(uint64(len(b))); h.Write(b) }
