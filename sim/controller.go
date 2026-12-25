@@ -141,7 +141,7 @@ func (*controllerService) describeAnswer(_, res any, err error) string {
 	if err != nil {
 		return "refused, " + strings.TrimPrefix(err.Error(), "shard: ")
 	}
-	return res.(shard.Result).Config.String()
+	return res.(shard.Result).String()
 }
 
 func (*controllerService) check(history []clientRecord, timeout time.Duration) checker.Result {
@@ -153,7 +153,7 @@ func controllerHistory(history []clientRecord) []checker.ControllerOperation {
 	out := make([]checker.ControllerOperation, len(history))
 	for i, r := range history {
 		res, _ := r.res.(shard.Result)
-		out[i] = checker.ControllerOperation{Client: r.client, Command: r.cmd.(shard.Command), Config: res.Config, Err: r.err,
+		out[i] = checker.ControllerOperation{Client: r.client, Command: r.cmd.(shard.Command), Result: res, Err: r.err,
 			Unknown: r.unknown, Call: r.call, Return: r.ret, Note: r.note}
 	}
 	return out

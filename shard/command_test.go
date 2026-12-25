@@ -27,7 +27,10 @@ func TestCommandRoundTrip(t *testing.T) {
 		leave(7, 300, 42),
 		query(0),
 		query(Latest),
+		finish(3, 70),
+		{Op: OpGroups},
 		{Op: OpQuery, Num: 5, ClientID: 3, Seq: 9}, // allowed, though not needed
+		{Op: OpFinish, Group: 1 << 60, Num: 5, ClientID: 3, Seq: 9},
 	} {
 		data, err := cmd.MarshalBinary()
 		if err != nil {
@@ -82,6 +85,11 @@ func TestInvalidCommands(t *testing.T) {
 		"leave group 0":         {Op: OpLeave, ClientID: 1, Seq: 1},
 		"leave with groups":     {Op: OpLeave, Group: 1, Groups: groups(1), ClientID: 1, Seq: 1},
 		"leave without client":  {Op: OpLeave, Group: 1},
+		"finish without group":  {Op: OpFinish, Num: 1},
+		"finish nothing":        {Op: OpFinish, Group: 1},
+		"finish with groups":    {Op: OpFinish, Group: 1, Num: 1, Groups: groups(1)},
+		"groups of a group":     {Op: OpGroups, Group: 1},
+		"groups with a number":  {Op: OpGroups, Num: 1},
 		"query with a group":    {Op: OpQuery, Group: 1},
 		"query with groups":     {Op: OpQuery, Groups: groups(1)},
 	} {
@@ -125,19 +133,19 @@ func TestOtherServicesCommandsAreRefused(t *testing.T) {
 func TestCommandString(t *testing.T) {
 	for want, cmd := range map[string]Command{
 		"join(g3)": join(1, 1, 3), "join(g2, g3, g10)": join(1, 1, 10, 2, 3), "leave(g3)": leave(1, 1, 3), "query(7)": query(7), "query(latest)": query(Latest),
-		"op(9)(g0)": {Op: 9},
+		"finish(g3, 7)": finish(3, 7), "groups()": {Op: OpGroups}, "op(9)(g0)": {Op: 9},
 	} {
 		if got := cmd.String(); got != want {
 			t.Errorf("String() = %q, want %q", got, want)
 		}
 	}
-	if OpJoin.String() != "JOIN" || OpLeave.String() != "LEAVE" || OpQuery.String() != "QUERY" {
+	if OpJoin.String() != "JOIN" || OpLeave.String() != "LEAVE" || OpQuery.String() != "QUERY" || OpFinish.String() != "FINISH" || OpGroups.String() != "GROUPS" {
 		t.Error("wrong operation names")
 	}
 }
 
 func FuzzCommand(f *testing.F) {
-	for _, cmd := range []Command{join(1, 1, 1), join(3, 1, 2, 300), leave(2, 9, 300), query(4), query(Latest)} {
+	for _, cmd := range []Command{join(1, 1, 1), join(3, 1, 2, 300), leave(2, 9, 300), query(4), query(Latest), finish(2, 5), {Op: OpGroups}} {
 		data, err := cmd.MarshalBinary()
 		if err != nil {
 			f.Fatal(err)

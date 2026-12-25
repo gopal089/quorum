@@ -177,12 +177,13 @@ func TestRefereeJudgesConfigurations(t *testing.T) {
 	// A snapshot of a controller with configuration 1 (group 1 owns all) and
 	// configuration 2 (group 2 has joined and owns the last n shards).
 	snapshot := func(n int) []byte {
-		b := []byte("QSC\x01\x02")
+		b := []byte("QSC\x02\x02")
 		b = append(b, bytes.Repeat([]byte{1}, shard.Count)...)
 		b = append(b, "\x01\x01\x01\x01a"...) // one group: 1, with one server, "a"
 		b = append(b, bytes.Repeat([]byte{1}, shard.Count-n)...)
 		b = append(b, bytes.Repeat([]byte{2}, n)...)
 		b = append(b, "\x02\x01\x01\x01a\x02\x01\x01b"...) // two groups
+		b = append(b, 2, 1, 0, 2, 1)                       // both have finished what was there before them
 		return append(b, 0)                                // no clients
 	}
 	give := func(s *Sim, id uint64, snap []byte) {

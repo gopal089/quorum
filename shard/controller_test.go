@@ -9,6 +9,7 @@ import (
 	"maps"
 	"math/rand/v2"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -172,6 +173,7 @@ func TestAnswersShareNoMemory(t *testing.T) {
 	cmd := join(1, 1, 1)
 	res := mustApply(t, c, cmd)
 	want := newest(t, c)
+	mustApply(t, c, Command{Op: OpGroups}).Groups[1].Servers[0] = "changed"
 	cmd.Groups[1][0] = "changed"
 	cmd.Groups[9] = servers(9)
 	for _, cfg := range []Config{res.Config, newest(t, c), mustApply(t, c, join(1, 1, 1)).Config} {
@@ -197,6 +199,9 @@ func busyController(t testing.TB) *Controller {
 			cmd = leave(client, uint64(i+1), id)
 		}
 		c.Apply(cmd) // half of these are refused
+		if finished, joined := c.registry.finished[id]; joined && i%3 == 0 {
+			mustApply(t, c, finish(id, min(finished+2, newest(t, c).Num)))
+		}
 	}
 	mustApply(t, c, join(50, 1, 500))
 	if _, err := c.Apply(join(51, 1, 500)); !errors.Is(err, ErrGroupExists) {
@@ -255,13 +260,16 @@ func TestSnapshotRestoresTheSameState(t *testing.T) {
 		join(51, 2, 500),  // refused again, as a new request
 		join(50, 2, 1),    // new
 		leave(50, 3, 500), // new
-		join(50, 1, 500),  // stale by now
-		join(77, 1, 600),  // a new client
+		finish(1, newest(t, orig).Num),
+		finish(1, 1<<40),
+		{Op: OpGroups},
+		join(50, 1, 500), // stale by now
+		join(77, 1, 600), // a new client
 		query(Latest),
 	} {
 		r1, err1 := orig.Apply(cmd)
 		r2, err2 := restored.Apply(cmd)
-		if !r1.Config.Equal(r2.Config) || r1.Duplicate != r2.Duplicate || text(err1) != text(err2) {
+		if !r1.Config.Equal(r2.Config) || !reflect.DeepEqual(r1.Groups, r2.Groups) || r1.Duplicate != r2.Duplicate || text(err1) != text(err2) {
 			t.Errorf("%v: the original says %+v, %v; the restored one %+v, %v", cmd, r1, err1, r2, err2)
 		}
 		for _, target := range []error{ErrGroupExists, ErrServerInUse, ErrUnknownGroup, ErrLastGroup, ErrStaleRequest} {
@@ -297,6 +305,8 @@ func TestHashSeesEveryPart(t *testing.T) {
 		"the last one left":    {join(1, 1, 1), leave(1, 2, 1)},
 		"left again":           {join(1, 1, 1, 2), leave(1, 2, 1)},
 		"left and joined":      {join(1, 1, 1, 2), leave(1, 2, 1), join(1, 3, 1)},
+		"group 1 has finished": {join(1, 1, 1, 2), finish(1, 1)},
+		"group 2 has finished": {join(1, 1, 1, 2), finish(2, 1)},
 	} {
 		c := NewController()
 		for _, cmd := range cmds {
@@ -311,17 +321,19 @@ func TestHashSeesEveryPart(t *testing.T) {
 
 func TestRestoreRejectsBadSnapshots(t *testing.T) {
 	good := busyController(t).Snapshot()
-	header := []byte("QSC\x01")
+	header := []byte("QSC\x02")
 	owners := func(id byte) []byte { return bytes.Repeat([]byte{id}, Count) }
 	cat := func(parts ...[]byte) []byte { return bytes.Join(parts, nil) }
-	group1 := []byte("\x01\x01\x01a") // group 1 with one server, "a"
+	group1 := []byte("\x01\x01\x01a")                   // group 1 with one server, "a"
+	one := cat([]byte{1}, owners(1), []byte{1}, group1) // one configuration, with only that group
+	none := []byte{0, 0}                                // no configurations, and no group's progress
 	for name, tc := range map[string]struct {
 		data []byte
 		want string
 	}{
 		"empty":                     {nil, "missing header"},
 		"wrong header":              {append([]byte("QKV"), good[3:]...), "wrong header"},
-		"wrong version":             {append([]byte("QSC\x02"), good[4:]...), "unknown version 2"},
+		"wrong version":             {append([]byte("QSC\x01"), good[4:]...), "unknown version 1"},
 		"cut short":                 {good[:len(good)-1], "missing"},
 		"extra byte":                {append(bytes.Clone(good), 0), "1 unexpected bytes"},
 		"huge count":                {cat(header, []byte{0xff, 0xff, 0xff, 0xff, 0x0f}), "too many"},
@@ -330,13 +342,16 @@ func TestRestoreRejectsBadSnapshots(t *testing.T) {
 		"group listed twice":        {cat(header, []byte{1}, owners(1), []byte{2}, group1, group1, []byte{0}), "group 1 is listed twice"},
 		"server in two groups":      {cat(header, []byte{1}, owners(1), []byte{2}, group1, []byte("\x02\x01\x01a"), []byte{0}), `server "a" is listed in two groups, 1 and 2`},
 		"group without servers":     {cat(header, []byte{1}, owners(1), []byte{1}, []byte{1, 0}, []byte{0}), "got 0"},
-		"client 0":                  {cat(header, []byte{0}, []byte{1}, []byte{0, 1, 0, 0}), "client 0"},
-		"sequence number 0":         {cat(header, []byte{0}, []byte{1}, []byte{5, 0, 0, 0}), "sequence number 0"},
-		"client listed twice":       {cat(header, []byte{0}, []byte{2}, []byte{5, 1, 0, 0, 5, 1, 0, 0}), "repeated client 5"},
-		"refusal cut short":         {cat(header, []byte{0}, []byte{1}, []byte{5, 1, 3, 0, 1, 4, 'a'}), "server length 4 is too large"},
-		"unknown outcome":           {cat(header, []byte{0}, []byte{1}, []byte{5, 1, 9, 0}), "unknown outcome 9"},
-		"answer from the future":    {cat(header, []byte{0}, []byte{1}, []byte{5, 1, 0, 1}), "does not exist"},
-		"refusal from the future":   {cat(header, []byte{0}, []byte{1}, []byte{5, 1, 1, 1, 1}), "does not exist"},
+		"no group's progress":       {cat(header, one, []byte{0}, []byte{0}), "progress of 0 groups, but 1 have joined"},
+		"progress of a stranger":    {cat(header, one, []byte{1, 2, 0}, []byte{0}), "group 2 cannot have finished"},
+		"progress in the future":    {cat(header, one, []byte{1, 1, 2}, []byte{0}), "group 1 cannot have finished configuration 2"},
+		"client 0":                  {cat(header, none, []byte{1}, []byte{0, 1, 0, 0}), "client 0"},
+		"sequence number 0":         {cat(header, none, []byte{1}, []byte{5, 0, 0, 0}), "sequence number 0"},
+		"client listed twice":       {cat(header, none, []byte{2}, []byte{5, 1, 0, 0, 5, 1, 0, 0}), "repeated client 5"},
+		"refusal cut short":         {cat(header, none, []byte{1}, []byte{5, 1, 3, 0, 1, 4, 'a'}), "server length 4 is too large"},
+		"unknown outcome":           {cat(header, none, []byte{1}, []byte{5, 1, 9, 0}), "unknown outcome 9"},
+		"answer from the future":    {cat(header, none, []byte{1}, []byte{5, 1, 0, 1}), "does not exist"},
+		"refusal from the future":   {cat(header, none, []byte{1}, []byte{5, 1, 1, 1, 1}), "does not exist"},
 	} {
 		c := busyController(t)
 		before := c.Hash()
@@ -349,9 +364,13 @@ func TestRestoreRejectsBadSnapshots(t *testing.T) {
 	}
 	// The hand-made pieces above are right except for the one thing wrong
 	// with each: put together correctly, they are accepted.
-	ok := cat(header, []byte{1}, owners(1), []byte{1}, group1, []byte{1}, []byte{5, 1, 0, 1})
-	if err := NewController().Restore(ok); err != nil {
-		t.Errorf("a correct hand-made snapshot: %v", err)
+	for _, ok := range [][]byte{
+		cat(header, one, []byte{1, 1, 1}, []byte{1}, []byte{5, 1, 0, 1}),
+		cat(header, none, []byte{1}, []byte{5, 1, 1, 0, 1}),
+	} {
+		if err := NewController().Restore(ok); err != nil {
+			t.Errorf("a correct hand-made snapshot: %v", err)
+		}
 	}
 }
 

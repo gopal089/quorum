@@ -25,25 +25,27 @@ func leave(id shard.GroupID) shard.Command {
 
 func query(num uint64) shard.Command { return shard.Command{Op: shard.OpQuery, Num: num} }
 
-// after returns the history of configurations after some changes.
-func after(t *testing.T, changes ...shard.Command) shard.History {
-	t.Helper()
-	h := shard.NewHistory()
-	for _, cmd := range changes {
-		next, err := h.Answer(cmd)
-		if err != nil {
-			t.Fatalf("setup: %v: %v", cmd, err)
-		}
-		h = append(h, next)
-	}
-	return h
+func finish(id shard.GroupID, num uint64) shard.Command {
+	return shard.Command{Op: shard.OpFinish, Group: id, Num: num}
 }
 
-// asked is an operation that got the answer a controller with history h
-// would give.
-func asked(h shard.History, client int, cmd shard.Command, call, ret int64) ControllerOperation {
-	cfg, err := h.Answer(cmd)
-	return ControllerOperation{Client: client, Command: cmd, Config: cfg.Clone(), Err: err, Call: call, Return: ret}
+// after returns what the controller knows after some changes.
+func after(t *testing.T, changes ...shard.Command) *shard.Registry {
+	t.Helper()
+	r := shard.NewRegistry()
+	for _, cmd := range changes {
+		if _, err := r.Do(cmd); err != nil {
+			t.Fatalf("setup: %v: %v", cmd, err)
+		}
+	}
+	return r
+}
+
+// asked is an operation that got the answer of a controller that knows r.
+func asked(r *shard.Registry, client int, cmd shard.Command, call, ret int64) ControllerOperation {
+	res, err := r.Clone().Do(cmd)
+	res.Config = res.Config.Clone()
+	return ControllerOperation{Client: client, Command: cmd, Result: res, Err: err, Call: call, Return: ret}
 }
 
 func gaveUp(client int, cmd shard.Command, call int64) ControllerOperation {
@@ -57,9 +59,13 @@ func TestCheckController(t *testing.T) {
 	twoLeft := after(t, join(1), join(2), leave(2))
 	twoBack := after(t, join(1), join(2), leave(2), join(2))
 
+	safe := after(t, join(1, 2), leave(2), finish(2, 2), finish(1, 1))
+	groups := shard.Command{Op: shard.OpGroups}
+
 	swapped := asked(oneTwo, 2, query(shard.Latest), 40, 50)
-	swapped.Config.Shards[0], swapped.Config.Shards[63] = swapped.Config.Shards[63], swapped.Config.Shards[0]
-	if swapped.Config.Shards[0] == swapped.Config.Shards[63] {
+	owners := &swapped.Result.Config.Shards
+	owners[0], owners[63] = owners[63], owners[0]
+	if owners[0] == owners[63] {
 		t.Fatal("setup: shards 0 and 63 have the same owner")
 	}
 
@@ -198,6 +204,31 @@ func TestCheckController(t *testing.T) {
 			false,
 		},
 		{
+			"a group that has left and is done can be stopped",
+			[]ControllerOperation{
+				asked(none, 0, join(1, 2), 0, 1),
+				asked(after(t, join(1, 2)), 0, leave(2), 2, 3),
+				asked(after(t, join(1, 2), leave(2)), 1, finish(2, 2), 4, 5),
+				asked(after(t, join(1, 2), leave(2), finish(2, 2)), 1, groups, 6, 7), // group 1 may still need it
+				asked(after(t, join(1, 2), leave(2), finish(2, 2)), 2, finish(1, 1), 8, 9),
+				asked(safe, 1, groups, 10, 11),
+			},
+			true,
+		},
+		{
+			// The answer says that group 2 can be stopped, although group 1 had
+			// not finished configuration 1 by then.
+			"a group is said to be done too early",
+			[]ControllerOperation{
+				asked(none, 0, join(1, 2), 0, 1),
+				asked(after(t, join(1, 2)), 0, leave(2), 2, 3),
+				asked(after(t, join(1, 2), leave(2)), 1, finish(2, 2), 4, 5),
+				asked(safe, 1, groups, 6, 7),
+				asked(after(t, join(1, 2), leave(2), finish(2, 2)), 2, finish(1, 1), 8, 9),
+			},
+			false,
+		},
+		{
 			"unknown queries say nothing",
 			[]ControllerOperation{
 				asked(none, 0, join(1), 0, 10),
@@ -226,32 +257,41 @@ func TestCheckController(t *testing.T) {
 // than the simulator makes, with neighbouring operations overlapping and a
 // few whose outcome nobody knows.
 func TestLongControllerHistoryIsFast(t *testing.T) {
-	h := shard.NewHistory()
+	single := shard.NewRegistry()
 	var ops []ControllerOperation
 	now := int64(0)
-	for i := range 600 {
+	for i := range 1000 {
 		id := shard.GroupID(1 + i*7%10)
+		newest := single.Newest()
+		_, there := newest.Groups[id]
 		cmd := query(shard.Latest)
-		if i%3 != 0 {
+		switch i % 5 {
+		case 0:
+			cmd = shard.Command{Op: shard.OpGroups}
+		case 1, 2:
 			cmd = join(id)
-			if _, there := h[len(h)-1].Groups[id]; there {
+			if there {
 				cmd = leave(id)
 			}
+		case 3:
+			if there {
+				cmd = finish(id, newest.Num)
+			}
 		}
-		op := asked(h, i%6, cmd, now, now+5)
-		if i%150 == 149 {
+		op := asked(single, i%6, cmd, now, now+5)
+		if i%125 >= 123 {
 			op = gaveUp(i%6, cmd, now)
 		}
 		ops = append(ops, op)
-		if cfg, err := h.Answer(cmd); err == nil && !cmd.ReadOnly() {
-			h = append(h, cfg)
+		if !cmd.ReadOnly() {
+			single.Do(cmd) // some are refused
 		}
 		now += 2
 	}
 	start := time.Now()
 	r := CheckController(ops, 20*time.Second)
-	if !r.Linearizable || r.TimedOut || len(h) < 300 {
-		t.Fatalf("CheckController = %+v after %d configurations", r, len(h))
+	if n := single.Newest().Num; !r.Linearizable || r.TimedOut || n < 300 {
+		t.Fatalf("CheckController = %+v after %d configurations", r, n)
 	}
-	t.Logf("checked %d operations on %d configurations in %v", r.Operations, len(h), time.Since(start).Round(time.Millisecond))
+	t.Logf("checked %d operations on %d configurations in %v", r.Operations, single.Newest().Num, time.Since(start).Round(time.Millisecond))
 }

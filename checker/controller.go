@@ -2,8 +2,6 @@ package checker
 
 import (
 	"fmt"
-	"hash/fnv"
-	"slices"
 	"time"
 
 	"github.com/anishathalye/porcupine"
@@ -17,12 +15,12 @@ type ControllerOperation struct {
 	Client  int // client number, from 0
 	Command shard.Command
 
-	// The answer, unless Unknown: a configuration, or an error that says why
-	// there is none.
-	Config shard.Config
+	// The answer, unless Unknown: a result, or an error that says why there is
+	// none.
+	Result shard.Result
 	Err    error
-	// Unknown means the client gave up waiting. A JOIN or LEAVE may have
-	// taken effect (at any moment after Call) or not at all.
+	// Unknown means the client gave up waiting. A change may have taken
+	// effect (at any moment after Call) or not at all.
 	Unknown bool
 
 	// Call, Return and Note are as in Operation.
@@ -56,7 +54,7 @@ func CheckController(history []ControllerOperation, timeout time.Duration) Resul
 			ClientId: op.Client,
 			Input:    op.Command,
 			Call:     op.Call,
-			Output:   controllerOutput{config: op.Config, err: op.Err, unknown: op.Unknown},
+			Output:   controllerOutput{result: op.Result, err: op.Err, unknown: op.Unknown},
 			Return:   ret,
 			Metadata: op.Note,
 		})
@@ -65,43 +63,31 @@ func CheckController(history []ControllerOperation, timeout time.Duration) Resul
 }
 
 type controllerOutput struct {
-	config  shard.Config
+	result  shard.Result
 	err     error
 	unknown bool
 }
 
-// controllerState is the state of the single controller that a history is
-// compared with.
-type controllerState struct {
-	configs shard.History
-	sum     uint64 // a hash of the changes that led here
-}
-
 // ControllerModel is the Porcupine model of the shard controller: a single
 // copy of it that never fails, works on one command at a time and never gets
-// a command twice. It is shard.History, the same rules the real controller
-// follows, without Raft, retries, sessions or snapshots.
+// a command twice. Its state is a shard.Registry, the same rules the real
+// controller follows, without Raft, retries, sessions or snapshots.
 var ControllerModel = porcupine.Model{
-	Init: func() any { return controllerState{configs: shard.NewHistory()} },
+	Init: func() any { return shard.NewRegistry() },
 	Step: func(st, in, out any) (bool, any) {
-		s, cmd, o := st.(controllerState), in.(shard.Command), out.(controllerOutput)
-		want, err := s.configs.Answer(cmd)
-		if !o.unknown && (errorText(err) != errorText(o.err) || err == nil && !want.Equal(o.config)) {
+		s, cmd, o := st.(*shard.Registry), in.(shard.Command), out.(controllerOutput)
+		next := s
+		if !cmd.ReadOnly() {
+			next = s.Clone() // other orders of the operations go on from s, too
+		}
+		want, err := next.Do(cmd)
+		if !o.unknown && (errorText(err) != errorText(o.err) || err == nil && !want.SameAnswer(o.result)) {
 			return false, s
 		}
-		if err != nil || cmd.ReadOnly() {
-			return true, s
-		}
-		h := fnv.New64a()
-		fmt.Fprintf(h, "%x %v %d %v", s.sum, cmd.Op, cmd.Group, cmd.Groups) // fmt prints maps sorted
-		// Clip: another order of the operations may extend the same history.
-		return true, controllerState{configs: append(slices.Clip(s.configs), want), sum: h.Sum64()}
+		return true, next
 	},
-	Equal: func(a, b any) bool {
-		x, y := a.(controllerState), b.(controllerState)
-		return x.sum == y.sum && slices.EqualFunc(x.configs, y.configs, shard.Config.Equal)
-	},
-	Hash: func(st any) uint64 { return st.(controllerState).sum },
+	Equal: func(a, b any) bool { return a.(*shard.Registry).Equal(b.(*shard.Registry)) },
+	Hash:  func(st any) uint64 { return st.(*shard.Registry).Hash() },
 	DescribeOperation: func(in, out any) string {
 		o := out.(controllerOutput)
 		switch {
@@ -110,13 +96,10 @@ var ControllerModel = porcupine.Model{
 		case o.err != nil:
 			return fmt.Sprintf("%v → %v", in, o.err)
 		default:
-			return fmt.Sprintf("%v → %v", in, o.config)
+			return fmt.Sprintf("%v → %v", in, o.result)
 		}
 	},
-	DescribeState: func(st any) string {
-		configs := st.(controllerState).configs
-		return configs[len(configs)-1].String()
-	},
+	DescribeState:             func(st any) string { return st.(*shard.Registry).Newest().String() },
 	DescribeOperationMetadata: describeNote,
 }
 

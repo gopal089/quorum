@@ -19,6 +19,12 @@ const (
 	OpLeave Op = 2
 	// OpQuery reads a configuration.
 	OpQuery Op = 3
+	// OpFinish records that a group has finished a configuration: every
+	// shard that had to move to it or away from it has moved. The group
+	// reports this itself.
+	OpFinish Op = 4
+	// OpGroups reads how far every group has come.
+	OpGroups Op = 5
 )
 
 // String returns the operation's name, such as "JOIN".
@@ -30,6 +36,10 @@ func (o Op) String() string {
 		return "LEAVE"
 	case OpQuery:
 		return "QUERY"
+	case OpFinish:
+		return "FINISH"
+	case OpGroups:
+		return "GROUPS"
 	default:
 		return fmt.Sprintf("Op(%d)", uint8(o))
 	}
@@ -56,34 +66,36 @@ const commandFormat = 'S'
 // in Validate and for bytes that are not a valid encoded command.
 var ErrInvalidCommand = errors.New("shard: invalid command")
 
-// Command is one request to the shard controller. JOIN and LEAVE become
-// entries in the Raft log.
+// Command is one request to the shard controller. JOIN, LEAVE and FINISH
+// become entries in the Raft log.
 //
 // ClientID and Seq make retries safe, as for the key-value store (package
 // kv): a client picks a random ID, numbers its requests 1, 2, 3, ... and
 // resends a request with the same number until it gets an answer. The
 // controller carries out each number once. JOIN and LEAVE must have both:
 // without them a retried JOIN could bring back a group that someone else
-// has removed in the meantime.
+// has removed in the meantime. A FINISH needs neither: to record the same
+// thing twice changes nothing.
 //
 // Encoded layout, produced by MarshalBinary (all numbers are uvarints):
 //
 //	format    1 byte    'S'
-//	op        1 byte    1=JOIN, 2=LEAVE, 3=QUERY
+//	op        1 byte    1=JOIN, 2=LEAVE, 3=QUERY, 4=FINISH, 5=GROUPS
 //	clientID
 //	seq
 //	groups    JOIN: how many, then for each one its ID, the number of its
 //	          servers, and each server's length and bytes
-//	group     LEAVE
-//	num       QUERY
+//	group     LEAVE and FINISH
+//	num       QUERY and FINISH
 type Command struct {
 	Op Op
 	// Groups are the groups that a JOIN adds, each with the addresses of its
 	// servers. They all come with the same new configuration.
 	Groups map[GroupID][]string
-	// Group is the group that a LEAVE removes.
+	// Group is the group that a LEAVE removes, or that a FINISH is about.
 	Group GroupID
-	// Num is the number of the configuration that a QUERY reads, or Latest.
+	// Num is the number of the configuration that a QUERY reads, or Latest,
+	// or of the one that the group of a FINISH has finished.
 	Num uint64
 
 	ClientID uint64
@@ -114,20 +126,25 @@ func (c Command) Validate() error {
 		if len(c.Groups) != 0 {
 			return fail("it must not carry groups to add")
 		}
-	case OpQuery:
+	case OpQuery, OpGroups:
 		if c.Group != NoGroup || len(c.Groups) != 0 {
 			return fail("it must not carry a group")
+		}
+	case OpFinish:
+		if c.Group == NoGroup || c.Num == 0 {
+			return fail("it needs a group and the configuration that the group has finished")
+		}
+		if len(c.Groups) != 0 {
+			return fail("it must not carry groups to add")
 		}
 	default:
 		return fmt.Errorf("%w: unknown op %d", ErrInvalidCommand, uint8(c.Op))
 	}
-	if c.Op != OpQuery {
-		if c.Num != 0 {
-			return fail("it must not carry a configuration number")
-		}
-		if c.ClientID == 0 || c.Seq == 0 {
-			return fail("it needs a client ID and a sequence number, so that a retry can be recognised")
-		}
+	if c.Num != 0 && c.Op != OpQuery && c.Op != OpFinish {
+		return fail("it must not carry a configuration number")
+	}
+	if (c.Op == OpJoin || c.Op == OpLeave) && (c.ClientID == 0 || c.Seq == 0) {
+		return fail("it needs a client ID and a sequence number, so that a retry can be recognised")
 	}
 	return nil
 }
@@ -171,10 +188,10 @@ func validateGroup(id GroupID, servers []string) error {
 }
 
 // ReadOnly reports whether c changes nothing.
-func (c Command) ReadOnly() bool { return c.Op == OpQuery }
+func (c Command) ReadOnly() bool { return c.Op == OpQuery || c.Op == OpGroups }
 
-// String describes c in a few words, such as "join(g3, g4)", "leave(g3)" or
-// "query(latest)".
+// String describes c in a few words, such as "join(g3, g4)", "leave(g3)",
+// "query(latest)" or "finish(g3, 7)".
 func (c Command) String() string {
 	op := strings.ToLower(c.Op.String())
 	switch {
@@ -184,6 +201,10 @@ func (c Command) String() string {
 			names = append(names, fmt.Sprintf("g%d", id))
 		}
 		return fmt.Sprintf("%s(%s)", op, strings.Join(names, ", "))
+	case c.Op == OpFinish:
+		return fmt.Sprintf("%s(g%d, %d)", op, c.Group, c.Num)
+	case c.Op == OpGroups:
+		return op + "()"
 	case c.Op != OpQuery:
 		return fmt.Sprintf("%s(g%d)", op, c.Group)
 	case c.Num == Latest:
@@ -210,6 +231,9 @@ func (c Command) MarshalBinary() ([]byte, error) {
 		b = binary.AppendUvarint(b, uint64(c.Group))
 	case OpQuery:
 		b = binary.AppendUvarint(b, c.Num)
+	case OpFinish:
+		b = binary.AppendUvarint(b, uint64(c.Group))
+		b = binary.AppendUvarint(b, c.Num)
 	}
 	return b, nil
 }
@@ -231,6 +255,9 @@ func (c *Command) UnmarshalBinary(data []byte) error {
 	case OpLeave:
 		cmd.Group = GroupID(d.uvarint("group"))
 	case OpQuery:
+		cmd.Num = d.uvarint("configuration number")
+	case OpFinish:
+		cmd.Group = GroupID(d.uvarint("group"))
 		cmd.Num = d.uvarint("configuration number")
 	}
 	if err := d.finish(); err != nil {
