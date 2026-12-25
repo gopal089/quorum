@@ -115,6 +115,12 @@ func TestControllerAPI(t *testing.T) {
 		{"a configuration without a number", "GET", "/configs/newest", "", 400, `a number or "latest"`},
 		{"an older configuration", "GET", "/configs/0", "", 200, `"num": 0`},
 		{"no such page", "GET", "/kv/color", "", 404, "not found"},
+		{"progress of a group that never joined", "PUT", "/groups/9/finished/1", "", 404, "no such group: group 9"},
+		{"progress in the future", "PUT", "/groups/1/finished/2", "", 404, "group 1 says it has finished 2, the newest is 1"},
+		{"progress without a group", "PUT", "/groups/one/finished/1", "", 400, "group's ID must be a number"},
+		{"progress without a number", "PUT", "/groups/1/finished/all", "", 400, "configuration must be a number"},
+		{"progress of 0", "PUT", "/groups/1/finished/0", "", 400, "needs a group and the configuration"},
+		{"how far the groups are", "GET", "/groups", "", 200, `"finished": 0`},
 	} {
 		seq++
 		if a := send(t, tc.method, url+tc.path, tc.body, 7, seq); a.code != tc.code || !strings.Contains(a.body, tc.want) {
@@ -139,6 +145,37 @@ func TestControllerAPI(t *testing.T) {
 		t.Errorf("removing the last group: %d %q", a.code, a.body)
 	}
 
+	// The groups report how far they are, and the controller works out when
+	// group 1 can be stopped. A report needs no client ID.
+	for _, path := range []string{"/groups/1/finished/2", "/groups/1/finished/1", "/groups/2/finished/1"} {
+		if a := send(t, "PUT", url+path, ""); a.code != 204 {
+			t.Errorf("PUT %s: %d %q", path, a.code, a.body)
+		}
+	}
+	const progress = `{
+  "1": {
+    "servers": [
+      "http://a:1",
+      "http://a:2"
+    ],
+    "finished": 2,
+    "left": 2,
+    "safe_to_stop": true
+  },
+  "2": {
+    "servers": [
+      "http://b:1",
+      "http://b:2"
+    ],
+    "finished": 1,
+    "safe_to_stop": false
+  }
+}
+`
+	if a := send(t, "GET", url+"/groups", ""); a.code != 200 || a.body != progress {
+		t.Errorf("the groups' progress: %d %s\nwant %s", a.code, a.body, progress)
+	}
+
 	// Everything is still there after a restart.
 	before := c.Node(1).Status()
 	c.StopNode(1)
@@ -150,6 +187,9 @@ func TestControllerAPI(t *testing.T) {
 	}
 	if a := send(t, "GET", url+"/configs/1", ""); !a.config(t).Equal(cfg) {
 		t.Errorf("configuration 1 after a restart: %s", a.body)
+	}
+	if a := send(t, "GET", url+"/groups", ""); a.body != progress {
+		t.Errorf("the groups' progress after a restart: %s", a.body)
 	}
 	a = send(t, "GET", url+"/metrics", "")
 	for _, want := range []string{"applied to the shard configurations.", "\nquorum_config_number 2\n", "\nquorum_config_groups 1\n"} {

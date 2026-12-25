@@ -37,69 +37,117 @@ func NewController(opts Options) (*Controller, error) {
 // new configuration. They are added all together or, on an error, not at
 // all. A *StatusError with code 409 means that one of the groups is there
 // already, or that one of the servers belongs to another group.
+//
+// The new groups take over some shards from the others. That takes a while,
+// and it goes on by itself: Groups says how far it is.
 func (c *Controller) Join(ctx context.Context, groups map[shard.GroupID][]string) (shard.Config, error) {
-	body, err := json.Marshal(groups)
-	if err != nil {
-		return shard.Config{}, fmt.Errorf("quorum: encode the groups: %w", err)
-	}
-	return c.do(ctx, request{method: http.MethodPost, path: "/groups", body: body, what: "add groups"})
+	res, err := c.Do(ctx, shard.Command{Op: shard.OpJoin, Groups: groups})
+	return res.Config, err
 }
 
 // Leave removes a group and returns the new configuration. A *StatusError
 // with code 404 means that there is no such group, and one with code 409
 // that it is the last one, which cannot leave.
+//
+// The group still has to hand over its shards to the others, so it must
+// keep running until Groups says that it can be stopped.
 func (c *Controller) Leave(ctx context.Context, group shard.GroupID) (shard.Config, error) {
-	return c.do(ctx, request{method: http.MethodDelete, path: fmt.Sprintf("/groups/%d", group), what: fmt.Sprintf("remove group %d", group)})
+	res, err := c.Do(ctx, shard.Command{Op: shard.OpLeave, Group: group})
+	return res.Config, err
 }
 
 // Query returns configuration num, or the newest one if num is
 // shard.Latest. The error wraps shard.ErrUnknownConfig if there is no such
 // configuration yet.
 func (c *Controller) Query(ctx context.Context, num uint64) (shard.Config, error) {
-	return c.do(ctx, configRequest(num))
+	res, err := c.Do(ctx, shard.Command{Op: shard.OpQuery, Num: num})
+	return res.Config, err
+}
+
+// Groups returns every group that ever joined, and how far it has come in
+// moving shards. For one that has left, shard.Progress.SafeToStop says
+// whether it can be shut down.
+func (c *Controller) Groups(ctx context.Context) (map[shard.GroupID]shard.Progress, error) {
+	res, err := c.Do(ctx, shard.Command{Op: shard.OpGroups})
+	return res.Groups, err
+}
+
+// Do sends any command to the shard controller, with this client's ID and
+// its next sequence number.
+func (c *Controller) Do(ctx context.Context, cmd shard.Command) (shard.Result, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, c.opts.Timeout)
+	defer cancel()
+	c.seq++
+	cmd.ClientID, cmd.Seq = c.id, c.seq
+	return askController(ctx, c.cluster, cmd)
 }
 
 // Status asks every node of the controller for its status, in parallel.
 // Nodes that cannot be reached have Err set.
 func (c *Controller) Status(ctx context.Context) []NodeStatus { return c.cluster.status(ctx) }
 
-func (c *Controller) do(ctx context.Context, req request) (shard.Config, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	ctx, cancel := context.WithTimeout(ctx, c.opts.Timeout)
-	defer cancel()
-	c.seq++
-	req.clientID, req.seq = c.id, c.seq
-	return askController(ctx, c.cluster, req)
-}
-
-// configRequest returns the request that reads configuration num.
-func configRequest(num uint64) request {
-	name := "latest"
-	if num != shard.Latest {
-		name = strconv.FormatUint(num, 10)
+// askController sends a command to the shard controller and returns its
+// answer.
+func askController(ctx context.Context, controller *cluster, cmd shard.Command) (shard.Result, error) {
+	req, err := controllerRequest(cmd)
+	if err != nil {
+		return shard.Result{}, err
 	}
-	return request{method: http.MethodGet, path: "/configs/" + name, what: "read configuration " + name}
-}
-
-// askController sends a request to the shard controller and returns the
-// configuration it answers with.
-func askController(ctx context.Context, controller *cluster, req request) (shard.Config, error) {
 	r, err := controller.do(ctx, req)
 	switch {
 	case err != nil:
-		return shard.Config{}, err
-	case r.status == http.StatusNotFound && req.method == http.MethodGet:
-		return shard.Config{}, fmt.Errorf("quorum: %w (%s)", shard.ErrUnknownConfig, r.message())
-	case r.status != http.StatusOK:
-		return shard.Config{}, r.err()
+		return shard.Result{}, err
+	case r.status == http.StatusNotFound && cmd.Op == shard.OpQuery:
+		return shard.Result{}, fmt.Errorf("quorum: %w (%s)", shard.ErrUnknownConfig, r.message())
+	case r.status/100 != 2:
+		return shard.Result{}, r.err()
 	}
-	var cfg shard.Config
-	if err := json.Unmarshal(r.body, &cfg); err != nil {
-		return shard.Config{}, fmt.Errorf("quorum: %s: the answer is not a configuration: %w", req.what, err)
+	var res shard.Result
+	switch cmd.Op {
+	case shard.OpFinish: // there is nothing more to say
+		return res, nil
+	case shard.OpGroups:
+		if err := json.Unmarshal(r.body, &res.Groups); err != nil {
+			return res, fmt.Errorf("quorum: %s: the answer is not a list of groups: %w", req.what, err)
+		}
+		return res, nil
 	}
-	if err := cfg.Validate(); err != nil {
-		return shard.Config{}, fmt.Errorf("quorum: %s: the answer is not a possible configuration: %w", req.what, err)
+	if err := json.Unmarshal(r.body, &res.Config); err != nil {
+		return shard.Result{}, fmt.Errorf("quorum: %s: the answer is not a configuration: %w", req.what, err)
 	}
-	return cfg, nil
+	if err := res.Config.Validate(); err != nil {
+		return shard.Result{}, fmt.Errorf("quorum: %s: the answer is not a possible configuration: %w", req.what, err)
+	}
+	return res, nil
+}
+
+// controllerRequest returns the HTTP request for a command.
+func controllerRequest(cmd shard.Command) (request, error) {
+	req := request{method: http.MethodGet, clientID: cmd.ClientID, seq: cmd.Seq}
+	switch cmd.Op {
+	case shard.OpJoin:
+		body, err := json.Marshal(cmd.Groups)
+		if err != nil {
+			return req, fmt.Errorf("quorum: encode the groups: %w", err)
+		}
+		req.method, req.path, req.body, req.what = http.MethodPost, "/groups", body, "add groups"
+	case shard.OpLeave:
+		req.method, req.path, req.what = http.MethodDelete, fmt.Sprintf("/groups/%d", cmd.Group), fmt.Sprintf("remove group %d", cmd.Group)
+	case shard.OpQuery:
+		name := "latest"
+		if cmd.Num != shard.Latest {
+			name = strconv.FormatUint(cmd.Num, 10)
+		}
+		req.path, req.what = "/configs/"+name, "read configuration "+name
+	case shard.OpFinish:
+		req.method, req.path = http.MethodPut, fmt.Sprintf("/groups/%d/finished/%d", cmd.Group, cmd.Num)
+		req.what = fmt.Sprintf("report that group %d has finished configuration %d", cmd.Group, cmd.Num)
+	case shard.OpGroups:
+		req.path, req.what = "/groups", "read how far the groups are"
+	default:
+		return req, fmt.Errorf("quorum: %w: unknown op %d", shard.ErrInvalidCommand, uint8(cmd.Op))
+	}
+	return req, nil
 }

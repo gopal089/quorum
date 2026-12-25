@@ -99,10 +99,17 @@ const maxJoinBytes = 1 << 20
 //
 //	POST   /groups         add groups; the body lists them as above  -> 200, the new configuration
 //	DELETE /groups/{id}    remove a group                            -> 200, the new configuration
+//	GET    /groups         how far each group has come (see below)   -> 200
 //	GET    /configs/{num}  read a configuration, or "latest"         -> 200, or 404
+//	PUT    /groups/{id}/finished/{num}  a group reports that it has
+//	                       finished a configuration                  -> 204
 //	GET    /status         this node's Raft status, as JSON          -> 200
 //	GET    /metrics        metrics in the Prometheus text format     -> 200
 //	GET    /healthz        liveness check                            -> 200
+//
+// GET /groups answers with a shard.Progress for each group that ever joined,
+// by group ID. For a group that has left, "safe_to_stop" says whether it can
+// be shut down and its data deleted.
 //
 // Adding and removing groups needs Quorum-Client-Id and Quorum-Seq, so that
 // a retry can be recognised. It is refused with 409 if a group is there
@@ -113,6 +120,8 @@ func (c *Controller) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /groups", c.handleJoin)
 	mux.HandleFunc("DELETE /groups/{id}", c.handleLeave)
+	mux.HandleFunc("GET /groups", c.handleGroups)
+	mux.HandleFunc("PUT /groups/{id}/finished/{num}", c.handleFinish)
 	mux.HandleFunc("GET /configs/{num}", c.handleQuery)
 	c.registerNodeAPI(mux, c.Status)
 	return mux
@@ -149,12 +158,37 @@ func baseURL(s string) (string, error) {
 }
 
 func (c *Controller) handleLeave(w http.ResponseWriter, r *http.Request) {
+	if id, ok := groupID(w, r); ok {
+		c.change(w, r, shard.Command{Op: shard.OpLeave, Group: id})
+	}
+}
+
+// groupID returns the group in the request's path. If it is not a number,
+// groupID answers the request, and returns false.
+func groupID(w http.ResponseWriter, r *http.Request) (shard.GroupID, bool) {
 	id, err := strconv.ParseUint(r.PathValue("id"), 10, 64)
 	if err != nil {
 		http.Error(w, "the group's ID must be a number", http.StatusBadRequest)
+		return 0, false
+	}
+	return shard.GroupID(id), true
+}
+
+func (c *Controller) handleGroups(w http.ResponseWriter, r *http.Request) {
+	c.reply(w, r, shard.Command{Op: shard.OpGroups})
+}
+
+func (c *Controller) handleFinish(w http.ResponseWriter, r *http.Request) {
+	id, ok := groupID(w, r)
+	if !ok {
 		return
 	}
-	c.change(w, r, shard.Command{Op: shard.OpLeave, Group: shard.GroupID(id)})
+	num, err := strconv.ParseUint(r.PathValue("num"), 10, 64)
+	if err != nil {
+		http.Error(w, "the configuration must be a number", http.StatusBadRequest)
+		return
+	}
+	c.reply(w, r, shard.Command{Op: shard.OpFinish, Group: id, Num: num})
 }
 
 // change carries out a JOIN or LEAVE.
@@ -179,7 +213,7 @@ func (c *Controller) handleQuery(w http.ResponseWriter, r *http.Request) {
 	c.reply(w, r, shard.Command{Op: shard.OpQuery, Num: num})
 }
 
-// reply runs cmd and answers with the configuration it returns.
+// reply runs cmd and answers with its result.
 func (c *Controller) reply(w http.ResponseWriter, r *http.Request, cmd shard.Command) {
 	ctx, cancel := context.WithTimeout(r.Context(), c.cfg.RequestTimeout)
 	defer cancel()
@@ -191,7 +225,14 @@ func (c *Controller) reply(w http.ResponseWriter, r *http.Request, cmd shard.Com
 	if res.Duplicate {
 		w.Header().Set(HeaderDuplicate, "true")
 	}
-	writeJSON(w, res.Config)
+	switch cmd.Op {
+	case shard.OpGroups:
+		writeJSON(w, res.Groups)
+	case shard.OpFinish:
+		w.WriteHeader(http.StatusNoContent)
+	default:
+		writeJSON(w, res.Config)
+	}
 }
 
 // shardErrorStatus returns the HTTP status for an error of the shard

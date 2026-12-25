@@ -111,7 +111,7 @@ func (s *Sharded) do(ctx context.Context, method, key string, body []byte) (repl
 func (s *Sharded) groupOf(ctx context.Context, key string) (*cluster, error) {
 	var wait backoff
 	for s.config.Num == 0 {
-		cfg, err := askController(ctx, s.controller, s.configRequest(shard.InUse))
+		cfg, err := s.askConfig(ctx, shard.InUse)
 		switch {
 		case err == nil:
 			s.use(cfg)
@@ -124,10 +124,10 @@ func (s *Sharded) groupOf(ctx context.Context, key string) (*cluster, error) {
 	return s.groups[s.config.Shards[shard.Of(key)]], nil
 }
 
-func (s *Sharded) configRequest(num uint64) request {
-	req := configRequest(num)
-	req.clientID, req.seq = s.id, max(s.seq, 1)
-	return req
+// askConfig reads configuration num from the shard controller.
+func (s *Sharded) askConfig(ctx context.Context, num uint64) (shard.Config, error) {
+	res, err := askController(ctx, s.controller, shard.Command{Op: shard.OpQuery, Num: num, ClientID: s.id, Seq: max(s.seq, 1)})
+	return res.Config, err
 }
 
 // use makes cfg the configuration that requests are sent by. Groups that
@@ -167,10 +167,10 @@ func (s *Sharded) Status(ctx context.Context) (ShardedStatus, error) {
 	ctx, cancel := context.WithTimeout(ctx, s.opts.Timeout)
 	defer cancel()
 	var err error
-	if st.Newest, err = askController(ctx, s.controller, s.configRequest(shard.Latest)); err != nil {
+	if st.Newest, err = s.askConfig(ctx, shard.Latest); err != nil {
 		return st, err
 	}
-	if st.InUse, err = askController(ctx, s.controller, s.configRequest(shard.InUse)); err != nil && !errors.Is(err, shard.ErrUnknownConfig) {
+	if st.InUse, err = s.askConfig(ctx, shard.InUse); err != nil && !errors.Is(err, shard.ErrUnknownConfig) {
 		return st, err
 	}
 	groups := make(map[shard.GroupID][]string)

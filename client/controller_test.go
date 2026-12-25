@@ -71,6 +71,26 @@ func TestController(t *testing.T) {
 			t.Errorf("Query(%d) = %v, %v; want %v", num, got, err, want)
 		}
 	}
+
+	// Reports are kept, and tell when group 1 can be stopped.
+	if _, err := c.Do(ctx, shard.Command{Op: shard.OpFinish, Group: 9, Num: 1}); code(err) != 404 {
+		t.Errorf("a report about an unknown group: %v", err)
+	}
+	for i, tc := range []struct {
+		group     shard.GroupID
+		finished  uint64
+		stoppable bool
+	}{{2, 1, false}, {1, 1, false}, {1, 2, true}, {2, 2, true}} {
+		if _, err := c.Do(ctx, shard.Command{Op: shard.OpFinish, Group: tc.group, Num: tc.finished}); err != nil {
+			t.Fatal(err)
+		}
+		groups, err := c.Groups(ctx)
+		if err != nil || len(groups) != 2 || groups[tc.group].Finished != tc.finished || groups[1].SafeToStop != tc.stoppable ||
+			groups[2].SafeToStop || groups[1].Left != 2 || len(groups[1].Servers) != 2 {
+			t.Errorf("Groups after report %d: %+v, %v", i, groups, err)
+		}
+	}
+
 	reachable := 0
 	for _, st := range c.Status(ctx) {
 		if st.Err == nil {
@@ -104,12 +124,20 @@ func TestBadAnswersFromTheController(t *testing.T) {
 	}
 	impossible := good.Clone()
 	impossible.Shards[5] = 9
-	for name, body := range map[string]any{"not a configuration": "hello", "not a possible configuration": impossible} {
+	for name, body := range map[string]any{"not a configuration": "hello", "not a possible configuration": impossible, "not a list of groups": "hello"} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { json.NewEncoder(w).Encode(body) }))
-		if _, err := newController(t, client.Options{Servers: []string{srv.URL}}).Query(ctx, 1); err == nil || !strings.Contains(err.Error(), "the answer is "+name) {
+		c := newController(t, client.Options{Servers: []string{srv.URL}})
+		_, err := c.Query(ctx, 1)
+		if strings.Contains(name, "groups") {
+			_, err = c.Groups(ctx)
+		}
+		if err == nil || !strings.Contains(err.Error(), "the answer is "+name) {
 			t.Errorf("%s: %v", name, err)
 		}
 		srv.Close()
+	}
+	if _, err := newController(t, client.Options{Servers: []string{"http://127.0.0.1:1"}}).Do(ctx, shard.Command{Op: 99}); !errors.Is(err, shard.ErrInvalidCommand) {
+		t.Errorf("a command that does not exist: %v", err)
 	}
 	for _, servers := range [][]string{nil, {"ftp://host:1"}} {
 		if _, err := client.NewController(client.Options{Servers: servers}); err == nil {
