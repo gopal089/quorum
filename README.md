@@ -98,7 +98,7 @@ scripts/shards.sh cli get color
 scripts/shards.sh cli query              # which group owns which of the 64 shards
 scripts/shards.sh fill 200
 scripts/shards.sh status                 # about half of the keys in each group
-curl -i 127.0.0.1:8711/kv/color          # group 1: "wrong group: shard 41 belongs to group 2"
+curl -L 127.0.0.1:8711/kv/color          # group 1: "wrong group: shard 41 belongs to group 2"
 ```
 
 Add a group, and it takes over its share. Remove one, and the others take

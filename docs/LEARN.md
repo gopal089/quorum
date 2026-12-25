@@ -3112,7 +3112,8 @@ it.
   this situation, and finds it every time.
 - **A follower can't say no.** A node that lags behind may not know yet that
   its group has got a shard, and sent clients away for nothing. Now only the
-  leader refuses.
+  leader refuses, and the other nodes send you to the leader. (So the `curl`
+  line in section 9 needs a `-L` today, which makes it go there.)
 - **Two tests that got in each other's way.** The simulator keeps all
   processors busy for minutes. Next to it, an old test with real servers got so
   slow that its cluster lost its leader, and the test failed, twice. The code
