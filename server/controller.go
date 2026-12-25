@@ -106,9 +106,9 @@ const maxJoinBytes = 1 << 20
 //
 // Adding and removing groups needs Quorum-Client-Id and Quorum-Seq, so that
 // a retry can be recognised. It is refused with 409 if a group is there
-// already or one of its servers belongs to another group, and with 404 if
-// there is no group to remove. Redirects to the leader and 503 are as for
-// Server.Handler.
+// already, if one of its servers belongs to another group, or if the group
+// to remove is the last one, and with 404 if there is no group to remove.
+// Redirects to the leader and 503 are as for Server.Handler.
 func (c *Controller) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /groups", c.handleJoin)
@@ -202,7 +202,8 @@ func shardErrorStatus(err error) int {
 		return http.StatusBadRequest
 	case errors.Is(err, shard.ErrUnknownConfig), errors.Is(err, shard.ErrUnknownGroup):
 		return http.StatusNotFound
-	case errors.Is(err, shard.ErrGroupExists), errors.Is(err, shard.ErrServerInUse), errors.Is(err, shard.ErrStaleRequest):
+	case errors.Is(err, shard.ErrGroupExists), errors.Is(err, shard.ErrServerInUse), errors.Is(err, shard.ErrLastGroup),
+		errors.Is(err, shard.ErrStaleRequest):
 		return http.StatusConflict
 	default:
 		return 0

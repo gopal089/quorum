@@ -13,8 +13,8 @@ import (
 // shards. Whoever adds a group picks its ID.
 type GroupID uint64
 
-// NoGroup is the owner of a shard that nobody owns. That happens only when
-// there are no groups at all.
+// NoGroup is the owner of a shard that nobody owns. That happens only in
+// configuration 0, before the first groups have joined.
 const NoGroup GroupID = 0
 
 var (
@@ -27,6 +27,9 @@ var (
 	// ErrUnknownGroup is the outcome of a Leave for a group that is not in
 	// the configuration.
 	ErrUnknownGroup = errors.New("shard: no such group")
+	// ErrLastGroup is the outcome of a Leave for the only group there is.
+	// Its shards could go to nobody, and their data would be lost.
+	ErrLastGroup = errors.New("shard: the last group cannot leave, because no other group could take its shards")
 	// ErrUnknownConfig is the outcome of a Query for a configuration that
 	// does not exist (yet).
 	ErrUnknownConfig = errors.New("shard: no such configuration")
@@ -36,7 +39,7 @@ var (
 // holds what its text is made of, so that a snapshot can keep it and a
 // retried request gets exactly the same error again.
 type refusal struct {
-	why    error // ErrGroupExists, ErrServerInUse or ErrUnknownGroup
+	why    error // ErrGroupExists, ErrServerInUse, ErrUnknownGroup or ErrLastGroup
 	group  GroupID
 	server string // ErrServerInUse: the server that group has
 	num    uint64 // the newest configuration at the time
@@ -54,7 +57,8 @@ func (r *refusal) Unwrap() error { return r.why }
 // Config is one configuration: which groups exist and which of them owns
 // each shard. Configurations are numbered 0, 1, 2, ... and never change;
 // adding groups or removing one makes the next one. Configuration 0 has no
-// groups, and nobody owns any shard. No server is ever in two groups.
+// groups, and nobody owns any shard. Every later one has at least one group,
+// and every shard has an owner. No server is ever in two groups.
 type Config struct {
 	Num uint64 `json:"num"`
 	// Shards[i] is the group that owns shard i.
@@ -101,10 +105,13 @@ func (c Config) Join(groups map[GroupID][]string) (Config, error) {
 
 // Leave returns the configuration after c without group id. The other groups
 // share its shards, and no other shard moves. c is not changed. The error
-// wraps ErrUnknownGroup.
+// wraps ErrUnknownGroup or ErrLastGroup.
 func (c Config) Leave(id GroupID) (Config, error) {
 	if _, ok := c.Groups[id]; !ok {
 		return Config{}, &refusal{why: ErrUnknownGroup, group: id, num: c.Num}
+	}
+	if len(c.Groups) == 1 {
+		return Config{}, &refusal{why: ErrLastGroup, group: id, num: c.Num}
 	}
 	next := c.Clone()
 	delete(next.Groups, id)

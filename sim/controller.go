@@ -126,7 +126,7 @@ func (s *controllerService) describeEntry(data []byte) string {
 // isAnswer: being refused is an answer too.
 func (*controllerService) isAnswer(err error) bool {
 	return errors.Is(err, shard.ErrGroupExists) || errors.Is(err, shard.ErrServerInUse) ||
-		errors.Is(err, shard.ErrUnknownGroup) || errors.Is(err, shard.ErrUnknownConfig)
+		errors.Is(err, shard.ErrUnknownGroup) || errors.Is(err, shard.ErrLastGroup) || errors.Is(err, shard.ErrUnknownConfig)
 }
 
 func (*controllerService) sender(data []byte) (client, seq uint64) {
@@ -217,9 +217,6 @@ func describeChange(prev, next shard.Config) string {
 	for _, id := range slices.Sorted(maps.Keys(prev.Groups)) {
 		if _, ok := next.Groups[id]; !ok {
 			what = fmt.Sprintf("g%d leaves, and its %d shards go to the others", id, moved)
-			if len(next.Groups) == 0 {
-				what = fmt.Sprintf("g%d leaves, and nobody is left to own a shard", id)
-			}
 		}
 	}
 	return fmt.Sprintf("%v: %s", next, what)

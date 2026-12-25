@@ -1,6 +1,7 @@
 package shard
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -12,9 +13,9 @@ import (
 //   - next has the next number;
 //   - groups were added, or one group was removed, and the others kept their
 //     servers;
+//   - at least one group is left;
 //   - no server is in two groups;
-//   - every shard is owned by a group that exists (or by nobody, if there
-//     are no groups);
+//   - every shard is owned by a group that exists;
 //   - the shards are spread evenly: no group has two more than another;
 //   - as few shards as possible changed owner.
 //
@@ -34,9 +35,12 @@ func CheckChange(prev, next Config) error {
 	return nil
 }
 
-// checkGroups checks that groups joined or one left, that nothing else
-// changed, and that no server is in two groups.
+// checkGroups checks that groups joined or one left, but not the last one,
+// that nothing else changed, and that no server is in two groups.
 func checkGroups(prev, next Config) error {
+	if len(next.Groups) == 0 {
+		return errors.New("no group is left to own the shards")
+	}
 	var joined, left []GroupID
 	groupOf := make(map[string]GroupID)
 	for _, id := range slices.Sorted(maps.Keys(next.Groups)) {
@@ -69,7 +73,7 @@ func checkOwners(prev, next Config) error {
 	moved := 0
 	before, now := make(map[GroupID]int), make(map[GroupID]int)
 	for i, g := range next.Shards {
-		if _, ok := next.Groups[g]; !ok && (g != NoGroup || len(next.Groups) > 0) {
+		if _, ok := next.Groups[g]; !ok {
 			return fmt.Errorf("shard %d is owned by group %d, which does not exist", i, g)
 		}
 		now[g]++
@@ -77,9 +81,6 @@ func checkOwners(prev, next Config) error {
 		if g != prev.Shards[i] {
 			moved++
 		}
-	}
-	if len(next.Groups) == 0 {
-		return nil
 	}
 
 	least, most := Count, 0

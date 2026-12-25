@@ -79,7 +79,7 @@ func (c *Controller) add(cfg Config) {
 }
 
 // Apply carries out cmd and returns its answer. An error is an answer too:
-// it wraps ErrGroupExists, ErrServerInUse, ErrUnknownGroup,
+// it wraps ErrGroupExists, ErrServerInUse, ErrUnknownGroup, ErrLastGroup,
 // ErrUnknownConfig, ErrStaleRequest or ErrInvalidCommand, and means that
 // nothing changed.
 //
@@ -188,7 +188,17 @@ const (
 	outcomeGroupExists
 	outcomeUnknownGroup
 	outcomeServerInUse
+	outcomeLastGroup
 )
+
+// refusals lists the reasons for a refusal, each at the number that a
+// snapshot stores for it.
+var refusals = [...]error{
+	outcomeGroupExists:  ErrGroupExists,
+	outcomeUnknownGroup: ErrUnknownGroup,
+	outcomeServerInUse:  ErrServerInUse,
+	outcomeLastGroup:    ErrLastGroup,
+}
 
 // Snapshot returns the whole state, encoded so that Restore rebuilds
 // exactly the same one. Groups and clients are written in order of their
@@ -223,23 +233,16 @@ func (c *Controller) appendSessions(b []byte) []byte {
 		s := c.sessions[id]
 		b = binary.AppendUvarint(b, id)
 		b = binary.AppendUvarint(b, s.seq)
-		switch {
-		case s.err == nil:
+		if s.err == nil {
 			b = append(b, outcomeDone)
 			b = binary.AppendUvarint(b, s.num)
-		case s.err.why == ErrGroupExists:
-			b = append(b, outcomeGroupExists)
-			b = binary.AppendUvarint(b, s.err.num)
-			b = binary.AppendUvarint(b, uint64(s.err.group))
-		case s.err.why == ErrServerInUse:
-			b = append(b, outcomeServerInUse)
-			b = binary.AppendUvarint(b, s.err.num)
-			b = binary.AppendUvarint(b, uint64(s.err.group))
+			continue
+		}
+		b = append(b, byte(slices.Index(refusals[:], s.err.why)))
+		b = binary.AppendUvarint(b, s.err.num)
+		b = binary.AppendUvarint(b, uint64(s.err.group))
+		if s.err.why == ErrServerInUse {
 			b = appendServer(b, s.err.server)
-		default:
-			b = append(b, outcomeUnknownGroup)
-			b = binary.AppendUvarint(b, s.err.num)
-			b = binary.AppendUvarint(b, uint64(s.err.group))
 		}
 	}
 	return b
@@ -295,15 +298,14 @@ func (d *decoder) session() session {
 	s := session{seq: d.uvarint("sequence number")}
 	outcome := d.byte("outcome")
 	num := d.uvarint("configuration number")
-	switch outcome {
-	case outcomeDone:
+	switch {
+	case outcome == outcomeDone:
 		s.num = num
-	case outcomeGroupExists:
-		s.err = &refusal{why: ErrGroupExists, group: GroupID(d.uvarint("group")), num: num}
-	case outcomeUnknownGroup:
-		s.err = &refusal{why: ErrUnknownGroup, group: GroupID(d.uvarint("group")), num: num}
-	case outcomeServerInUse:
-		s.err = &refusal{why: ErrServerInUse, group: GroupID(d.uvarint("group")), num: num, server: d.server()}
+	case int(outcome) < len(refusals):
+		s.err = &refusal{why: refusals[outcome], num: num, group: GroupID(d.uvarint("group"))}
+		if outcome == outcomeServerInUse {
+			s.err.server = d.server()
+		}
 	default:
 		d.fail("unknown outcome %d", outcome)
 	}

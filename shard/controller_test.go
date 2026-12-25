@@ -82,6 +82,9 @@ func TestControllerRefuses(t *testing.T) {
 	if _, err := c.Apply(steal); !errors.Is(err, ErrServerInUse) {
 		t.Errorf("joining with a server of group 1: %v, want ErrServerInUse", err)
 	}
+	if _, err := c.Apply(leave(4, 1, 1)); !errors.Is(err, ErrLastGroup) {
+		t.Errorf("removing the only group: %v, want ErrLastGroup", err)
+	}
 	if n := newest(t, c).Num; n != 1 {
 		t.Errorf("refused requests made configurations up to %d", n)
 	}
@@ -120,7 +123,7 @@ func TestRetriesAreCarriedOutOnce(t *testing.T) {
 	if !errors.Is(refused, ErrGroupExists) {
 		t.Fatal(refused)
 	}
-	mustApply(t, c, leave(5, 1, 1))
+	mustApply(t, c, leave(5, 1, 1)) // group 2 is still there
 	before = newest(t, c)
 	if res, err := c.Apply(join(4, 1, 1)); err == nil || err.Error() != refused.Error() || !res.Duplicate {
 		t.Errorf("the retried refusal got %+v, %v; want %v again", res, err, refused)
@@ -205,6 +208,11 @@ func busyController(t testing.TB) *Controller {
 	if _, err := c.Apply(steal(53, 1)); !errors.Is(err, ErrServerInUse) {
 		t.Fatal(err)
 	}
+	for i, id := range byID(newest(t, c).Groups) {
+		if _, err := c.Apply(leave(54, uint64(i+1), id)); err != nil && !errors.Is(err, ErrLastGroup) {
+			t.Fatal(err)
+		}
+	}
 	return c
 }
 
@@ -234,13 +242,19 @@ func TestSnapshotRestoresTheSameState(t *testing.T) {
 		}
 	}
 	// Both answer every later request the same way, retries included.
+	lastLeave := leave(54, orig.sessions[54].seq, 500)
+	if _, err := orig.Apply(lastLeave); !errors.Is(err, ErrLastGroup) {
+		t.Fatalf("setup: the last request of client 54 ended with %v", err)
+	}
 	for _, cmd := range []Command{
 		join(50, 1, 500),  // a retry of a JOIN that worked
 		join(51, 1, 500),  // a retry of a refused JOIN
 		leave(52, 1, 501), // a retry of a refused LEAVE
 		steal(53, 1),      // a retry of a JOIN refused for its server
+		lastLeave,         // a retry of a LEAVE of the last group
 		join(51, 2, 500),  // refused again, as a new request
-		leave(50, 2, 500), // new
+		join(50, 2, 1),    // new
+		leave(50, 3, 500), // new
 		join(50, 1, 500),  // stale by now
 		join(77, 1, 600),  // a new client
 		query(Latest),
@@ -250,7 +264,7 @@ func TestSnapshotRestoresTheSameState(t *testing.T) {
 		if !r1.Config.Equal(r2.Config) || r1.Duplicate != r2.Duplicate || text(err1) != text(err2) {
 			t.Errorf("%v: the original says %+v, %v; the restored one %+v, %v", cmd, r1, err1, r2, err2)
 		}
-		for _, target := range []error{ErrGroupExists, ErrServerInUse, ErrUnknownGroup, ErrStaleRequest} {
+		for _, target := range []error{ErrGroupExists, ErrServerInUse, ErrUnknownGroup, ErrLastGroup, ErrStaleRequest} {
 			if errors.Is(err1, target) != errors.Is(err2, target) {
 				t.Errorf("%v: errors.Is(%v) differs between %v and %v", cmd, target, err1, err2)
 			}
@@ -280,8 +294,9 @@ func TestHashSeesEveryPart(t *testing.T) {
 		"other servers":        {{Op: OpJoin, Groups: map[GroupID][]string{1: {"x"}}, ClientID: 1, Seq: 1}},
 		"a refused request":    {leave(1, 1, 1)},
 		"refused, other group": {leave(1, 1, 2)},
-		"left again":           {join(1, 1, 1), leave(1, 2, 1)},
-		"left and joined":      {join(1, 1, 1), leave(1, 2, 1), join(1, 3, 1)},
+		"the last one left":    {join(1, 1, 1), leave(1, 2, 1)},
+		"left again":           {join(1, 1, 1, 2), leave(1, 2, 1)},
+		"left and joined":      {join(1, 1, 1, 2), leave(1, 2, 1), join(1, 3, 1)},
 	} {
 		c := NewController()
 		for _, cmd := range cmds {

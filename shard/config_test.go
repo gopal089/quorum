@@ -73,8 +73,8 @@ func TestJoinAndLeave(t *testing.T) {
 		{leave: 1, moves: 16, owned: map[GroupID]int{2: 22, 3: 21, 4: 21}},
 		{leave: 3, moves: 21, owned: map[GroupID]int{2: 32, 4: 32}},
 		{leave: 4, moves: 32, owned: map[GroupID]int{2: 64}},
-		{leave: 2, moves: 64, owned: map[GroupID]int{}},
-		{join: 9, moves: 64, owned: map[GroupID]int{9: 64}},
+		{join: 9, moves: 32, owned: map[GroupID]int{2: 32, 9: 32}},
+		{leave: 2, moves: 32, owned: map[GroupID]int{9: 64}},
 	} {
 		var next Config
 		if step.join != NoGroup {
@@ -160,8 +160,16 @@ func TestJoinAndLeaveRefuse(t *testing.T) {
 		t.Error("a refused change modified the configuration")
 	}
 	// Once group 2 has left, its servers are free for another group.
-	if _, err := mustLeave(t, c, 2).Join(map[GroupID][]string{3: stolen}); err != nil {
+	alone := mustLeave(t, c, 2)
+	if _, err := alone.Join(map[GroupID][]string{3: stolen}); err != nil {
 		t.Errorf("a server whose group has left: %v", err)
+	}
+	// Nobody could take the shards of the last group.
+	if _, err := alone.Leave(1); !errors.Is(err, ErrLastGroup) || !strings.Contains(err.Error(), "group 1, in configuration 2") {
+		t.Errorf("the last group left: %v, want ErrLastGroup", err)
+	}
+	if _, err := alone.Leave(2); !errors.Is(err, ErrUnknownGroup) {
+		t.Errorf("a group that is gone left again: %v, want ErrUnknownGroup", err)
 	}
 }
 
@@ -188,7 +196,7 @@ func TestOnlyWhatMustMoveMoves(t *testing.T) {
 		c = next
 	}
 	rng := rand.New(rand.NewPCG(1, 1))
-	for len(c.Groups) > 0 {
+	for len(c.Groups) > 1 {
 		ids := byID(c.Groups)
 		id := ids[rng.IntN(len(ids))]
 		next := mustLeave(t, c, id)
@@ -268,7 +276,7 @@ func TestRebalanceAnyStart(t *testing.T) {
 	}
 }
 
-// randomChanges makes a chain of n configurations by random joins and
+// randomChanges makes a chain of up to n configurations by random joins and
 // leaves of up to 100 groups, one at a time, and calls visit with each one
 // and the one before it.
 func randomChanges(t *testing.T, seed uint64, n int, visit func(prev, next Config)) Config {
@@ -279,10 +287,12 @@ func randomChanges(t *testing.T, seed uint64, n int, visit func(prev, next Confi
 	for range n {
 		id := GroupID(1 + rng.IntN(groups))
 		var next Config
-		if _, ok := c.Groups[id]; ok {
+		if _, ok := c.Groups[id]; !ok {
+			next = mustJoin(t, c, id)
+		} else if len(c.Groups) > 1 {
 			next = mustLeave(t, c, id)
 		} else {
-			next = mustJoin(t, c, id)
+			continue
 		}
 		visit(c, next)
 		c = next
@@ -311,7 +321,7 @@ func TestRandomJoinsOfSeveralGroups(t *testing.T) {
 		c := first()
 		for range 40 {
 			var next Config
-			if ids := byID(c.Groups); len(ids) > 0 && rng.IntN(3) == 0 {
+			if ids := byID(c.Groups); len(ids) > 1 && rng.IntN(3) == 0 {
 				next = mustLeave(t, c, ids[rng.IntN(len(ids))])
 			} else {
 				var add []GroupID
@@ -484,14 +494,11 @@ func TestCheckChangeCatchesMistakes(t *testing.T) {
 	if err := CheckChange(both, back); err == nil || !strings.Contains(err.Error(), "groups [4 5] left") {
 		t.Errorf("two groups left at once: %v", err)
 	}
-	// After the last group has left, nobody may own anything.
+	// The last group may not leave.
 	last := mustJoin(t, first(), 1)
-	none := mustLeave(t, last, 1)
-	if err := CheckChange(last, none); err != nil {
-		t.Fatal(err)
-	}
-	none.Shards[0] = 1
-	if err := CheckChange(last, none); err == nil {
-		t.Error("a shard owned by the group that left was accepted")
+	none := first()
+	none.Num = 2
+	if err := CheckChange(last, none); err == nil || !strings.Contains(err.Error(), "no group is left") {
+		t.Errorf("the last group left: %v", err)
 	}
 }

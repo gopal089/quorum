@@ -135,6 +135,9 @@ func TestControllerAPI(t *testing.T) {
 	if a := send(t, "DELETE", url+"/groups/1", "", 7, seq+1); a.code != 200 || a.config(t).Num != 2 || a.config(t).Owned()[2] != 64 {
 		t.Errorf("removing group 1: %d %q", a.code, a.body)
 	}
+	if a := send(t, "DELETE", url+"/groups/2", "", 7, seq+2); a.code != 409 || !strings.Contains(a.body, "the last group cannot leave") {
+		t.Errorf("removing the last group: %d %q", a.code, a.body)
+	}
 
 	// Everything is still there after a restart.
 	before := c.Node(1).Status()

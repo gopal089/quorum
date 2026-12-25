@@ -46,7 +46,8 @@ func (c *Controller) Join(ctx context.Context, groups map[shard.GroupID][]string
 }
 
 // Leave removes a group and returns the new configuration. A *StatusError
-// with code 404 means that there is no such group.
+// with code 404 means that there is no such group, and one with code 409
+// that it is the last one, which cannot leave.
 func (c *Controller) Leave(ctx context.Context, group shard.GroupID) (shard.Config, error) {
 	return c.do(ctx, request{method: http.MethodDelete, path: fmt.Sprintf("/groups/%d", group), what: fmt.Sprintf("remove group %d", group)})
 }

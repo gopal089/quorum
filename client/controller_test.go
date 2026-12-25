@@ -63,6 +63,9 @@ func TestController(t *testing.T) {
 	if err != nil || two.Num != 2 || two.Owned()[2] != 64 {
 		t.Fatalf("Leave after the leader stopped: %v, %v", two, err)
 	}
+	if _, err := c.Leave(ctx, 2); code(err) != 409 || !strings.Contains(err.Error(), "the last group cannot leave") {
+		t.Fatalf("Leave of the last group: %v", err)
+	}
 	for num, want := range map[uint64]shard.Config{1: one, 2: two, shard.Latest: two} {
 		if got, err := c.Query(ctx, num); err != nil || !got.Equal(want) {
 			t.Errorf("Query(%d) = %v, %v; want %v", num, got, err, want)

@@ -54,8 +54,8 @@ func TestCheckController(t *testing.T) {
 	none := after(t)
 	one := after(t, join(1))
 	oneTwo := after(t, join(1), join(2))
-	oneLeft := after(t, join(1), leave(1))
-	oneBack := after(t, join(1), leave(1), join(1))
+	twoLeft := after(t, join(1), join(2), leave(2))
+	twoBack := after(t, join(1), join(2), leave(2), join(2))
 
 	swapped := asked(oneTwo, 2, query(shard.Latest), 40, 50)
 	swapped.Config.Shards[0], swapped.Config.Shards[63] = swapped.Config.Shards[63], swapped.Config.Shards[0]
@@ -79,7 +79,9 @@ func TestCheckController(t *testing.T) {
 				asked(oneTwo, 0, query(1), 8, 9),
 				asked(oneTwo, 0, query(3), 10, 11), // refused: not there yet
 				asked(oneTwo, 0, leave(7), 12, 13), // refused: never joined
-				asked(oneTwo, 0, query(shard.Latest), 14, 15),
+				asked(oneTwo, 0, leave(2), 14, 15),
+				asked(twoLeft, 0, leave(1), 16, 17), // refused: the last one
+				asked(twoLeft, 0, query(shard.Latest), 18, 19),
 			},
 			true,
 		},
@@ -129,12 +131,13 @@ func TestCheckController(t *testing.T) {
 		},
 		{
 			// Client 0's JOIN is resent and carried out again after client 1 has
-			// removed the group: group 1 is back, and nobody asked for that.
+			// removed the group: group 2 is back, and nobody asked for that.
 			"a retried join carried out twice",
 			[]ControllerOperation{
-				asked(none, 0, join(1), 0, 50),
-				asked(one, 1, leave(1), 10, 20),
-				asked(oneBack, 2, query(shard.Latest), 60, 70),
+				asked(none, 1, join(1), 0, 1),
+				asked(one, 0, join(2), 2, 50),
+				asked(oneTwo, 1, leave(2), 10, 20),
+				asked(twoBack, 2, query(shard.Latest), 60, 70),
 			},
 			false,
 		},
@@ -186,10 +189,11 @@ func TestCheckController(t *testing.T) {
 		{
 			"an unknown join cannot take effect twice",
 			[]ControllerOperation{
-				gaveUp(0, join(1), 0),
-				asked(one, 1, leave(1), 20, 30),
-				asked(oneLeft, 1, query(shard.Latest), 40, 50),
-				asked(oneBack, 1, query(shard.Latest), 60, 70),
+				asked(none, 1, join(1), 0, 1),
+				gaveUp(0, join(2), 2),
+				asked(oneTwo, 1, leave(2), 20, 30),
+				asked(twoLeft, 1, query(shard.Latest), 40, 50),
+				asked(twoBack, 1, query(shard.Latest), 60, 70),
 			},
 			false,
 		},
