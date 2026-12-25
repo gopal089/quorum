@@ -85,12 +85,16 @@ func mustHandle(t *testing.T, r *Replica, j *journal) Output {
 	return out
 }
 
+// TestFollowerRefusesRequests: a follower sends every request to the leader,
+// even one that it would refuse, because its own state may be far behind.
 func TestFollowerRefusesRequests(t *testing.T) {
 	r := newReplica(t, []uint64{1, 2, 3}, 0)
-	resp := r.Submit(7, kv.Command{Op: kv.OpPut, Key: "k", Value: []byte("v")})
-	var nl *NotLeaderError
-	if resp == nil || resp.Ticket != 7 || !errors.As(resp.Err, &nl) || nl.Leader != raft.None {
-		t.Fatalf("Submit on a follower = %+v, want NotLeaderError with no leader", resp)
+	for _, cmd := range []kv.Command{{Op: kv.OpPut, Key: "k", Value: []byte("v")}, {Op: kv.OpPut}} {
+		resp := r.Submit(7, cmd)
+		var nl *NotLeaderError
+		if resp == nil || resp.Ticket != 7 || !errors.As(resp.Err, &nl) || nl.Leader != raft.None {
+			t.Fatalf("Submit(%+v) on a follower = %+v, want a NotLeaderError at once", cmd, resp)
+		}
 	}
 }
 

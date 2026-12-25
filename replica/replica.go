@@ -193,11 +193,14 @@ func (r *Machine[C, R]) Status() raft.Status { return r.node.Status() }
 func (r *Machine[C, R]) Pending() int { return len(r.pending) + len(r.reads) + len(r.readyReads) }
 
 // Submit hands a client command to the machine. If it can be answered at
-// once (the command is invalid, or this node is not the leader), the
-// answer is returned. Otherwise the command becomes a new log entry, Submit
-// returns nil, and the answer comes out of a later HandleReady once the
-// entry is committed and applied, or once it is clear that it will not be
-// (ErrProposalDropped).
+// once (this node is not the leader, or the state machine refuses to encode
+// the command), the answer is returned. Otherwise the command becomes a new
+// log entry, Submit returns nil, and the answer comes out of a later
+// HandleReady once the entry is committed and applied, or once it is clear
+// that it will not be (ErrProposalDropped).
+//
+// Whether this node is the leader comes first: a node that is not may be far
+// behind, so its state is no good for refusing anything.
 //
 // Commands that change something go through the log. A read-only one is
 // answered with ReadIndex (raft's Node.ReadIndex): the leader confirms with
@@ -207,13 +210,13 @@ func (r *Machine[C, R]) Pending() int { return len(r.pending) + len(r.reads) + l
 // replaced, so it may not simply answer from its own memory. With
 // Config.LogReads, read-only commands go through the log instead.
 func (r *Machine[C, R]) Submit(t Ticket, cmd C) *ResponseOf[R] {
-	data, err := r.state.Encode(cmd) // also validates
-	if err != nil {
-		return &ResponseOf[R]{Ticket: t, Err: err}
-	}
 	st := r.node.Status()
 	if st.Role != raft.Leader {
 		return &ResponseOf[R]{Ticket: t, Err: &NotLeaderError{Leader: st.Lead}}
+	}
+	data, err := r.state.Encode(cmd) // also validates
+	if err != nil {
+		return &ResponseOf[R]{Ticket: t, Err: err}
 	}
 	readOnly := r.state.ReadOnly(cmd)
 	if readOnly && r.bugs.Has(bugs.StaleRead) {

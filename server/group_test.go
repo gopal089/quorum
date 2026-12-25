@@ -107,9 +107,10 @@ func TestGroupServesOnlyItsShards(t *testing.T) {
 	check("after a restart, without the shard controller")
 }
 
-// TestFollowerKnowsTheWrongGroup asks a follower for another group's key: it
-// can say "wrong group" itself, without sending the client to the leader.
-func TestFollowerKnowsTheWrongGroup(t *testing.T) {
+// TestOnlyTheLeaderRefuses asks every node of a group for another group's
+// key. A follower may be behind, and not know yet that the group has got the
+// key's shard. So it does not refuse, but sends the client to the leader.
+func TestOnlyTheLeaderRefuses(t *testing.T) {
 	q := servertest.StartSharded(t, 3, 1, 2)
 	admin, err := client.NewController(client.Options{Servers: q.Controller.URLs()})
 	if err != nil {
@@ -119,13 +120,23 @@ func TestFollowerKnowsTheWrongGroup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	g := q.Groups[1]
+	g, key := q.Groups[1], keyIn(t, cfg, 2)
 	for id := uint64(1); id <= 3; id++ {
 		waitFor(t, "every node to have the configuration", func() bool { return g.Node(id).Status().Config == 1 })
-		if a := send(t, "GET", g.URL(id)+"/kv/"+keyIn(t, cfg, 2), ""); a.header.Get(server.HeaderWrongGroup) != "1" {
-			t.Errorf("n%d: %+v, want wrong group", id, a)
-		}
 	}
+	// On a busy machine the leader can change at any moment. Then this tries
+	// again.
+	waitFor(t, "the leader to refuse, and the followers to redirect", func() bool {
+		leader := g.Leader()
+		for id := uint64(1); id <= 3; id++ {
+			a := send(t, "GET", g.URL(id)+"/kv/"+key, "")
+			refused, redirected := a.header.Get(server.HeaderWrongGroup) == "1", a.header.Get("Location") == g.URL(leader)+"/kv/"+key
+			if refused != (id == leader) || redirected != (id != leader) {
+				return false
+			}
+		}
+		return true
+	})
 	hash := g.Node(1).Status().StateHash
 	for id := uint64(2); id <= 3; id++ {
 		if st := g.Node(id).Status(); st.StateHash != hash || st.Shards != 32 { // no key was ever stored
