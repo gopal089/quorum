@@ -8,7 +8,6 @@ import (
 
 	"github.com/gopal089/quorum/checker"
 	"github.com/gopal089/quorum/group"
-	"github.com/gopal089/quorum/kv"
 	"github.com/gopal089/quorum/replica"
 	"github.com/gopal089/quorum/shard"
 )
@@ -32,7 +31,7 @@ type groupService struct {
 	reported map[string]bool // keys that were found in the wrong group
 }
 
-type groupReplica = untyped[group.Command, kv.Result, *group.State]
+type groupReplica = untyped[group.Command, group.Result, *group.State]
 
 func newGroupService(id shard.GroupID, official func() (shard.Config, bool)) *groupService {
 	return &groupService{id: id, official: official, checked: make(map[uint64]bool), reported: make(map[string]bool)}
@@ -74,7 +73,7 @@ func (g *groupService) describeAnswer(cmd, res any, err error) string {
 	if err != nil {
 		return "refused, " + strings.TrimPrefix(err.Error(), "shard: ")
 	}
-	return g.kvService.describeAnswer(cmd.(group.Command).KV, res, nil)
+	return g.kvService.describeAnswer(cmd.(group.Command).KV, res.(group.Result).KV, nil)
 }
 
 // isAnswer: "wrong group" is an answer: it sends the client elsewhere.
@@ -101,7 +100,7 @@ func (*groupService) check([]clientRecord, time.Duration) checker.Result {
 func (g *groupService) applied(s *Sim, sn *simNode, installed bool) {
 	state := sn.rep.(groupReplica).state
 	official, known := g.official()
-	if num := state.ConfigNum(); num != 0 && (installed || !g.checked[sn.id]) {
+	if num := state.Config().Num; num != 0 && (installed || !g.checked[sn.id]) {
 		g.checked[sn.id] = true
 		switch {
 		case !known:
@@ -115,10 +114,16 @@ func (g *groupService) applied(s *Sim, sn *simNode, installed bool) {
 				Detail: fmt.Sprintf("%v from now on: g%d serves %d shards", official, g.id, official.Owned()[g.id])})
 		}
 	}
-	for _, key := range state.Store().Keys() {
-		if why := g.notOurs(key, official, known); why != "" && !g.reported[key] {
-			g.reported[key] = true
-			s.violation(ShardOwnership, fmt.Sprintf("n%d of g%d stores %s, but %s", sn.id, g.id, key, why))
+	for i := range shard.Count {
+		store := state.Shard(i)
+		if store == nil {
+			continue
+		}
+		for _, key := range store.Keys() {
+			if why := g.notOurs(key, official, known); why != "" && !g.reported[key] {
+				g.reported[key] = true
+				s.violation(ShardOwnership, fmt.Sprintf("n%d of g%d stores %s, but %s", sn.id, g.id, key, why))
+			}
 		}
 	}
 }

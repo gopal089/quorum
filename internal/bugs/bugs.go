@@ -45,6 +45,15 @@ const (
 	// ServeUnowned makes a data group serve every key it is asked for,
 	// without checking that it owns the key's shard.
 	ServeUnowned
+	// ServeAfterHandoff makes a data group go on serving a shard that it is
+	// handing over, from its own copy, after the copy has been sent.
+	ServeAfterHandoff
+	// LoseRetryRecords makes a data group hand over only a shard's keys and
+	// values, without what recognises retried requests.
+	LoseRetryRecords
+	// DeleteTooEarly makes a data group delete its copy of a shard as soon
+	// as it has sent it, before the new owner says that it has saved it.
+	DeleteTooEarly
 )
 
 var all = []struct {

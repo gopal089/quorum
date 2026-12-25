@@ -268,7 +268,7 @@ func (s *Sharded) poll(g *dataGroup, p *poller) {
 		s.controller.cancel(p.agent)
 		p.asked, p.got, p.next = nil, shard.Config{}, 0
 	}
-	if sn.rep == nil || sn.rep.(groupReplica).state.ConfigNum() != 0 {
+	if sn.rep == nil || sn.rep.(groupReplica).state.Config().Num != 0 {
 		return
 	}
 	if p.got.Num != 0 {
@@ -393,7 +393,7 @@ func (s *Sharded) answered(c *shardedClient, g *dataGroup, resp *clientResponse)
 				resp.from, g.id, c.idx+1, describeCommand(op.cmd), why))
 		}
 		h := &s.history[op.hist]
-		h.ret, h.res = s.stamp(), resp.res
+		h.ret, h.res = s.stamp(), resp.res.(group.Result).KV
 		h.note += fmt.Sprintf(", answered at tick %d by g%d's n%d", s.now, g.id, resp.from)
 		s.stats.OpsDone++
 		c.op = nil
@@ -525,7 +525,7 @@ func (s *Sharded) Converged() bool {
 	}
 	for _, g := range s.groups {
 		for _, sn := range g.sim.nodes {
-			if sn.rep.(groupReplica).state.ConfigNum() == 0 {
+			if sn.rep.(groupReplica).state.Config().Num == 0 {
 				return false
 			}
 		}
@@ -549,10 +549,15 @@ func (s *Sharded) Data() map[shard.GroupID]map[string]string {
 		if best == nil {
 			continue
 		}
-		store := best.rep.(groupReplica).state.Store()
-		for _, key := range store.Keys() {
-			if res, err := store.Apply(kv.Command{Op: kv.OpGet, Key: key}); err == nil && res.Found {
-				out[g.id][key] = string(res.Value)
+		for i := range shard.Count {
+			store := best.rep.(groupReplica).state.Shard(i)
+			if store == nil {
+				continue
+			}
+			for _, key := range store.Keys() {
+				if res, err := store.Apply(kv.Command{Op: kv.OpGet, Key: key}); err == nil && res.Found {
+					out[g.id][key] = string(res.Value)
+				}
 			}
 		}
 	}

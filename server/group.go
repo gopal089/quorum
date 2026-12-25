@@ -44,24 +44,19 @@ type GroupConfig struct {
 // then on the group stays on it (see shard.InUse) and does not need the
 // shard controller any more.
 type Group struct {
-	*node[group.Command, kv.Result]
+	*node[group.Command, group.Result]
 	id   shard.GroupID
 	poll time.Duration
 
-	store   *kv.Store
-	serving atomic.Pointer[serving]
+	// view describes the replicated state, which belongs to the node's loop.
+	// The loop publishes a new view whenever the version of the state changes.
+	view    atomic.Pointer[group.View]
+	version uint64        // of the state when it was last published; for the loop only
 	refused atomic.Uint64 // requests answered with "wrong group"
 
 	controller *client.Controller
 	stopPoll   context.CancelFunc
 	pollDone   chan struct{}
-}
-
-// serving says what a group serves. The replicated state that decides it
-// belongs to the node's loop, which publishes this for everybody else.
-type serving struct {
-	config uint64 // the configuration's number, 0 if there is none yet
-	shards int    // how many shards the group owns in it
 }
 
 // OpenGroup starts a node of a data group.
@@ -80,19 +75,18 @@ func OpenGroup(cfg GroupConfig) (*Group, error) {
 		cfg.Logger = cfg.Logger.With("group", uint64(cfg.Group))
 	}
 	state := group.NewState()
-	n, err := newNode(cfg.Config, func(rc replica.Config) (*replica.Machine[group.Command, kv.Result], error) {
+	n, err := newNode(cfg.Config, func(rc replica.Config) (*replica.Machine[group.Command, group.Result], error) {
 		return replica.NewMachine(rc, state)
 	})
 	if err != nil {
 		return nil, err
 	}
-	g := &Group{node: n, id: cfg.Group, poll: cfg.PollInterval, store: state.Store(), controller: controller, pollDone: make(chan struct{})}
-	g.serving.Store(&serving{})
+	g := &Group{node: n, id: cfg.Group, poll: cfg.PollInterval, controller: controller, pollDone: make(chan struct{})}
 	n.changed = func() error { return g.publish(state) }
 	n.ownMetrics = func(w io.Writer) {
-		s := g.serving.Load()
-		writeGauge(w, "quorum_config_number", "Number of the configuration this group serves by, 0 if it has none yet.", float64(s.config))
-		writeGauge(w, "quorum_shards", "Shards this group owns.", float64(s.shards))
+		v := g.view.Load()
+		writeGauge(w, "quorum_config_number", "Number of the configuration this group serves by, 0 if it has none yet.", float64(v.Config.Num))
+		writeGauge(w, "quorum_shards", "Shards this group owns.", float64(v.Serving))
 		writeCounter(w, "quorum_wrong_group_total", "Requests this node refused because another group owns the key's shard.", g.refused.Load())
 	}
 	if err := g.publish(state); err != nil {
@@ -106,21 +100,24 @@ func OpenGroup(cfg GroupConfig) (*Group, error) {
 	return g, nil
 }
 
-// publish says what the group serves, if that has changed. It returns an
+// publish publishes a new view, if the state has changed. It returns an
 // error, which stops the node, if the group's log says that this is another
 // group: some nodes were started with the wrong ID, and must not go on
 // serving.
 func (g *Group) publish(state *group.State) error {
-	if state.ConfigNum() == g.serving.Load().config {
+	old := g.view.Load()
+	if old != nil && state.Version() == g.version {
 		return nil
 	}
-	if id := state.ID(); id != g.id {
+	if id := state.ID(); id != shard.NoGroup && id != g.id {
 		return fmt.Errorf("server: this node was started as part of group %d, but its cluster is group %d", g.id, id)
 	}
-	cfg := state.Config()
-	now := &serving{config: cfg.Num, shards: cfg.Owned()[g.id]}
-	g.serving.Store(now)
-	g.log.Info("serving by a configuration of the shard controller", "number", now.config, "shards", now.shards)
+	v := state.View()
+	g.version = state.Version()
+	g.view.Store(&v)
+	if old != nil && old.Config.Num != v.Config.Num {
+		g.log.Info("serving by a configuration of the shard controller", "number", v.Config.Num, "shards", v.Serving)
+	}
 	return nil
 }
 
@@ -129,7 +126,7 @@ func (g *Group) publish(state *group.State) error {
 // and proposes what it gets to the group.
 func (g *Group) adoptConfig(ctx context.Context) {
 	defer close(g.pollDone)
-	for quiet := false; g.serving.Load().config == 0; {
+	for quiet := false; g.view.Load().Config.Num == 0; {
 		if g.status.Load().Role == raft.Leader {
 			cfg, err := g.controller.Query(ctx, shard.InUse)
 			if err == nil {
@@ -168,15 +165,16 @@ func (g *Group) Do(ctx context.Context, cmd kv.Command) (kv.Result, error) {
 	if cmd.Op == kv.OpGet {
 		latency = &g.metrics.reads
 	}
-	return g.do(ctx, group.Command{KV: cmd}, latency)
+	res, err := g.do(ctx, group.Command{KV: cmd}, latency)
+	return res.KV, err
 }
 
 // Status returns this node's current status.
 func (g *Group) Status() NodeStatus {
-	ns, s := g.nodeStatus(), g.serving.Load()
-	ns.Group, ns.Config, ns.Shards = uint64(g.id), s.config, s.shards
-	ns.Keys, ns.Sessions = g.store.Len(), g.store.Sessions()
-	ns.StateHash = fmt.Sprintf("%016x", g.store.Hash())
+	ns, v := g.nodeStatus(), g.view.Load()
+	ns.Group, ns.Config, ns.Shards = uint64(g.id), v.Config.Num, v.Serving
+	ns.Keys, ns.Sessions = v.Keys(), v.Sessions()
+	ns.StateHash = fmt.Sprintf("%016x", v.Hash())
 	return ns
 }
 

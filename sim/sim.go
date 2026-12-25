@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/gopal089/quorum/group"
 	"github.com/gopal089/quorum/kv"
 	"github.com/gopal089/quorum/raft"
 	"github.com/gopal089/quorum/replica"
@@ -268,16 +269,22 @@ func (s *Sim) SnapshotIndex(id uint64) uint64 { return s.nodes[id-1].disk.snap.I
 func (s *Sim) Applied(id uint64) []AppliedEntry { return slices.Clone(s.nodes[id-1].applied) }
 
 // Store returns node id's key-value store, or nil if the node is down or
-// the cluster runs the shard controller.
+// the cluster does not run the key-value store. (A data group has a store
+// for every shard: see Group.)
 func (s *Sim) Store(id uint64) *kv.Store {
-	switch rep := s.nodes[id-1].rep.(type) {
-	case kvReplica:
+	if rep, ok := s.nodes[id-1].rep.(kvReplica); ok {
 		return rep.state
-	case groupReplica:
-		return rep.state.Store()
-	default:
-		return nil
 	}
+	return nil
+}
+
+// Group returns the state of node id of a data group, or nil if the node is
+// down or the cluster is not a data group.
+func (s *Sim) Group(id uint64) *group.State {
+	if rep, ok := s.nodes[id-1].rep.(groupReplica); ok {
+		return rep.state
+	}
+	return nil
 }
 
 // StateHash returns the hash of node id's replicated state, or 0 if it is

@@ -171,7 +171,9 @@ func TestUnownedShardsLoseData(t *testing.T) {
 // TestRefereeJudgesDataGroups gives nodes of a data group states they must
 // not have and expects the referee to notice.
 func TestRefereeJudgesDataGroups(t *testing.T) {
-	quiet := Config{Seed: 1, DataGroups: 2, AdminRate: 1}
+	// With the planted bug, a node takes such a state from a snapshot. (Without
+	// clients, it does nothing else.)
+	quiet := Config{Seed: 1, DataGroups: 2, AdminRate: 1, Bugs: bugs.ServeUnowned}
 	ready := func() *Sharded {
 		t.Helper()
 		s := mustNewSharded(t, quiet)
@@ -256,8 +258,8 @@ func TestShardedParts(t *testing.T) {
 			t.Errorf("g%d has a history of its own: a client's operation may have needed several groups", i)
 		}
 		for id := uint64(1); id <= 3; id++ {
-			if _, up := c.Status(id); up && (c.Store(id) != nil) != (i > 0) {
-				t.Errorf("cluster %d, n%d: only data groups have a key-value store", i, id)
+			if _, up := c.Status(id); up && (c.Group(id) != nil) != (i > 0) || c.Store(id) != nil {
+				t.Errorf("cluster %d, n%d is the wrong kind of cluster", i, id)
 			}
 		}
 	}
